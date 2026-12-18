@@ -550,8 +550,14 @@ function renderUpdates() {
     }</p>${state.snap.apps.length ? "" : `<button class="btn primary" id="go-apps">Add an app</button>`}
     <p class="iokig-line">Pakyard is free, from <a href="#" data-href="https://iokig.com">iokig</a>. <a href="#" data-href="https://ko-fi.com/slastrina">Buy us a coffee</a> if it helps.</p></div>`;
   }
+  const pending = scopes
+    .map((sc) => ({ ...sc, pkgs: cached(sc.m.id, sc.dir, "outdated")?.data || [] }))
+    .filter((sc) => sc.pkgs.length);
   header("Updates", anyLoading ? "Checking…" : total ? `${total} update${total === 1 ? "" : "s"} waiting` : "Everything is current", [
     { label: "Check again", icon: ICON_REFRESH, onClick: refreshEverything },
+    ...(total
+      ? [{ label: state.updatingAll ? "Updating…" : "Update all", icon: ICON_UP, kind: "primary", disabled: !!state.updatingAll, onClick: () => updateEverything(apps, pending) }]
+      : []),
   ]);
   const c = $("#content");
   c.innerHTML = html;
@@ -567,6 +573,46 @@ function renderUpdates() {
       const m = mgrMeta(b.dataset.upall);
       runTask({ manager: m.id, dir: b.dataset.dir || null, action: "upgradeall", title: `Updating everything (${m.name})` });
     };
+  }
+}
+
+/// Every update on the Updates page, one after another: apps from releases, then each
+/// package manager and project, then system updates last (they may ask for an admin password
+/// or want a restart). One at a time so package managers don't fight over their locks.
+async function updateEverything(apps, pending) {
+  const installable = state.snap.edition === "store" ? [] : apps.filter((a) => a.candidates.length);
+  const system = pending.filter((p) => p.m.system);
+  const packages = pending.filter((p) => !p.m.system);
+  const lines = [
+    installable.length ? `<li>${installable.length} app${installable.length === 1 ? "" : "s"} from releases</li>` : "",
+    ...packages.map((p) => `<li>${p.pkgs.length} from ${esc(p.label)}</li>`),
+    ...system.map((p) => `<li>${p.pkgs.length} ${esc(p.label)}${p.pkgs.some((x) => /restart/.test(x.description || "")) ? " (some need a restart)" : ""}</li>`),
+  ].join("");
+  const ok = await modal({
+    title: "Update everything?",
+    sub: "Pakyard runs these one after another. Follow along in the activity drawer.",
+    body: `<ul class="notes" style="margin:0;padding-left:18px">${lines}</ul>${
+      system.length ? `<p class="meta" style="margin-top:12px">System updates may ask for your password and will wait for a restart rather than restart on their own.</p>` : ""
+    }`,
+    actions: [{ label: "Cancel", value: false, kind: "ghost" }, { label: "Update all", value: true, kind: "primary" }],
+  });
+  if (ok !== true) return;
+  state.updatingAll = true;
+  rerender();
+  try {
+    for (const a of installable) await installApp(a.id);
+    for (const p of [...packages, ...system]) {
+      // pip has no "upgrade everything": go package by package.
+      if (p.m.id === "pip") {
+        for (const pkg of p.pkgs) await runTask({ manager: p.m.id, dir: p.dir, action: "upgrade", pkg, title: `Updating ${pkg.name} (${p.label})` });
+      } else {
+        await runTask({ manager: p.m.id, dir: p.dir, action: "upgradeall", title: `Updating everything (${p.label})` });
+      }
+    }
+    toast("Everything Pakyard could update is done");
+  } finally {
+    state.updatingAll = false;
+    refreshEverything();
   }
 }
 
