@@ -387,7 +387,7 @@ function feedSecondScreen(apps) {
     .map((a) => ({ name: a.name, from: a.installedVersion || "", to: a.latest?.version || "" }));
   const board = JSON.stringify({
     title: "pakyard",
-    subtitle: items.length ? `${items.length} ready to install or update` : `All ${apps.length} apps are current`,
+    subtitle: items.length ? `${items.length} ready to install or update` : `${apps.length} apps tracked, nothing new`,
     items,
   });
   if (board === lastBoard) return;

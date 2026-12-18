@@ -25,7 +25,10 @@ class SecondScreen(private val activity: Activity) {
     fun otherDisplay(): Display? {
         val dm = activity.getSystemService(Context.DISPLAY_SERVICE) as DisplayManager
         val mine = activity.windowManager.defaultDisplay.displayId
-        return dm.displays.firstOrNull { it.displayId != mine && it.state != Display.STATE_OFF }
+        // Android only lets presentations go on a secondary display, never the built-in one.
+        return dm.displays.firstOrNull {
+            it.displayId != mine && it.displayId != Display.DEFAULT_DISPLAY && it.state != Display.STATE_OFF
+        }
     }
 
     fun show(data: JSONObject): Boolean {
