@@ -97,12 +97,28 @@ jobs:
             [ -n "${!v}" ] && { echo "$v<<__PY_EOF__"; echo "${!v}"; echo "__PY_EOF__"; } >> "$GITHUB_ENV"
           done
 
+      # Without the updater key the installers still build, just without the signed update
+      # bundles (so installed copies can't update in place to this release).
+      - name: Updater key
+        shell: bash
+        env:
+          KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+        run: |
+          if [ -z "$KEY" ]; then
+            echo "::warning::TAURI_SIGNING_PRIVATE_KEY isn't set: building without updater bundles."
+            echo "PY_UPDATER_ARGS=--config src-tauri/tauri.no-updater.conf.json" >> "$GITHUB_ENV"
+          fi
+
       - name: Build and publish
         uses: tauri-apps/tauri-action@v0
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
         with:
-          args: ${{ matrix.args }}
+          # latest.json comes from the "Updater manifest" job, once every build is in.
+          includeUpdaterJson: false
+          args: ${{ matrix.args }} ${{ env.PY_UPDATER_ARGS }}
           tagName: ${{ github.ref_type == 'tag' && github.ref_name || '' }}
           releaseName: Pakyard ${{ github.ref_name }}
           releaseBody: |
@@ -192,6 +208,52 @@ jobs:
         with:
           name: pakyard-android
           path: Pakyard_*_android.apk
+
+  # latest.json for the in-app updater (see updates.rs): each platform's bundle and signature
+  # from this release, and its notes. Every platform must be there, or the job fails.
+  updater:
+    name: Updater manifest
+    needs: desktop
+    if: github.ref_type == 'tag'
+    env:
+      HAS_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY != '' }}
+    runs-on: ubuntu-latest
+    steps:
+      - name: Write and upload latest.json
+        if: env.HAS_KEY == 'true'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          gh release download "$TAG" -R "$GITHUB_REPOSITORY" --pattern '*.sig' --dir sigs
+          gh release view "$TAG" -R "$GITHUB_REPOSITORY" --json body,publishedAt > release.json
+          python3 - <<'PY'
+          import json, os, sys
+          tag, repo = os.environ["TAG"], os.environ["GITHUB_REPOSITORY"]
+          v = tag.lstrip("v")
+          files = {
+              "darwin-aarch64": "Pakyard_universal.app.tar.gz",
+              "darwin-x86_64": "Pakyard_universal.app.tar.gz",
+              "windows-x86_64": f"Pakyard_{v}_x64-setup.exe",
+              "windows-x86_64-nsis": f"Pakyard_{v}_x64-setup.exe",
+              "windows-x86_64-msi": f"Pakyard_{v}_x64_en-US.msi",
+              "linux-x86_64": f"Pakyard_{v}_amd64.AppImage",
+              "linux-aarch64": f"Pakyard_{v}_aarch64.AppImage",
+          }
+          platforms, missing = {}, []
+          for key, name in files.items():
+              sig = os.path.join("sigs", name + ".sig")
+              if not os.path.exists(sig):
+                  missing.append(name + ".sig")
+                  continue
+              platforms[key] = {"signature": open(sig).read().strip(), "url": f"https://github.com/{repo}/releases/download/{tag}/{name}"}
+          if missing:
+              sys.exit("Missing signatures: " + ", ".join(sorted(set(missing))))
+          rel = json.load(open("release.json"))
+          notes = rel["body"].split("Download the installer for your platform below.")[0].strip()
+          json.dump({"version": v, "notes": notes, "pub_date": rel["publishedAt"], "platforms": platforms}, open("latest.json", "w"), indent=2)
+          PY
+          gh release upload "$TAG" latest.json -R "$GITHUB_REPOSITORY" --clobber
 
 # The Homebrew cask (slastrina/homebrew-tap, Casks/pakyard.rb) updates itself: the tap's
 # "Sync Homebrew casks" workflow picks up each release's universal DMG.
