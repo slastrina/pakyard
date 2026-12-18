@@ -19,7 +19,11 @@ edition stays inside those rules: it is a release tracker and notifier.
 
 ## Mac App Store
 
-One-time setup (developer.apple.com, team LN23P43535):
+One-time setup (developer.apple.com, team LN23P43535). **Done 18 Dec 2026:** bundle ID
+registered, App Store Connect app 6849095184 created, both certificates in the login keychain,
+profile "Pakyard Mac App Store" (expires 18 Dec 2027) saved as
+`src-tauri/appstore.provisionprofile`. Renew the profile through the API or the portal before
+it expires.
 
 1. **Identifiers:** App ID `com.iokig.pakyard` (explicit). No extra capabilities.
 2. **Certificates:** "Apple Distribution" (or "3rd Party Mac Developer Application") and
