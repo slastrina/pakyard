@@ -1,0 +1,166 @@
+//! Everything Pakyard remembers, saved as one JSON file in the app's data folder.
+
+use crate::sources::{Release, Repo};
+use serde::{Deserialize, Serialize};
+use std::path::PathBuf;
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct AppOptions {
+    /// Consider pre-releases when looking for the newest version.
+    pub prereleases: bool,
+    /// A regular expression over asset names: which file to download.
+    pub asset_filter: Option<String>,
+    /// Android package name, read from the APK on first install.
+    pub android_package: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TrackedApp {
+    pub id: String,
+    pub repo: Repo,
+    pub name: String,
+    #[serde(default)]
+    pub installed_version: Option<String>,
+    #[serde(default)]
+    pub latest: Option<Release>,
+    #[serde(default)]
+    pub options: AppOptions,
+    #[serde(default)]
+    pub last_checked: Option<u64>,
+    #[serde(default)]
+    pub last_error: Option<String>,
+    /// Where the installed copy went (an .app, AppImage, …), when Pakyard knows.
+    #[serde(default)]
+    pub installed_path: Option<String>,
+    #[serde(default)]
+    pub added_at: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Workspace {
+    pub id: String,
+    pub name: String,
+    pub dir: String,
+    /// The project-level package managers found in the folder.
+    pub managers: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct Settings {
+    pub github_token: Option<String>,
+    pub gitlab_token: Option<String>,
+    /// Hours between background update checks; 0 turns them off.
+    pub check_every_hours: u32,
+    pub notify: bool,
+    /// Background checks include package managers and system updates, not just apps.
+    pub check_managers: bool,
+    /// Android: keep checking tracked apps while Pakyard is closed.
+    pub background_android: bool,
+    /// Dual-screen devices: show the update list on the second screen.
+    pub second_screen: bool,
+    pub hidden_managers: Vec<String>,
+    pub theme: String,
+    /// Check GitHub once a day for a newer Pakyard.
+    pub update_check: bool,
+    pub update_last_check: u64,
+    pub update_latest: String,
+    pub update_url: String,
+    /// Start Pakyard when you log in (in the menu bar / tray, without a window).
+    pub launch_at_login: bool,
+    /// Show the menu bar / tray icon, and keep running there when the window closes.
+    pub tray: bool,
+}
+
+impl Default for Settings {
+    fn default() -> Self {
+        Settings {
+            github_token: None,
+            gitlab_token: None,
+            check_every_hours: 6,
+            notify: true,
+            check_managers: true,
+            background_android: true,
+            second_screen: true,
+            hidden_managers: vec![],
+            theme: "system".into(),
+            update_check: true,
+            update_last_check: 0,
+            update_latest: String::new(),
+            update_url: String::new(),
+            launch_at_login: false,
+            tray: true,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct Data {
+    pub apps: Vec<TrackedApp>,
+    pub workspaces: Vec<Workspace>,
+    pub settings: Settings,
+}
+
+pub struct Store {
+    path: PathBuf,
+    pub data: Data,
+}
+
+impl Store {
+    pub fn load(dir: PathBuf) -> Store {
+        let path = dir.join("pakyard.json");
+        let data = std::fs::read_to_string(&path)
+            .ok()
+            .and_then(|s| serde_json::from_str(&s).ok())
+            .unwrap_or_default();
+        Store { path, data }
+    }
+
+    pub fn save(&self) -> anyhow::Result<()> {
+        if let Some(dir) = self.path.parent() {
+            std::fs::create_dir_all(dir)?;
+        }
+        let tmp = self.path.with_extension("json.tmp");
+        std::fs::write(&tmp, serde_json::to_vec_pretty(&self.data)?)?;
+        std::fs::rename(tmp, &self.path)?;
+        // The list Android's background check reads while Pakyard is closed.
+        if cfg!(target_os = "android") {
+            let watch = serde_json::json!({
+                "githubToken": self.data.settings.github_token.clone().unwrap_or_default(),
+                "apps": self.data.apps.iter().map(|a| serde_json::json!({
+                    "id": a.id, "name": a.name, "repo": a.repo,
+                    "installed": a.installed_version.clone().unwrap_or_default(),
+                    "prereleases": a.options.prereleases,
+                    "androidPackage": a.options.android_package.clone().unwrap_or_default(),
+                })).collect::<Vec<_>>(),
+            });
+            std::fs::write(self.watch_file(), serde_json::to_vec(&watch)?)?;
+        }
+        Ok(())
+    }
+
+    pub fn watch_file(&self) -> PathBuf {
+        self.path.with_file_name("watch.json")
+    }
+}
+
+pub fn now() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
+}
+
+pub fn new_id() -> String {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static N: AtomicU64 = AtomicU64::new(0);
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    format!("{:x}{:x}", nanos, N.fetch_add(1, Ordering::Relaxed))
+}

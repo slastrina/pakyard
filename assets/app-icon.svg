@@ -1,0 +1,48 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1024 1024" width="1024" height="1024">
+  <defs>
+    <linearGradient id="bg" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#23211B"/>
+      <stop offset="1" stop-color="#121109"/>
+    </linearGradient>
+    <linearGradient id="top" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0" stop-color="#FFD27A"/>
+      <stop offset="1" stop-color="#FFB547"/>
+    </linearGradient>
+    <linearGradient id="left" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#F29A2E"/>
+      <stop offset="1" stop-color="#D97B16"/>
+    </linearGradient>
+    <linearGradient id="right" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#C96A10"/>
+      <stop offset="1" stop-color="#A9540B"/>
+    </linearGradient>
+  </defs>
+  <rect x="100" y="100" width="824" height="824" rx="186" fill="url(#bg)"/>
+  <!-- ground lines: the yard -->
+  <g fill="none" stroke="#FFB547" stroke-opacity="0.16" stroke-width="10" stroke-linecap="round">
+    <path d="M200 700 L512 880 L824 700"/>
+    <path d="M250 640 L512 792"/>
+    <path d="M774 640 L512 792"/>
+  </g>
+  <g transform="translate(512 545) scale(0.8) translate(-512 -538)">
+    <polygon points="512,250 762,394 512,538 262,394" fill="url(#top)"/>
+    <polygon points="262,394 512,538 512,826 262,682" fill="url(#left)"/>
+    <polygon points="512,538 762,394 762,682 512,826" fill="url(#right)"/>
+    <!-- packing tape across the lid and down the front -->
+    <g transform="matrix(250,-144,250,144,262,394)">
+      <rect x="0" y="0.43" width="1" height="0.14" fill="#121109" fill-opacity="0.18"/>
+    </g>
+    <g transform="matrix(250,144,0,288,262,394)">
+      <rect x="0.43" y="0" width="0.14" height="0.55" fill="#121109" fill-opacity="0.16"/>
+    </g>
+    <!-- the update arrow on the side -->
+    <g transform="matrix(250,-144,0,288,512,538)">
+      <polygon points="0.40,0.86 0.60,0.86 0.60,0.47 0.76,0.47 0.50,0.16 0.24,0.47 0.40,0.47" fill="#FFF4DE"/>
+    </g>
+    <!-- crisp edges -->
+    <g fill="none" stroke="#FFF4DE" stroke-opacity="0.55" stroke-width="6" stroke-linejoin="round">
+      <polyline points="262,394 512,538 762,394"/>
+      <line x1="512" y1="538" x2="512" y2="826"/>
+    </g>
+  </g>
+</svg>

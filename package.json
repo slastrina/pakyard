@@ -1,0 +1,17 @@
+{
+  "name": "pakyard",
+  "version": "0.1.0",
+  "private": true,
+  "description": "One yard for every app and package: GitHub releases, Homebrew, Chocolatey, npm, pip and more",
+  "scripts": {
+    "tauri": "tauri",
+    "dev": "tauri dev",
+    "build": "tauri build",
+    "android:dev": "tauri android dev",
+    "android:build": "tauri android build --apk",
+    "icons": "rsvg-convert -w 1024 -h 1024 assets/app-icon.svg -o assets/app-icon.png && tauri icon assets/app-icon.png"
+  },
+  "devDependencies": {
+    "@tauri-apps/cli": "^2.12.3"
+  }
+}

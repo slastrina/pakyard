@@ -1,0 +1,66 @@
+{
+  "$schema": "https://schema.tauri.app/config/2",
+  "productName": "Pakyard",
+  "version": "0.1.0",
+  "identifier": "com.iokig.pakyard",
+  "build": {
+    "frontendDist": "../src"
+  },
+  "app": {
+    "withGlobalTauri": true,
+    "windows": [
+      {
+        "label": "main",
+        "title": "Pakyard",
+        "width": 1180,
+        "height": 760,
+        "minWidth": 760,
+        "minHeight": 520,
+        "titleBarStyle": "Overlay",
+        "hiddenTitle": true
+      }
+    ],
+    "security": {
+      "csp": "default-src 'self' ipc: http://ipc.localhost; style-src 'self' 'unsafe-inline'; img-src 'self' data: https:; script-src 'self'; connect-src ipc: http://ipc.localhost"
+    }
+  },
+  "bundle": {
+    "active": true,
+    "targets": "all",
+    "category": "DeveloperTool",
+    "shortDescription": "One yard for every app and package",
+    "longDescription": "Pakyard keeps every app and package on your machine current from one window: apps straight from GitHub, GitLab and Codeberg releases, plus Homebrew, Mac App Store, Chocolatey, winget, Scoop, apt, dnf, pacman, Flatpak, Snap, npm, pnpm, pip, pipx, Poetry and Cargo, system-wide or per project.",
+    "copyright": "\u00a9 iokig",
+    "icon": [
+      "icons/32x32.png",
+      "icons/128x128.png",
+      "icons/128x128@2x.png",
+      "icons/icon.icns",
+      "icons/icon.ico"
+    ],
+    "macOS": {
+      "minimumSystemVersion": "11.0",
+      "signingIdentity": null
+    },
+    "windows": {
+      "nsis": {
+        "installMode": "currentUser"
+      }
+    },
+    "android": {
+      "minSdkVersion": 26
+    },
+    "createUpdaterArtifacts": true
+  },
+  "plugins": {
+    "updater": {
+      "pubkey": "dW50cnVzdGVkIGNvbW1lbnQ6IG1pbmlzaWduIHB1YmxpYyBrZXk6IDM3MEJDMjZGOEYxNjlBM0UKUldRK21oYVBiOElMTjZnYTJlVktPVlQ1WWV6bHNMa2dMbzlrbzFFZ1pwU05jUXE3L1RNcmw4NmcK",
+      "endpoints": [
+        "https://github.com/slastrina/pakyard/releases/latest/download/latest.json"
+      ],
+      "windows": {
+        "installMode": "passive"
+      }
+    }
+  }
+}

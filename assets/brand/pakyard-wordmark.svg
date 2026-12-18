@@ -1,0 +1,11 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 900 300" width="900" height="300">
+  <g transform="translate(-30 -30) scale(0.35)">
+    <polygon points="512,250 762,394 512,538 262,394" fill="#FFC35E"/>
+    <polygon points="262,394 512,538 512,826 262,682" fill="#E88A22"/>
+    <polygon points="512,538 762,394 762,682 512,826" fill="#B85F0D"/>
+    <g transform="matrix(250,-144,0,288,512,538)">
+      <polygon points="0.40,0.86 0.60,0.86 0.60,0.47 0.76,0.47 0.50,0.16 0.24,0.47 0.40,0.47" fill="#FFF4DE"/>
+    </g>
+  </g>
+  <text x="300" y="196" font-family="'Avenir Next', 'Segoe UI', 'Helvetica Neue', Arial, sans-serif" font-size="150" font-weight="700" letter-spacing="-4" fill="#E88A22">pak<tspan fill="currentColor" style="fill:#8A8578">yard</tspan></text>
+</svg>

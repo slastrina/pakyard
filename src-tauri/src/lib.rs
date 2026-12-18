@@ -1,0 +1,952 @@
+//! Pakyard: one window for every app and package on the machine.
+//!
+//! - **Apps** are tracked from GitHub, GitLab and Forgejo releases: Pakyard picks the
+//!   asset that installs here, downloads it and installs it the native way.
+//! - **Package managers** found on the machine (Homebrew, winget, apt, npm, pip, …) get a
+//!   common view: installed, updates, search, install/remove/upgrade.
+//! - **Projects** are folders whose own packages (npm, pnpm, Yarn, pip venvs, Poetry, uv)
+//!   are managed in place.
+
+mod assets;
+#[cfg(desktop)]
+mod desktop;
+mod exec;
+mod install;
+mod managers;
+mod platform;
+mod sources;
+mod store;
+mod updates;
+mod version;
+
+use managers::{Package, Scope};
+use serde::{Deserialize, Serialize};
+use sources::{Release, Repo, Tokens};
+use std::path::PathBuf;
+use std::sync::Arc;
+use store::{AppOptions, Data, Settings, Store, TrackedApp, Workspace};
+use tauri::{AppHandle, Emitter, Manager, State};
+use tokio::sync::Mutex;
+
+type Res<T> = Result<T, String>;
+
+pub(crate) const EDITION: &str = if cfg!(feature = "store") { "store" } else { "full" };
+
+fn err(e: impl std::fmt::Display) -> String {
+    e.to_string()
+}
+
+struct AppState {
+    store: Mutex<Store>,
+    http: reqwest::Client,
+}
+
+type St<'a> = State<'a, Arc<AppState>>;
+
+impl AppState {
+    async fn tokens(&self) -> Tokens {
+        let s = &self.store.lock().await.data.settings;
+        let github = s.github_token.clone().filter(|t| !t.is_empty()).or_else(gh_cli_token);
+        Tokens { github, gitlab: s.gitlab_token.clone() }
+    }
+    async fn save(&self) -> Res<()> {
+        self.store.lock().await.save().map_err(err)
+    }
+}
+
+/// Without a token of its own, Pakyard borrows the GitHub CLI's login (if `gh` is signed in),
+/// which lifts GitHub's limit from 60 to 5,000 checks an hour. Asked once per run.
+fn gh_cli_token() -> Option<String> {
+    static TOKEN: std::sync::OnceLock<Option<String>> = std::sync::OnceLock::new();
+    TOKEN
+        .get_or_init(|| {
+            if cfg!(any(mobile, feature = "store")) {
+                return None;
+            }
+            let gh = platform::find_program("gh")?;
+            let out = std::process::Command::new(gh)
+                .args(["auth", "token", "--hostname", "github.com"])
+                .env("PATH", platform::search_path())
+                .output()
+                .ok()?;
+            let t = String::from_utf8_lossy(&out.stdout).trim().to_string();
+            (out.status.success() && !t.is_empty()).then_some(t)
+        })
+        .clone()
+}
+
+// ── Snapshot ────────────────────────────────────────────────────────────────────────
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct Snapshot {
+    platform: platform::Platform,
+    /// "full" (GitHub releases, Homebrew) or "store" (Mac App Store, Google Play): the store
+    /// edition tracks releases and opens downloads, but installs nothing itself.
+    edition: &'static str,
+    version: &'static str,
+    apps: Vec<AppView>,
+    workspaces: Vec<Workspace>,
+    settings: Settings,
+}
+
+/// A tracked app plus what the window needs to show it.
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct AppView {
+    #[serde(flatten)]
+    app: TrackedApp,
+    update_available: bool,
+    /// The asset Pakyard would install, best first.
+    candidates: Vec<assets_view::Candidate>,
+}
+
+mod assets_view {
+    use serde::Serialize;
+    #[derive(Serialize, Clone)]
+    #[serde(rename_all = "camelCase")]
+    pub struct Candidate {
+        pub name: String,
+        pub size: u64,
+        pub score: i32,
+    }
+}
+
+fn view(app: &TrackedApp) -> AppView {
+    let p = platform::current();
+    let candidates = app
+        .latest
+        .as_ref()
+        .map(|r| {
+            assets::rank(p, &r.assets, app.options.asset_filter.as_deref())
+                .into_iter()
+                .map(|(a, score)| assets_view::Candidate { name: a.name, size: a.size, score })
+                .collect()
+        })
+        .unwrap_or_default();
+    let update_available = match (&app.latest, &app.installed_version) {
+        (Some(l), Some(i)) => version::is_newer(&l.version, i),
+        _ => false,
+    };
+    AppView { app: app.clone(), update_available, candidates }
+}
+
+#[tauri::command]
+async fn snapshot(state: St<'_>) -> Res<Snapshot> {
+    let s = state.store.lock().await;
+    Ok(Snapshot {
+        platform: platform::current(),
+        edition: EDITION,
+        version: env!("CARGO_PKG_VERSION"),
+        apps: s.data.apps.iter().map(view).collect(),
+        workspaces: s.data.workspaces.clone(),
+        settings: s.data.settings.clone(),
+    })
+}
+
+// ── Apps from releases ──────────────────────────────────────────────────────────────
+
+fn newest(releases: &[Release], prereleases: bool) -> Option<Release> {
+    releases
+        .iter()
+        .filter(|r| prereleases || !r.prerelease)
+        .max_by(|a, b| version::compare(&a.version, &b.version).then_with(|| a.published_at.cmp(&b.published_at)))
+        .cloned()
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct Preview {
+    repo: Repo,
+    name: String,
+    latest: Option<Release>,
+    candidates: Vec<assets_view::Candidate>,
+    release_count: usize,
+    already_tracked: bool,
+}
+
+#[tauri::command]
+async fn app_preview(state: St<'_>, url: String, prereleases: bool) -> Res<Preview> {
+    let repo = sources::parse(&url).map_err(err)?;
+    let releases = sources::releases(&state.http, &repo, &state.tokens().await).await.map_err(err)?;
+    let latest = newest(&releases, prereleases);
+    let candidates = latest
+        .as_ref()
+        .map(|r| {
+            assets::rank(platform::current(), &r.assets, None)
+                .into_iter()
+                .map(|(a, score)| assets_view::Candidate { name: a.name, size: a.size, score })
+                .collect()
+        })
+        .unwrap_or_default();
+    let already_tracked = state.store.lock().await.data.apps.iter().any(|a| a.repo == repo);
+    Ok(Preview { name: repo.name().to_string(), repo, latest, candidates, release_count: releases.len(), already_tracked })
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct AddApp {
+    url: String,
+    name: Option<String>,
+    installed_version: Option<String>,
+    #[serde(default)]
+    options: AppOptions,
+}
+
+#[tauri::command]
+async fn app_add(state: St<'_>, app: AddApp) -> Res<AppView> {
+    let repo = sources::parse(&app.url).map_err(err)?;
+    {
+        let s = state.store.lock().await;
+        if s.data.apps.iter().any(|a| a.repo == repo) {
+            return Err(format!("{} is already in your yard", repo.path));
+        }
+    }
+    let mut tracked = TrackedApp {
+        id: store::new_id(),
+        name: app.name.filter(|n| !n.trim().is_empty()).unwrap_or_else(|| repo.name().to_string()),
+        repo,
+        installed_version: app.installed_version.filter(|v| !v.trim().is_empty()),
+        latest: None,
+        options: app.options,
+        last_checked: None,
+        last_error: None,
+        installed_path: None,
+        added_at: store::now(),
+    };
+    check_one(&state, &mut tracked).await;
+    let v = view(&tracked);
+    state.store.lock().await.data.apps.push(tracked);
+    state.save().await?;
+    Ok(v)
+}
+
+async fn check_one(state: &AppState, app: &mut TrackedApp) {
+    match sources::releases(&state.http, &app.repo, &state.tokens().await).await {
+        Ok(rel) => {
+            app.latest = newest(&rel, app.options.prereleases);
+            app.last_error = None;
+        }
+        Err(e) => app.last_error = Some(e.to_string()),
+    }
+    app.last_checked = Some(store::now());
+}
+
+/// Read installed versions straight from Android for apps Pakyard installed before.
+#[allow(unused_variables)]
+fn sync_android_versions(handle: &AppHandle, apps: &mut [TrackedApp]) {
+    #[cfg(target_os = "android")]
+    {
+        use tauri_plugin_apk::ApkExt;
+        for a in apps.iter_mut() {
+            if let Some(pkg) = &a.options.android_package {
+                if let Ok(info) = handle.apk().package_info(pkg) {
+                    a.installed_version = if info.installed { info.version_name } else { None };
+                }
+            }
+        }
+    }
+}
+
+#[tauri::command]
+async fn apps_check(handle: AppHandle, state: St<'_>, ids: Option<Vec<String>>) -> Res<Vec<AppView>> {
+    check_apps(&handle, &state, ids).await
+}
+
+async fn check_apps(handle: &AppHandle, state: &AppState, ids: Option<Vec<String>>) -> Res<Vec<AppView>> {
+    let mut apps: Vec<TrackedApp> = {
+        let s = state.store.lock().await;
+        s.data.apps.iter().filter(|a| ids.as_ref().is_none_or(|ids| ids.contains(&a.id))).cloned().collect()
+    };
+    let checked: Vec<TrackedApp> = futures_util::stream::iter(apps.drain(..))
+        .map(|mut a| async move {
+            check_one(state, &mut a).await;
+            a
+        })
+        .buffer_unordered(6)
+        .collect()
+        .await;
+    let mut checked = checked;
+    sync_android_versions(handle, &mut checked);
+    let mut s = state.store.lock().await;
+    for c in &checked {
+        if let Some(a) = s.data.apps.iter_mut().find(|a| a.id == c.id) {
+            a.latest = c.latest.clone();
+            a.last_checked = c.last_checked;
+            a.last_error = c.last_error.clone();
+            a.installed_version = c.installed_version.clone();
+        }
+    }
+    s.save().map_err(err)?;
+    Ok(s.data.apps.iter().map(view).collect())
+}
+
+use futures_util::StreamExt;
+
+#[tauri::command]
+async fn app_remove(state: St<'_>, id: String) -> Res<()> {
+    state.store.lock().await.data.apps.retain(|a| a.id != id);
+    state.save().await
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct AppEdit {
+    id: String,
+    name: Option<String>,
+    /// Some("") clears it.
+    installed_version: Option<String>,
+    options: Option<AppOptions>,
+}
+
+#[tauri::command]
+async fn app_edit(handle: AppHandle, state: St<'_>, edit: AppEdit) -> Res<AppView> {
+    let refetch;
+    {
+        let mut s = state.store.lock().await;
+        let a = s.data.apps.iter_mut().find(|a| a.id == edit.id).ok_or("That app is gone")?;
+        if let Some(n) = edit.name.filter(|n| !n.trim().is_empty()) {
+            a.name = n;
+        }
+        if let Some(v) = edit.installed_version {
+            a.installed_version = (!v.trim().is_empty()).then(|| v.trim().to_string());
+        }
+        refetch = edit.options.as_ref().is_some_and(|o| o.prereleases != a.options.prereleases);
+        if let Some(o) = edit.options {
+            a.options = o;
+        }
+    }
+    if refetch {
+        check_apps(&handle, &state, Some(vec![edit.id.clone()])).await.ok();
+    }
+    state.save().await?;
+    let s = state.store.lock().await;
+    s.data.apps.iter().find(|a| a.id == edit.id).map(view).ok_or_else(|| "That app is gone".into())
+}
+
+#[tauri::command]
+async fn app_install(handle: AppHandle, state: St<'_>, id: String, asset: Option<String>) -> Res<AppView> {
+    let app = {
+        let s = state.store.lock().await;
+        s.data.apps.iter().find(|a| a.id == id).cloned().ok_or("That app is gone")?
+    };
+    let release = app.latest.clone().ok_or("No release to install yet: check for updates first")?;
+    let ranked = assets::rank(platform::current(), &release.assets, app.options.asset_filter.as_deref());
+    let chosen = match &asset {
+        Some(name) => release.assets.iter().find(|a| &a.name == name).cloned(),
+        None => ranked.first().map(|(a, _)| a.clone()),
+    }
+    .ok_or_else(|| format!("{} {} has no download for this device", app.name, release.version))?;
+
+    if cfg!(feature = "store") {
+        // Store builds don't install other apps: the download opens in the browser.
+        use tauri_plugin_opener::OpenerExt;
+        handle.opener().open_url(chosen.url.clone(), None::<&str>).map_err(err)?;
+        let s = state.store.lock().await;
+        return s.data.apps.iter().find(|a| a.id == id).map(view).ok_or_else(|| "That app is gone".into());
+    }
+    let task = format!("app:{id}");
+    let _ = handle.emit(
+        "task",
+        exec::TaskEvent { task: task.clone(), line: Some(format!("Downloading {}", chosen.name)), done: false, ok: true },
+    );
+    let token = state.tokens().await.github;
+    let result = async {
+        let file = install::download(&handle, &id, &state.http, &chosen, token.as_deref()).await?;
+        install::install(&handle, &task, &file, &app.name).await
+    }
+    .await;
+    let _ = handle.emit("progress", install::Progress { app: id.clone(), stage: "done", received: 0, total: 0 });
+    let installed = match result {
+        Ok(i) => i,
+        Err(e) => {
+            let _ = handle.emit(
+                "task",
+                exec::TaskEvent { task: task.clone(), line: Some(e.to_string()), done: true, ok: false },
+            );
+            return Err(e.to_string());
+        }
+    };
+    let _ = handle.emit(
+        "task",
+        exec::TaskEvent {
+            task,
+            line: Some(if installed.handed_off {
+                "Handed to the installer: finish there.".into()
+            } else {
+                format!("Installed {} {}", app.name, release.version)
+            }),
+            done: true,
+            ok: true,
+        },
+    );
+    let mut s = state.store.lock().await;
+    let a = s.data.apps.iter_mut().find(|a| a.id == id).ok_or("That app is gone")?;
+    a.installed_version = Some(release.version.clone());
+    if installed.path.is_some() {
+        a.installed_path = installed.path;
+    }
+    if installed.android_package.is_some() {
+        a.options.android_package = installed.android_package;
+    }
+    let v = view(a);
+    s.save().map_err(err)?;
+    Ok(v)
+}
+
+#[tauri::command]
+async fn app_reveal(handle: AppHandle, state: St<'_>, id: String) -> Res<()> {
+    let s = state.store.lock().await;
+    let a = s.data.apps.iter().find(|a| a.id == id).ok_or("That app is gone")?;
+    let path = a.installed_path.as_ref().ok_or("Pakyard doesn't know where this one went")?;
+    install::reveal(&handle, std::path::Path::new(path)).map_err(err)
+}
+
+// ── Package managers ────────────────────────────────────────────────────────────────
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct ManagerStatus {
+    #[serde(flatten)]
+    meta: managers::Meta,
+    available: bool,
+    version: Option<String>,
+}
+
+#[tauri::command]
+async fn managers_detect() -> Res<Vec<ManagerStatus>> {
+    if cfg!(feature = "store") {
+        // Sandboxed store builds can't run other programs.
+        return Ok(vec![]);
+    }
+    let found = futures_util::future::join_all(managers::for_this_os().into_iter().map(|m| async move {
+        let available = platform::find_program(m.meta().program).is_some();
+        let version = if available { m.version().await } else { None };
+        ManagerStatus { meta: m.meta().clone(), available, version }
+    }))
+    .await;
+    Ok(found)
+}
+
+fn mgr(id: &str) -> Res<&'static dyn managers::Manager> {
+    managers::get(id).ok_or_else(|| format!("Unknown package manager {id}"))
+}
+
+fn scope(dir: Option<String>) -> Scope {
+    Scope { dir: dir.filter(|d| !d.is_empty()).map(PathBuf::from) }
+}
+
+#[tauri::command]
+async fn pm_list(manager: String, dir: Option<String>) -> Res<Vec<Package>> {
+    let mut v = mgr(&manager)?.list(&scope(dir)).await.map_err(err)?;
+    v.sort_by_key(|p| p.name.to_lowercase());
+    Ok(v)
+}
+
+#[tauri::command]
+async fn pm_outdated(manager: String, dir: Option<String>) -> Res<Vec<Package>> {
+    let mut v = mgr(&manager)?.outdated(&scope(dir)).await.map_err(err)?;
+    v.sort_by_key(|p| p.name.to_lowercase());
+    Ok(v)
+}
+
+#[tauri::command]
+async fn pm_search(manager: String, dir: Option<String>, query: String) -> Res<Vec<Package>> {
+    if query.trim().len() < 2 {
+        return Ok(vec![]);
+    }
+    mgr(&manager)?.search(&scope(dir), query.trim()).await.map_err(err)
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "lowercase")]
+enum Action {
+    Install,
+    Uninstall,
+    Upgrade,
+    UpgradeAll,
+    Refresh,
+}
+
+/// Run a change and stream its output as `task` events under `task`.
+#[tauri::command]
+async fn pm_run(
+    handle: AppHandle,
+    task: String,
+    manager: String,
+    dir: Option<String>,
+    action: Action,
+    package: Option<Package>,
+) -> Res<()> {
+    let m = mgr(&manager)?;
+    let s = scope(dir);
+    let need = || package.as_ref().ok_or_else(|| "Pick a package".to_string());
+    let cmd = match action {
+        Action::Install => m.install(&s, need()?),
+        Action::Uninstall => m.uninstall(&s, need()?),
+        Action::Upgrade => m.upgrade(&s, Some(need()?)),
+        Action::UpgradeAll => m.upgrade(&s, None),
+        Action::Refresh => m.refresh().ok_or_else(|| anyhow::anyhow!("{} has nothing to refresh", m.meta().name)),
+    };
+    let cmd = match cmd {
+        Ok(c) => c,
+        Err(e) => {
+            let _ = handle.emit("task", exec::TaskEvent { task, line: Some(e.to_string()), done: true, ok: false });
+            return Err(e.to_string());
+        }
+    };
+    exec::stream(&handle, &task, &cmd).await.map_err(err)
+}
+
+// ── Projects ────────────────────────────────────────────────────────────────────────
+
+#[tauri::command]
+async fn workspace_add(state: St<'_>, dir: String, managers: Option<Vec<String>>) -> Res<Workspace> {
+    let path = PathBuf::from(&dir);
+    if !path.is_dir() {
+        return Err(format!("{dir} isn't a folder"));
+    }
+    let found: Vec<String> = match managers {
+        Some(m) if !m.is_empty() => m,
+        _ => managers::detect_project(&path).into_iter().map(String::from).collect(),
+    };
+    if found.is_empty() {
+        return Err("No package.json, pyproject.toml, requirements.txt or virtualenv in that folder".into());
+    }
+    let ws = Workspace {
+        id: store::new_id(),
+        name: path.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or(dir.clone()),
+        dir,
+        managers: found,
+    };
+    let mut s = state.store.lock().await;
+    if let Some(existing) = s.data.workspaces.iter().find(|w| w.dir == ws.dir) {
+        return Ok(existing.clone());
+    }
+    s.data.workspaces.push(ws.clone());
+    s.save().map_err(err)?;
+    Ok(ws)
+}
+
+#[tauri::command]
+async fn workspace_remove(state: St<'_>, id: String) -> Res<()> {
+    state.store.lock().await.data.workspaces.retain(|w| w.id != id);
+    state.save().await
+}
+
+#[tauri::command]
+async fn project_check(manager: String, dir: String) -> Res<()> {
+    mgr(&manager)?.check_project(&PathBuf::from(dir)).map_err(err)
+}
+
+// ── Settings, import and export ─────────────────────────────────────────────────────
+
+#[tauri::command]
+async fn settings_save(app: AppHandle, state: St<'_>, mut settings: Settings) -> Res<Settings> {
+    {
+        let mut s = state.store.lock().await;
+        // The window's copy may be older than the last update check: keep what that found.
+        let old = &s.data.settings;
+        settings.update_last_check = old.update_last_check;
+        settings.update_latest = old.update_latest.clone();
+        settings.update_url = old.update_url.clone();
+        s.data.settings = settings.clone();
+        s.save().map_err(err)?;
+    }
+    #[cfg(desktop)]
+    {
+        desktop::set_autostart(&app, settings.launch_at_login);
+        desktop::refresh_tray(&app, &settings);
+    }
+    android_schedule(&app, &state).await;
+    let _ = &app;
+    Ok(settings)
+}
+
+/// Android: (re)schedule the background check with the current interval and switch.
+async fn android_schedule(app: &AppHandle, state: &AppState) {
+    #[cfg(target_os = "android")]
+    {
+        use tauri_plugin_apk::ApkExt;
+        let s = state.store.lock().await;
+        let _ = s.save();
+        let set = &s.data.settings;
+        let _ = app.apk().schedule_checks(
+            &s.watch_file().to_string_lossy(),
+            set.check_every_hours,
+            set.background_android && set.notify,
+        );
+    }
+    let _ = (app, state);
+}
+
+/// Dual-screen devices: show the window's update list on the other display. Resolves
+/// whether there was one.
+#[tauri::command]
+async fn second_screen(app: AppHandle, json: Option<String>) -> Res<bool> {
+    use tauri_plugin_apk::ApkExt;
+    match json {
+        Some(j) => app.apk().show_secondary(&j).map_err(err),
+        None => app.apk().hide_secondary().map(|_| false).map_err(err),
+    }
+}
+
+// ── Helpers shared with updates.rs ──────────────────────────────────────────────────
+
+pub(crate) async fn with_settings(app: &AppHandle, f: impl FnOnce(&mut Settings)) {
+    let state = app.state::<Arc<AppState>>();
+    let mut s = state.store.lock().await;
+    f(&mut s.data.settings);
+    let _ = s.save();
+}
+
+pub(crate) async fn read_settings<T>(app: &AppHandle, f: impl FnOnce(&Settings) -> T) -> T {
+    let state = app.state::<Arc<AppState>>();
+    let s = state.store.lock().await;
+    f(&s.data.settings)
+}
+
+pub(crate) async fn refresh_tray(app: &AppHandle) {
+    #[cfg(desktop)]
+    {
+        let s = read_settings(app, |s| s.clone()).await;
+        desktop::refresh_tray(app, &s);
+    }
+    let _ = app;
+}
+
+/// The window's count of everything waiting (apps and every package manager), for the tray.
+#[tauri::command]
+async fn set_update_count(app: AppHandle, count: usize) {
+    #[cfg(desktop)]
+    desktop::UPDATE_COUNT.store(count, std::sync::atomic::Ordering::Relaxed);
+    let _ = count;
+    refresh_tray(&app).await;
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct SelfInfo {
+    current: &'static str,
+    latest: String,
+    newer: bool,
+    how: &'static str,
+    kofi: &'static str,
+}
+
+#[tauri::command]
+async fn self_info(app: AppHandle) -> SelfInfo {
+    let latest = read_settings(&app, |s| s.update_latest.clone()).await;
+    SelfInfo {
+        current: updates::CURRENT,
+        newer: updates::is_newer(&latest, updates::CURRENT),
+        latest,
+        how: updates::how(),
+        kofi: "https://ko-fi.com/slastrina",
+    }
+}
+
+#[tauri::command]
+async fn export_data(state: St<'_>) -> Res<String> {
+    let s = state.store.lock().await;
+    let mut data: Data = s.data.clone();
+    // Tokens stay on this device.
+    data.settings.github_token = None;
+    data.settings.gitlab_token = None;
+    for a in &mut data.apps {
+        a.latest = None;
+    }
+    let out = serde_json::json!({ "pakyard": 1, "apps": data.apps, "workspaces": data.workspaces, "settings": data.settings });
+    serde_json::to_string_pretty(&out).map_err(err)
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct ImportResult {
+    added: usize,
+    skipped: usize,
+}
+
+/// Accepts a Pakyard export, any JSON holding app entries with a `url`, or plain text with
+/// one repository link per line.
+#[tauri::command]
+async fn import_data(handle: AppHandle, state: St<'_>, text: String) -> Res<ImportResult> {
+    let mut entries: Vec<(String, Option<String>, Option<String>, AppOptions)> = vec![];
+    match serde_json::from_str::<serde_json::Value>(&text) {
+        Ok(v) => {
+            let list = v.get("apps").and_then(|a| a.as_array()).cloned().or_else(|| v.as_array().cloned()).unwrap_or_default();
+            for item in list {
+                if let Ok(app) = serde_json::from_value::<TrackedApp>(item.clone()) {
+                    entries.push((app.repo.web_url(), Some(app.name), app.installed_version, app.options));
+                } else if let Some(url) = item.get("url").and_then(|u| u.as_str()).or(item.as_str()) {
+                    let name = item.get("name").and_then(|n| n.as_str()).map(String::from);
+                    let installed = item.get("installedVersion").and_then(|n| n.as_str()).map(String::from);
+                    entries.push((url.to_string(), name, installed, AppOptions::default()));
+                }
+            }
+        }
+        Err(_) => {
+            for line in text.lines().map(str::trim).filter(|l| !l.is_empty() && !l.starts_with('#')) {
+                entries.push((line.to_string(), None, None, AppOptions::default()));
+            }
+        }
+    }
+    let (mut added, mut skipped) = (0, 0);
+    let mut new_ids = vec![];
+    {
+        let mut s = state.store.lock().await;
+        for (url, name, installed, options) in entries {
+            let Ok(repo) = sources::parse(&url) else {
+                skipped += 1;
+                continue;
+            };
+            if s.data.apps.iter().any(|a| a.repo == repo) {
+                skipped += 1;
+                continue;
+            }
+            let id = store::new_id();
+            new_ids.push(id.clone());
+            s.data.apps.push(TrackedApp {
+                id,
+                name: name.unwrap_or_else(|| repo.name().to_string()),
+                repo,
+                installed_version: installed,
+                latest: None,
+                options,
+                last_checked: None,
+                last_error: None,
+                installed_path: None,
+                added_at: store::now(),
+            });
+            added += 1;
+        }
+        s.save().map_err(err)?;
+    }
+    if !new_ids.is_empty() {
+        let _ = check_apps(&handle, &state, Some(new_ids)).await;
+    }
+    Ok(ImportResult { added, skipped })
+}
+
+#[tauri::command]
+async fn import_path(handle: AppHandle, state: St<'_>, path: String) -> Res<ImportResult> {
+    let text = tokio::fs::read_to_string(&path).await.map_err(|e| format!("Couldn't read {path}: {e}"))?;
+    import_data(handle, state, text).await
+}
+
+#[tauri::command]
+async fn export_to(state: St<'_>, path: String) -> Res<()> {
+    let text = export_data(state).await?;
+    tokio::fs::write(&path, text).await.map_err(|e| format!("Couldn't write {path}: {e}"))
+}
+
+/// The OS's own update screen: System Settings → Software Update, Windows Update, or
+/// Android's system update page.
+#[tauri::command]
+async fn open_system_updates(handle: AppHandle) -> Res<()> {
+    #[cfg(target_os = "android")]
+    {
+        use tauri_plugin_apk::ApkExt;
+        return handle.apk().open_system_updates().map_err(err);
+    }
+    #[cfg(not(target_os = "android"))]
+    {
+        use tauri_plugin_opener::OpenerExt;
+        let url = match platform::current().os {
+            platform::Os::Macos => "x-apple.systempreferences:com.apple.Software-Update-Settings.extension",
+            platform::Os::Windows => "ms-settings:windowsupdate",
+            _ => return Err("Use your distribution's software updater for anything Pakyard doesn't list".into()),
+        };
+        handle.opener().open_url(url, None::<&str>).map_err(err)
+    }
+}
+
+#[tauri::command]
+async fn open_url(handle: AppHandle, url: String) -> Res<()> {
+    use tauri_plugin_opener::OpenerExt;
+    if !(url.starts_with("https://") || url.starts_with("http://")) {
+        return Err("Only web links open from here".into());
+    }
+    handle.opener().open_url(url, None::<&str>).map_err(err)
+}
+
+// ── Background checks ───────────────────────────────────────────────────────────────
+
+/// What one background pass found for one package manager, sent to the window so its counts
+/// fill in without asking every manager again.
+#[derive(Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct BackgroundOutdated {
+    manager: String,
+    packages: Vec<Package>,
+}
+
+fn notify(handle: &AppHandle, body: String) {
+    use tauri_plugin_notification::NotificationExt;
+    let _ = handle.notification().builder().title("Pakyard").body(body).show();
+}
+
+/// Every `check_every_hours`: tracked apps, and (on desktop, when turned on) every package
+/// manager and system updater. Anything new since the last notification gets one
+/// notification. The loop wakes every few minutes, so a changed interval applies quickly.
+fn spawn_background_checks(handle: AppHandle, state: Arc<AppState>) {
+    tauri::async_runtime::spawn(async move {
+        tokio::time::sleep(std::time::Duration::from_secs(8)).await;
+        let mut announced: std::collections::HashSet<String> = Default::default();
+        let mut last_run: u64 = 0;
+        loop {
+            let (hours, notify_on, managers_on, hidden) = {
+                let s = &state.store.lock().await.data.settings;
+                (s.check_every_hours, s.notify, s.check_managers, s.hidden_managers.clone())
+            };
+            let due = hours > 0 && store::now().saturating_sub(last_run) >= hours as u64 * 3600;
+            if due {
+                last_run = store::now();
+                let mut fresh: Vec<String> = vec![];
+                if let Ok(views) = check_apps(&handle, &state, None).await {
+                    let _ = handle.emit("apps-changed", ());
+                    for v in views.iter().filter(|v| v.update_available) {
+                        let ver = v.app.latest.as_ref().map(|l| l.version.as_str()).unwrap_or("");
+                        if announced.insert(format!("app:{}@{ver}", v.app.id)) {
+                            fresh.push(format!("{} {ver}", v.app.name));
+                        }
+                    }
+                }
+                if managers_on && cfg!(desktop) {
+                    for m in managers::for_this_os() {
+                        let meta = m.meta();
+                        if !meta.global || hidden.iter().any(|h| h == meta.id) || platform::find_program(meta.program).is_none() {
+                            continue;
+                        }
+                        let Ok(pkgs) = m.outdated(&Scope::default()).await else { continue };
+                        let new = pkgs
+                            .iter()
+                            .filter(|p| announced.insert(format!("{}:{}@{}", meta.id, p.id, p.latest.as_deref().unwrap_or(""))))
+                            .count();
+                        if new > 0 {
+                            fresh.push(if meta.system {
+                                format!("{} ({new})", meta.name)
+                            } else {
+                                format!("{new} from {}", meta.name)
+                            });
+                        }
+                        let _ = handle.emit("background-outdated", BackgroundOutdated { manager: meta.id.into(), packages: pkgs });
+                    }
+                }
+                if notify_on && !fresh.is_empty() {
+                    let body = if fresh.len() == 1 {
+                        format!("Update ready: {}", fresh[0])
+                    } else {
+                        format!("Updates ready: {}", fresh.join(", "))
+                    };
+                    notify(&handle, body);
+                }
+            }
+            tokio::time::sleep(std::time::Duration::from_secs(300)).await;
+        }
+    });
+}
+
+#[cfg_attr(mobile, tauri::mobile_entry_point)]
+pub fn run() {
+    let mut builder = tauri::Builder::default();
+    #[cfg(not(any(target_os = "android", target_os = "ios")))]
+    {
+        builder = builder.plugin(tauri_plugin_single_instance::init(|app, _args, _cwd| {
+            desktop::show_main(app);
+        }));
+    }
+    #[cfg(desktop)]
+    {
+        #[cfg(not(feature = "store"))]
+        {
+            builder = builder.plugin(tauri_plugin_updater::Builder::new().build());
+        }
+        builder = builder
+            .plugin(tauri_plugin_process::init())
+            .plugin(tauri_plugin_autostart::init(
+                tauri_plugin_autostart::MacosLauncher::LaunchAgent,
+                Some(vec![desktop::HIDDEN_ARG]),
+            ));
+    }
+    builder
+        .plugin(tauri_plugin_opener::init())
+        .plugin(tauri_plugin_dialog::init())
+        .plugin(tauri_plugin_notification::init())
+        .plugin(tauri_plugin_apk::init())
+        .setup(|app| {
+            // Work out the shell PATH off the main thread, before anyone needs it.
+            std::thread::spawn(|| {
+                let _ = platform::search_path();
+            });
+            let dir = app.path().app_data_dir()?;
+            let state = Arc::new(AppState { store: Mutex::new(Store::load(dir)), http: sources::client() });
+            app.manage(state.clone());
+            spawn_background_checks(app.handle().clone(), state.clone());
+            tauri::async_runtime::spawn(updates::run(app.handle().clone()));
+            {
+                let (h, st) = (app.handle().clone(), state.clone());
+                tauri::async_runtime::spawn(async move { android_schedule(&h, &st).await });
+            }
+            #[cfg(desktop)]
+            {
+                let settings = state.store.blocking_lock().data.settings.clone();
+                desktop::create_tray(app.handle(), &settings)?;
+                desktop::set_autostart(app.handle(), settings.launch_at_login);
+                if desktop::started_hidden() && settings.tray {
+                    desktop::hide_main(app.handle());
+                }
+            }
+            Ok(())
+        })
+        .on_window_event(|window, event| {
+            // With the tray on, closing the window leaves Pakyard running in the menu bar.
+            #[cfg(desktop)]
+            if let tauri::WindowEvent::CloseRequested { api, .. } = event {
+                let app = window.app_handle();
+                let tray = app
+                    .try_state::<Arc<AppState>>()
+                    .and_then(|s| s.store.try_lock().ok().map(|s| s.data.settings.tray))
+                    .unwrap_or(false);
+                if tray {
+                    api.prevent_close();
+                    desktop::hide_main(app);
+                }
+            }
+            let _ = (window, event);
+        })
+        .invoke_handler(tauri::generate_handler![
+            snapshot,
+            app_preview,
+            app_add,
+            apps_check,
+            app_remove,
+            app_edit,
+            app_install,
+            app_reveal,
+            managers_detect,
+            pm_list,
+            pm_outdated,
+            pm_search,
+            pm_run,
+            workspace_add,
+            workspace_remove,
+            project_check,
+            settings_save,
+            export_data,
+            import_data,
+            import_path,
+            export_to,
+            open_url,
+            set_update_count,
+            open_system_updates,
+            second_screen,
+            self_info,
+            updates::check_for_updates,
+            updates::update_notes,
+            updates::install_update,
+            updates::open_update,
+        ])
+        .run(tauri::generate_context!())
+        .expect("error while running Pakyard");
+}

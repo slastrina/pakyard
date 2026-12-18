@@ -1,0 +1,250 @@
+//! Homebrew (macOS and Linux) and the Mac App Store via `mas`.
+
+use super::*;
+use crate::exec::capture;
+use anyhow::bail;
+use serde_json::Value;
+
+pub struct Brew;
+
+static BREW: Meta = Meta {
+    id: "brew",
+    name: "Homebrew",
+    program: "brew",
+    platforms: MAC_LINUX,
+    project: false,
+    global: true,
+    markers: &[],
+    homepage: "https://brew.sh",
+    blurb: "Formulae and casks",
+    refresh: true,
+    system: false,
+    search: true,
+};
+
+fn is_cask(p: &Package) -> bool {
+    p.kind.as_deref() == Some("cask")
+}
+
+fn brew_cmd(verb: &str, p: &Package) -> Cmd {
+    Cmd::new("brew", &[verb]).args_if(is_cask(p), &["--cask"]).arg(p.id.clone())
+}
+
+pub fn parse_brew_info(json: &str) -> Result<Vec<Package>> {
+    let v: Value = serde_json::from_str(json)?;
+    let mut out = vec![];
+    for f in v["formulae"].as_array().into_iter().flatten() {
+        // Dependencies pulled in by something else aren't the user's to manage here.
+        let requested = f["installed"][0]["installed_on_request"].as_bool().unwrap_or(true);
+        out.push(Package {
+            id: f["name"].as_str().unwrap_or_default().into(),
+            name: f["name"].as_str().unwrap_or_default().into(),
+            version: f["installed"][0]["version"].as_str().map(Into::into),
+            latest: f["versions"]["stable"].as_str().map(Into::into),
+            description: f["desc"].as_str().map(Into::into),
+            kind: Some(if requested { "formula" } else { "dependency" }.into()),
+        });
+    }
+    for c in v["casks"].as_array().into_iter().flatten() {
+        let token = c["token"].as_str().unwrap_or_default();
+        out.push(Package {
+            id: token.into(),
+            name: c["name"][0].as_str().unwrap_or(token).into(),
+            version: c["installed"].as_str().map(Into::into),
+            latest: c["version"].as_str().map(Into::into),
+            description: c["desc"].as_str().map(Into::into),
+            kind: Some("cask".into()),
+        });
+    }
+    Ok(out)
+}
+
+pub fn parse_brew_outdated(json: &str) -> Result<Vec<Package>> {
+    let v: Value = serde_json::from_str(json)?;
+    let mut out = vec![];
+    for (key, kind) in [("formulae", "formula"), ("casks", "cask")] {
+        for f in v[key].as_array().into_iter().flatten() {
+            let installed = match &f["installed_versions"] {
+                Value::Array(a) => a.last().and_then(|x| x.as_str()).map(String::from),
+                Value::String(s) => Some(s.clone()),
+                _ => None,
+            };
+            let name = f["name"].as_str().unwrap_or_default();
+            out.push(Package {
+                id: name.into(),
+                name: name.into(),
+                version: installed,
+                latest: f["current_version"].as_str().map(Into::into),
+                description: None,
+                kind: Some(kind.into()),
+            });
+        }
+    }
+    Ok(out)
+}
+
+pub fn parse_brew_search(text: &str) -> Vec<Package> {
+    let mut kind = "formula";
+    let mut out = vec![];
+    for line in text.lines() {
+        let l = line.trim();
+        if l.starts_with("==>") {
+            kind = if l.contains("Cask") { "cask" } else { "formula" };
+            continue;
+        }
+        for name in l.split_whitespace() {
+            let name = name.trim_end_matches('✔');
+            if !name.is_empty() {
+                out.push(Package { kind: Some(kind.into()), ..Package::new(name, None) });
+            }
+        }
+    }
+    out
+}
+
+#[async_trait]
+impl Manager for Brew {
+    fn meta(&self) -> &'static Meta {
+        &BREW
+    }
+    async fn list(&self, _s: &Scope) -> Result<Vec<Package>> {
+        let out = capture(&Cmd::new("brew", &["info", "--json=v2", "--installed"])).await?.stdout_or_err()?;
+        parse_brew_info(&out)
+    }
+    async fn outdated(&self, _s: &Scope) -> Result<Vec<Package>> {
+        let out = capture(&Cmd::new("brew", &["outdated", "--json=v2"])).await?;
+        // brew outdated exits non-zero when anything is outdated on some versions.
+        if out.stdout.trim_start().starts_with('{') {
+            return parse_brew_outdated(&out.stdout);
+        }
+        parse_brew_outdated(&out.stdout_or_err()?)
+    }
+    async fn search(&self, _s: &Scope, q: &str) -> Result<Vec<Package>> {
+        let out = capture(&Cmd::new("brew", &["search", q])).await?;
+        Ok(parse_brew_search(&out.stdout))
+    }
+    fn install(&self, _s: &Scope, p: &Package) -> Result<Cmd> {
+        Ok(brew_cmd("install", p))
+    }
+    fn uninstall(&self, _s: &Scope, p: &Package) -> Result<Cmd> {
+        Ok(brew_cmd("uninstall", p))
+    }
+    fn upgrade(&self, _s: &Scope, p: Option<&Package>) -> Result<Cmd> {
+        Ok(match p {
+            Some(p) => brew_cmd("upgrade", p),
+            None => Cmd::new("brew", &["upgrade"]),
+        })
+    }
+    fn refresh(&self) -> Option<Cmd> {
+        Some(Cmd::new("brew", &["update"]))
+    }
+}
+
+pub struct Mas;
+
+static MAS: Meta = Meta {
+    id: "mas",
+    name: "App Store",
+    program: "mas",
+    platforms: MAC,
+    project: false,
+    global: true,
+    markers: &[],
+    homepage: "https://github.com/mas-cli/mas",
+    blurb: "Mac App Store apps (via mas)",
+    refresh: false,
+    system: false,
+    search: true,
+};
+
+/// "497799835  Xcode  (15.2)" or "497799835 Xcode (15.1 -> 15.2)".
+pub fn parse_mas(text: &str) -> Vec<Package> {
+    text.lines()
+        .filter_map(|l| {
+            let l = l.trim();
+            let (id, rest) = l.split_once(char::is_whitespace)?;
+            if !id.chars().all(|c| c.is_ascii_digit()) {
+                return None;
+            }
+            let rest = rest.trim();
+            let (name, ver) = match rest.rfind('(') {
+                Some(i) => (rest[..i].trim(), rest[i + 1..].trim_end_matches(')').trim()),
+                None => (rest, ""),
+            };
+            let (version, latest) = match ver.split_once("->") {
+                Some((a, b)) => (Some(a.trim().to_string()), Some(b.trim().to_string())),
+                None if !ver.is_empty() => (Some(ver.to_string()), None),
+                None => (None, None),
+            };
+            Some(Package { id: id.into(), name: name.into(), version, latest, description: None, kind: None })
+        })
+        .collect()
+}
+
+#[async_trait]
+impl Manager for Mas {
+    fn meta(&self) -> &'static Meta {
+        &MAS
+    }
+    async fn version(&self) -> Option<String> {
+        let out = capture(&Cmd::new("mas", &["version"])).await.ok()?;
+        Some(format!("mas {}", out.stdout.trim()))
+    }
+    async fn list(&self, _s: &Scope) -> Result<Vec<Package>> {
+        Ok(parse_mas(&capture(&Cmd::new("mas", &["list"])).await?.stdout_or_err()?))
+    }
+    async fn outdated(&self, _s: &Scope) -> Result<Vec<Package>> {
+        Ok(parse_mas(&capture(&Cmd::new("mas", &["outdated"])).await?.stdout_or_err()?))
+    }
+    async fn search(&self, _s: &Scope, q: &str) -> Result<Vec<Package>> {
+        let out = capture(&Cmd::new("mas", &["search", q])).await?;
+        // Search lists the store's version, not an installed one.
+        Ok(parse_mas(&out.stdout).into_iter().map(|p| Package { latest: p.version, version: None, ..p }).collect())
+    }
+    fn install(&self, _s: &Scope, p: &Package) -> Result<Cmd> {
+        Ok(Cmd::new("mas", &["install", &p.id]))
+    }
+    fn uninstall(&self, _s: &Scope, p: &Package) -> Result<Cmd> {
+        if p.id.is_empty() {
+            bail!("Unknown app");
+        }
+        Ok(Cmd::new("mas", &["uninstall", &p.id]))
+    }
+    fn upgrade(&self, _s: &Scope, p: Option<&Package>) -> Result<Cmd> {
+        Ok(match p {
+            Some(p) => Cmd::new("mas", &["upgrade", &p.id]),
+            None => Cmd::new("mas", &["upgrade"]),
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn brew_outdated() {
+        let j = r#"{"formulae":[{"name":"git","installed_versions":["2.42.0"],"current_version":"2.43.0","pinned":false}],"casks":[{"name":"firefox","installed_versions":"120.0","current_version":"121.0"}]}"#;
+        let p = parse_brew_outdated(j).unwrap();
+        assert_eq!(p.len(), 2);
+        assert_eq!(p[0].latest.as_deref(), Some("2.43.0"));
+        assert_eq!(p[1].kind.as_deref(), Some("cask"));
+        assert_eq!(p[1].version.as_deref(), Some("120.0"));
+    }
+
+    #[test]
+    fn brew_search() {
+        let p = parse_brew_search("==> Formulae\nwget ✔\nwget2\n\n==> Casks\nwgetgui\n");
+        assert_eq!(p.len(), 3);
+        assert_eq!(p[0].id, "wget");
+        assert_eq!(p[2].kind.as_deref(), Some("cask"));
+    }
+
+    #[test]
+    fn mas_lines() {
+        let p = parse_mas("497799835  Xcode  (15.1 -> 15.2)\n409183694 Keynote (13.2)\n");
+        assert_eq!(p[0].name, "Xcode");
+        assert_eq!(p[0].latest.as_deref(), Some("15.2"));
+        assert_eq!(p[1].version.as_deref(), Some("13.2"));
+    }
+}

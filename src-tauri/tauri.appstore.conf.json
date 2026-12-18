@@ -1,0 +1,12 @@
+{
+  "identifier": "com.iokig.pakyard",
+  "bundle": {
+    "createUpdaterArtifacts": false,
+    "category": "public.app-category.utilities",
+    "macOS": {
+      "entitlements": "./AppStore.entitlements",
+      "files": { "embedded.provisionprofile": "./appstore.provisionprofile" },
+      "minimumSystemVersion": "12.0"
+    }
+  }
+}

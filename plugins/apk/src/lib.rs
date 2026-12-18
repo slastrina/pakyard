@@ -1,0 +1,113 @@
+//! Android-only helpers for Pakyard: install a downloaded APK through the system
+//! installer, and look up the version of an installed package. On other platforms the
+//! plugin registers nothing and every call returns [`Error::Unsupported`].
+
+use tauri::{
+    plugin::{Builder, TauriPlugin},
+    Manager, Runtime,
+};
+
+mod error;
+mod models;
+
+pub use error::{Error, Result};
+pub use models::*;
+
+#[cfg(target_os = "android")]
+mod android {
+    use super::*;
+    use tauri::plugin::PluginHandle;
+
+    pub struct Apk<R: Runtime>(pub PluginHandle<R>);
+
+    impl<R: Runtime> Apk<R> {
+        pub fn install(&self, path: &str) -> Result<InstallResponse> {
+            Ok(self.0.run_mobile_plugin("install", InstallRequest { path: path.into() })?)
+        }
+        pub fn package_info(&self, package_name: &str) -> Result<PackageInfo> {
+            Ok(self.0.run_mobile_plugin(
+                "packageInfo",
+                PackageRequest { package_name: package_name.into() },
+            )?)
+        }
+        pub fn archive_info(&self, path: &str) -> Result<PackageInfo> {
+            Ok(self.0.run_mobile_plugin("archiveInfo", InstallRequest { path: path.into() })?)
+        }
+        pub fn schedule_checks(&self, watch_file: &str, hours: u32, enabled: bool) -> Result<()> {
+            self.0.run_mobile_plugin::<serde_json::Value>(
+                "scheduleChecks",
+                serde_json::json!({ "watchFile": watch_file, "hours": hours, "enabled": enabled }),
+            )?;
+            Ok(())
+        }
+        pub fn show_secondary(&self, json: &str) -> Result<bool> {
+            let v: serde_json::Value = self.0.run_mobile_plugin("showSecondary", serde_json::json!({ "json": json }))?;
+            Ok(v["shown"].as_bool().unwrap_or(false))
+        }
+        pub fn hide_secondary(&self) -> Result<()> {
+            self.0.run_mobile_plugin::<serde_json::Value>("hideSecondary", serde_json::json!({}))?;
+            Ok(())
+        }
+        pub fn open_system_updates(&self) -> Result<()> {
+            self.0.run_mobile_plugin::<serde_json::Value>("openSystemUpdates", serde_json::json!({}))?;
+            Ok(())
+        }
+    }
+}
+
+#[cfg(not(target_os = "android"))]
+mod android {
+    use super::*;
+    use std::marker::PhantomData;
+
+    pub struct Apk<R: Runtime>(pub PhantomData<fn() -> R>);
+
+    impl<R: Runtime> Apk<R> {
+        pub fn install(&self, _path: &str) -> Result<InstallResponse> {
+            Err(Error::Unsupported)
+        }
+        pub fn package_info(&self, _package_name: &str) -> Result<PackageInfo> {
+            Err(Error::Unsupported)
+        }
+        pub fn archive_info(&self, _path: &str) -> Result<PackageInfo> {
+            Err(Error::Unsupported)
+        }
+        pub fn schedule_checks(&self, _watch_file: &str, _hours: u32, _enabled: bool) -> Result<()> {
+            Err(Error::Unsupported)
+        }
+        pub fn show_secondary(&self, _json: &str) -> Result<bool> {
+            Ok(false)
+        }
+        pub fn hide_secondary(&self) -> Result<()> {
+            Ok(())
+        }
+        pub fn open_system_updates(&self) -> Result<()> {
+            Err(Error::Unsupported)
+        }
+    }
+}
+
+pub use android::Apk;
+
+pub trait ApkExt<R: Runtime> {
+    fn apk(&self) -> &Apk<R>;
+}
+
+impl<R: Runtime, T: Manager<R>> ApkExt<R> for T {
+    fn apk(&self) -> &Apk<R> {
+        self.state::<Apk<R>>().inner()
+    }
+}
+
+pub fn init<R: Runtime>() -> TauriPlugin<R> {
+    Builder::new("apk")
+        .setup(|app, _api| {
+            #[cfg(target_os = "android")]
+            let apk = Apk(_api.register_android_plugin("com.iokig.pakyard.apk", "ApkPlugin")?);
+            #[cfg(not(target_os = "android"))]
+            let apk = Apk::<R>(std::marker::PhantomData);
+            app.manage(apk);
+            Ok(())
+        })
+        .build()
+}

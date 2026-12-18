@@ -1,0 +1,1288 @@
+// Pakyard's window: the sources pane on the left, the selected source on the right, and an
+// activity drawer that follows every command as it runs.
+
+const T = window.__TAURI__;
+const invoke = T.core.invoke;
+const listen = T.event.listen;
+const dialog = T.dialog;
+
+const $ = (sel, root = document) => root.querySelector(sel);
+const esc = (s) =>
+  String(s ?? "").replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" })[c]);
+
+// ── State ───────────────────────────────────────────────────────────────────────────
+const state = {
+  snap: null, // apps, workspaces, settings, platform
+  managers: [], // detected package managers
+  view: { kind: "updates" },
+  cache: new Map(), // "id|dir|what" → { status, data, error, at }
+  tasks: new Map(), // task id → { title, lines, done, ok, scope }
+  progress: new Map(), // app id → { stage, received, total }
+  preview: null,
+  previewBusy: false,
+  filter: "",
+  search: "",
+};
+
+const GLYPHS = {
+  softwareupdate: ["", "#6e6e73"],
+  windowsupdate: ["", "#0078d4"],
+  msstore: ["MS", "#5a4fcf"],
+  fwupd: ["FW", "#5f6b7a"],
+  brew: ["Hb", "#c4813a"],
+  mas: ["AS", "#3b82f6"],
+  winget: ["wg", "#2f6fcf"],
+  choco: ["Ch", "#7a4b2a"],
+  scoop: ["Sc", "#4f8f6a"],
+  apt: ["ap", "#b5464e"],
+  dnf: ["df", "#3c6eb4"],
+  pacman: ["pm", "#1793d1"],
+  flatpak: ["Fp", "#4a90d9"],
+  snap: ["Sn", "#e0662f"],
+  npm: ["np", "#c53635"],
+  pnpm: ["pn", "#d18f1d"],
+  yarn: ["Yn", "#2c8ebb"],
+  pip: ["pi", "#3b73a8"],
+  pipx: ["px", "#5a6cb0"],
+  poetry: ["Po", "#4d5bce"],
+  uv: ["uv", "#7c52d1"],
+  cargo: ["Rs", "#b7410e"],
+  gem: ["Gm", "#b3261e"],
+};
+
+const SYS_ICON = '<svg viewBox="0 0 20 20" style="width:14px;height:14px"><rect x="3" y="4" width="14" height="10" rx="1.5" fill="none" stroke="#fff" stroke-width="1.6"/><path d="M7.5 17h5M10 14v3" stroke="#fff" stroke-width="1.6" stroke-linecap="round"/></svg>';
+const glyph = (id) => {
+  const [t, c] = GLYPHS[id] || [id.slice(0, 2), "#666"];
+  return `<span class="glyph" style="background:${c}">${t ? esc(t) : SYS_ICON}</span>`;
+};
+
+const mgrMeta = (id) => state.managers.find((m) => m.id === id);
+const visibleManagers = () =>
+  state.managers.filter((m) => m.available && m.global && !state.snap.settings.hiddenManagers.includes(m.id));
+const systemManagers = () => visibleManagers().filter((m) => m.system);
+const packageManagers = () => visibleManagers().filter((m) => !m.system);
+const workspace = (id) => state.snap.workspaces.find((w) => w.id === id);
+const isMobile = () => state.snap?.platform.os === "android";
+
+// ── Small helpers ───────────────────────────────────────────────────────────────────
+function toast(msg, bad = false) {
+  const el = document.createElement("div");
+  el.className = "toast" + (bad ? " bad" : "");
+  el.textContent = msg;
+  $("#toasts").appendChild(el);
+  setTimeout(() => el.remove(), bad ? 7000 : 3500);
+}
+
+function ago(secs) {
+  if (!secs) return "never";
+  const d = Date.now() / 1000 - secs;
+  if (d < 60) return "just now";
+  if (d < 3600) return `${Math.floor(d / 60)}m ago`;
+  if (d < 86400) return `${Math.floor(d / 3600)}h ago`;
+  return `${Math.floor(d / 86400)}d ago`;
+}
+
+function size(n) {
+  if (!n) return "";
+  const u = ["B", "KB", "MB", "GB"];
+  let i = 0;
+  while (n >= 1024 && i < u.length - 1) (n /= 1024), i++;
+  return `${n.toFixed(i ? 1 : 0)} ${u[i]}`;
+}
+
+function newer(latest, installed) {
+  if (!latest || !installed) return false;
+  const p = (v) => String(v).match(/\d+/g)?.map(Number) || [];
+  const a = p(latest), b = p(installed);
+  for (let i = 0; i < Math.max(a.length, b.length); i++) {
+    if ((a[i] || 0) !== (b[i] || 0)) return (a[i] || 0) > (b[i] || 0);
+  }
+  return false;
+}
+
+// Casks append build ids after a comma ("4.103.0,249122"): show the human part.
+const short = (v) => (v == null ? v : String(v).split(",")[0]);
+
+function verCell(version, latest, showArrow) {
+  version = short(version);
+  latest = short(latest);
+  if (showArrow && latest && latest !== version) {
+    return `<span class="ver">${esc(version || "–")}<span class="arrow">→</span><span class="new">${esc(latest)}</span></span>`;
+  }
+  return `<span class="ver">${esc(version || latest || "")}</span>`;
+}
+
+const spinner = '<span class="spin"></span>';
+
+// ── Modal ───────────────────────────────────────────────────────────────────────────
+function modal({ title, sub = "", body = "", actions = [] }) {
+  const dlg = $("#modal");
+  dlg.innerHTML = `
+    <div class="modal-head"><h3>${esc(title)}</h3>${sub ? `<p>${sub}</p>` : ""}</div>
+    <div class="modal-body">${body}</div>
+    <div class="modal-foot"></div>`;
+  return new Promise((resolve) => {
+    const foot = $(".modal-foot", dlg);
+    for (const a of actions) {
+      const b = document.createElement("button");
+      b.className = "btn " + (a.kind || "");
+      b.textContent = a.label;
+      b.onclick = () => {
+        const v = a.value === undefined ? a.label : typeof a.value === "function" ? a.value(dlg) : a.value;
+        if (v === false) return; // validation failed: keep it open
+        dlg.close();
+        resolve(v);
+      };
+      foot.appendChild(b);
+    }
+    dlg.onclose = () => resolve(null);
+    dlg.showModal();
+  });
+}
+
+const confirmBox = (title, sub, label = "Remove") =>
+  modal({ title, sub, actions: [{ label: "Cancel", value: false, kind: "ghost" }, { label, value: true, kind: "primary" }] }).then(
+    (v) => v === true
+  );
+
+// ── Cache of package lists ──────────────────────────────────────────────────────────
+const key = (id, dir, what) => `${id}|${dir || ""}|${what}`;
+
+async function load(id, dir, what, { force = false, query = "" } = {}) {
+  const k = key(id, dir, what) + (query ? `|${query}` : "");
+  const hit = state.cache.get(k);
+  if (!force && hit && (hit.status === "loading" || Date.now() - hit.at < 5 * 60 * 1000)) return hit;
+  const entry = { status: "loading", data: hit?.data || [], at: Date.now() };
+  state.cache.set(k, entry);
+  rerender();
+  try {
+    const cmd = { list: "pm_list", outdated: "pm_outdated", search: "pm_search" }[what];
+    entry.data = await invoke(cmd, { manager: id, dir: dir || null, query });
+    entry.status = "ok";
+  } catch (e) {
+    entry.status = "error";
+    entry.error = String(e);
+  }
+  entry.at = Date.now();
+  rerender();
+  renderNav();
+  return entry;
+}
+
+const cached = (id, dir, what, query = "") => state.cache.get(key(id, dir, what) + (query ? `|${query}` : ""));
+
+function invalidate(id, dir) {
+  for (const k of [...state.cache.keys()]) if (k.startsWith(`${id}|${dir || ""}|`)) state.cache.delete(k);
+}
+
+// ── Tasks ───────────────────────────────────────────────────────────────────────────
+function taskFor(id, title) {
+  if (!state.tasks.has(id)) state.tasks.set(id, { title, lines: [], done: false, ok: true, started: Date.now() });
+  return state.tasks.get(id);
+}
+
+async function runTask({ manager, dir, action, pkg, title }) {
+  const id = `t${Date.now().toString(36)}${Math.random().toString(36).slice(2, 6)}`;
+  const t = taskFor(id, title);
+  t.scope = { manager, dir };
+  openActivity(true);
+  renderActivity();
+  try {
+    await invoke("pm_run", { task: id, manager, dir: dir || null, action, package: pkg || null });
+    toast(`${title}: done`);
+  } catch (e) {
+    toast(`${title}: ${e}`, true);
+  }
+  invalidate(manager, dir);
+  rerender();
+  renderNav();
+  // Refresh the counts quietly.
+  load(manager, dir, "outdated");
+}
+
+function openActivity(open) {
+  const el = $("#activity");
+  el.hidden = state.tasks.size === 0;
+  if (open !== undefined) el.classList.toggle("open", open);
+}
+
+function renderActivity() {
+  const el = $("#activity");
+  el.hidden = state.tasks.size === 0;
+  const tasks = [...state.tasks.entries()].reverse();
+  const running = tasks.filter(([, t]) => !t.done).length;
+  const failed = tasks.filter(([, t]) => t.done && !t.ok).length;
+  $("#activity-dot").className = "dot" + (running ? " busy" : failed ? " bad" : "");
+  $("#activity-summary").textContent = running
+    ? `${running} running · ${tasks[0][1].title}`
+    : `${tasks.length} finished${failed ? ` · ${failed} failed` : ""}`;
+  $("#activity-body").innerHTML = tasks
+    .slice(0, 12)
+    .map(
+      ([id, t]) => `
+      <div class="task">
+        <div class="task-head">${t.done ? (t.ok ? '<span class="tag good">done</span>' : '<span class="tag bad">failed</span>') : spinner}
+          <span>${esc(t.title)}</span></div>
+        <pre id="log-${esc(id)}">${esc(t.lines.slice(-400).join("\n"))}</pre>
+      </div>`
+    )
+    .join("");
+  for (const pre of $("#activity-body").querySelectorAll("pre")) pre.scrollTop = pre.scrollHeight;
+}
+
+// ── Sources pane ────────────────────────────────────────────────────────────────────
+function navItem({ view, label, icon, badge, active, sub, dim }) {
+  return `<button class="nav-item${active ? " active" : ""}${sub ? " sub" : ""}${dim ? " dim" : ""}" data-nav='${esc(
+    JSON.stringify(view)
+  )}'>${icon || ""}<span class="grow">${esc(label)}</span>${badge || ""}</button>`;
+}
+
+function countBadge(entry) {
+  if (!entry) return "";
+  if (entry.status === "loading" && !entry.data?.length) return spinner;
+  const n = entry.data?.length || 0;
+  return n ? `<span class="badge">${n}</span>` : "";
+}
+
+function same(a, b) {
+  return a.kind === b.kind && (a.id || null) === (b.id || null) && (a.ws || null) === (b.ws || null);
+}
+
+function renderNav() {
+  if (!state.snap) return;
+  const v = state.view;
+  const apps = state.snap.apps;
+  const appUpdates = apps.filter((a) => a.updateAvailable).length;
+  let total = appUpdates;
+  for (const m of visibleManagers()) total += cached(m.id, null, "outdated")?.data?.length || 0;
+
+  if (total !== state.lastCount) {
+    state.lastCount = total;
+    invoke("set_update_count", { count: total }).catch(() => {});
+  }
+  feedSecondScreen(apps);
+  const icon = (path) => `<svg viewBox="0 0 20 20" aria-hidden="true">${path}</svg>`;
+  let html = `<div class="nav-group">
+    ${navItem({
+      view: { kind: "updates" },
+      label: "Updates",
+      icon: icon('<path d="M10 3v10m0-10-4 4m4-4 4 4M4 15.5h12" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"/>'),
+      badge: total ? `<span class="badge">${total}</span>` : "",
+      active: v.kind === "updates",
+    })}
+    ${navItem({
+      view: { kind: "apps" },
+      label: "Apps from releases",
+      icon: icon('<path d="M3.5 6.5 10 3l6.5 3.5v7L10 17l-6.5-3.5v-7Zm0 0L10 10m0 0 6.5-3.5M10 10v7" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linejoin="round"/>'),
+      badge: appUpdates ? `<span class="badge">${appUpdates}</span>` : apps.length ? `<span class="badge quiet">${apps.length}</span>` : "",
+      active: v.kind === "apps",
+    })}
+  </div>`;
+
+  const sys = systemManagers();
+  if (sys.length) {
+    html += `<div class="nav-group"><div class="nav-label">System</div>`;
+    for (const m of sys) {
+      html += navItem({
+        view: { kind: "manager", id: m.id, tab: "updates" },
+        label: m.name,
+        icon: glyph(m.id),
+        badge: countBadge(cached(m.id, null, "outdated")),
+        active: v.kind === "manager" && v.id === m.id && !v.ws,
+      });
+    }
+    html += `</div>`;
+  }
+  const mgrs = packageManagers();
+  if (mgrs.length) {
+    html += `<div class="nav-group"><div class="nav-label">Package managers</div>`;
+    for (const m of mgrs) {
+      html += navItem({
+        view: { kind: "manager", id: m.id },
+        label: m.name,
+        icon: glyph(m.id),
+        badge: countBadge(cached(m.id, null, "outdated")),
+        active: v.kind === "manager" && v.id === m.id && !v.ws,
+      });
+    }
+    html += `</div>`;
+  }
+
+  if (!isMobile()) {
+    html += `<div class="nav-group"><div class="nav-label">Projects <button id="add-project" title="Add a project folder" aria-label="Add a project folder">+</button></div>`;
+    if (!state.snap.workspaces.length) {
+      html += `<button class="nav-item dim" id="add-project-2"><span class="grow">Add a project folder…</span></button>`;
+    }
+    for (const w of state.snap.workspaces) {
+      const folder = '<path d="M2.5 5.5a1 1 0 0 1 1-1h4l1.5 1.5h7.5a1 1 0 0 1 1 1v8a1 1 0 0 1-1 1h-13a1 1 0 0 1-1-1v-9.5Z" fill="none" stroke="currentColor" stroke-width="1.4"/>';
+      const single = w.managers.length === 1;
+      html += navItem({
+        view: { kind: "manager", id: w.managers[0], ws: w.id },
+        label: w.name,
+        icon: icon(folder),
+        badge: single ? countBadge(cached(w.managers[0], w.dir, "outdated")) : "",
+        active: single && v.kind === "manager" && v.ws === w.id,
+      });
+      if (!single) {
+        for (const id of w.managers) {
+          html += navItem({
+            view: { kind: "manager", id, ws: w.id },
+            label: mgrMeta(id)?.name || id,
+            icon: glyph(id),
+            badge: countBadge(cached(id, w.dir, "outdated")),
+            active: v.kind === "manager" && v.ws === w.id && v.id === id,
+            sub: true,
+          });
+        }
+      }
+    }
+    html += `</div>`;
+  }
+
+  const missing = state.managers.filter((m) => !m.available && m.global);
+  if (missing.length && !isMobile()) {
+    html += `<div class="nav-group"><div class="nav-label">Not installed</div>`;
+    for (const m of missing) {
+      html += navItem({ view: { kind: "missing", id: m.id }, label: m.name, icon: glyph(m.id), dim: true, active: v.kind === "missing" && v.id === m.id });
+    }
+    html += `</div>`;
+  }
+
+  if (state.self?.newer) {
+    html += `<button class="self-update" data-nav='${esc(JSON.stringify({ kind: "settings" }))}'>Pakyard ${esc(state.self.latest)} is out<span>See what's new →</span></button>`;
+  }
+  $("#nav").innerHTML = html;
+  $("#nav-settings").classList.toggle("active", v.kind === "settings");
+  for (const b of $("#nav").querySelectorAll("[data-nav]")) b.onclick = () => go(JSON.parse(b.dataset.nav));
+  for (const id of ["add-project", "add-project-2"]) {
+    const b = document.getElementById(id);
+    if (b) b.onclick = addProject;
+  }
+}
+
+function go(view) {
+  if (view.kind === "manager" && !view.tab) view.tab = state.view.kind === "updates" ? "updates" : "installed";
+  state.view = view;
+  state.filter = "";
+  try {
+    localStorage.setItem("pakyard.view", JSON.stringify(view));
+  } catch {}
+  $("#shell").classList.remove("drawer");
+  renderNav();
+  render();
+  $("#content").scrollTop = 0;
+}
+
+// Dual-screen devices: the other display lists what needs updating.
+let lastBoard = "";
+function feedSecondScreen(apps) {
+  if (!isMobile()) return;
+  if (!state.snap.settings.secondScreen) {
+    if (lastBoard) invoke("second_screen", { json: null }).catch(() => {});
+    lastBoard = "";
+    return;
+  }
+  const items = apps
+    .filter((a) => a.updateAvailable || (!a.installedVersion && a.latest))
+    .map((a) => ({ name: a.name, from: a.installedVersion || "", to: a.latest?.version || "" }));
+  const board = JSON.stringify({
+    title: "pakyard",
+    subtitle: items.length ? `${items.length} ready to install or update` : `All ${apps.length} apps are current`,
+    items,
+  });
+  if (board === lastBoard) return;
+  lastBoard = board;
+  invoke("second_screen", { json: board }).catch(() => {});
+}
+
+// ── Header ──────────────────────────────────────────────────────────────────────────
+function header(title, subtitle, actions = []) {
+  $("#title").innerHTML = title;
+  $("#subtitle").textContent = subtitle || "";
+  const box = $("#top-actions");
+  box.innerHTML = "";
+  for (const a of actions) {
+    const b = document.createElement("button");
+    b.className = "btn " + (a.kind || "");
+    b.innerHTML = (a.icon || "") + `<span class="label">${esc(a.label)}</span>`;
+    b.title = a.title || a.label;
+    b.disabled = !!a.disabled;
+    b.onclick = a.onClick;
+    box.appendChild(b);
+  }
+}
+
+const ICON_REFRESH = '<svg viewBox="0 0 20 20"><path d="M16 10a6 6 0 1 1-1.8-4.3M16 4v3.5h-3.5" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"/></svg>';
+const ICON_UP = '<svg viewBox="0 0 20 20"><path d="M10 15V5m0 0-4 4m4-4 4 4" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"/></svg>';
+
+// ── Rendering ───────────────────────────────────────────────────────────────────────
+let renderQueued = false;
+function rerender() {
+  if (renderQueued) return;
+  renderQueued = true;
+  requestAnimationFrame(() => {
+    renderQueued = false;
+    render(true);
+  });
+}
+
+function render(soft = false) {
+  if (!state.snap) return;
+  // Keep focus and caret in the filter/search box across re-renders.
+  const focused = document.activeElement?.id;
+  const caret = document.activeElement?.selectionStart;
+  // Background refreshes re-render the page: keep anything half-typed.
+  const typed = new Map();
+  if (soft) {
+    for (const el of $("#content").querySelectorAll("input[id], textarea[id], select[id]")) {
+      typed.set(el.id, el.type === "checkbox" ? el.checked : el.value);
+    }
+  }
+  const v = state.view;
+  if (v.kind === "updates") renderUpdates();
+  else if (v.kind === "apps") renderApps();
+  else if (v.kind === "manager") renderManager();
+  else if (v.kind === "missing") renderMissing();
+  else if (v.kind === "settings") renderSettings(soft);
+  for (const [id, val] of typed) {
+    const el = document.getElementById(id);
+    if (!el) continue;
+    if (el.type === "checkbox") el.checked = val;
+    else el.value = val;
+  }
+  if (focused) {
+    const el = document.getElementById(focused);
+    if (el && el !== document.activeElement) {
+      el.focus();
+      if (caret != null && el.setSelectionRange) el.setSelectionRange(caret, caret);
+    }
+  }
+}
+
+function pkgRow(p, { manager, dir, mode, installedIds }) {
+  const meta = [p.name !== p.id ? p.id : "", p.description].filter(Boolean).join(" · ");
+  const kindTag = p.kind && !["formula"].includes(p.kind) ? `<span class="tag${p.kind === "cask" ? " accent" : ""}">${esc(p.kind)}</span>` : "";
+  let actions = "";
+  const data = esc(JSON.stringify(p));
+  if (mode === "search") {
+    actions = installedIds?.has(p.id)
+      ? '<span class="tag good">installed</span>'
+      : `<button class="btn small primary" data-act="install" data-pkg='${data}'>Install</button>`;
+  } else {
+    const up = mode === "updates" || (p.latest && newer(p.latest, p.version));
+    if (up) actions += `<button class="btn small primary" data-act="upgrade" data-pkg='${data}'>Update</button>`;
+    if (mode !== "updates" && !mgrMeta(manager)?.system) actions += `<button class="btn small ghost danger" data-act="uninstall" data-pkg='${data}'>Remove</button>`;
+  }
+  return `<div class="row" data-manager="${esc(manager)}" data-dir="${esc(dir || "")}">
+    <div><div class="name">${esc(p.name)}${kindTag}</div>${meta ? `<div class="meta">${esc(meta)}</div>` : ""}</div>
+    ${verCell(p.version, p.latest, mode !== "search")}
+    <div class="actions">${actions}</div>
+  </div>`;
+}
+
+function wirePkgActions(root) {
+  for (const b of root.querySelectorAll("[data-act]")) {
+    b.onclick = async () => {
+      const row = b.closest(".row");
+      const manager = row.dataset.manager;
+      const dir = row.dataset.dir || null;
+      const pkg = JSON.parse(b.dataset.pkg);
+      const act = b.dataset.act;
+      const m = mgrMeta(manager);
+      if (act === "uninstall" && !(await confirmBox(`Remove ${pkg.name}?`, `${esc(m?.name || manager)} will uninstall it${dir ? ` from ${esc(dir)}` : ""}.`))) return;
+      b.disabled = true;
+      b.innerHTML = spinner;
+      const verb = { install: "Installing", uninstall: "Removing", upgrade: "Updating" }[act];
+      await runTask({ manager, dir, action: act, pkg, title: `${verb} ${pkg.name} (${m?.name || manager})` });
+    };
+  }
+}
+
+function listBlock(entry, rows, emptyMsg) {
+  if (!entry || (entry.status === "loading" && !entry.data.length)) return `<div class="list"><div class="loading">${spinner} Asking the package manager…</div></div>`;
+  if (entry.status === "error") return `<div class="notice bad selectable">${esc(entry.error)}</div>`;
+  if (!rows.length) return `<div class="empty"><p>${esc(emptyMsg)}</p></div>`;
+  return `<div class="list">${rows.join("")}</div>`;
+}
+
+// ── Updates (everything) ────────────────────────────────────────────────────────────
+function renderUpdates() {
+  const apps = state.snap.apps.filter((a) => a.updateAvailable);
+  const mgrs = visibleManagers();
+  let anyLoading = false;
+  let total = apps.length;
+  let html = "";
+
+  if (apps.length) {
+    html += `<div class="section"><div class="section-head"><h2>Apps from releases <span class="count">${apps.length}</span></h2>
+      <button class="btn small" id="update-all-apps">Update all</button></div>
+      <div class="list">${apps.map(appRow).join("")}</div></div>`;
+  }
+  const scopes = [...mgrs.map((m) => ({ m, dir: null, label: m.name }))];
+  for (const w of state.snap.workspaces) for (const id of w.managers) {
+    const m = mgrMeta(id);
+    if (m?.available) scopes.push({ m, dir: w.dir, label: `${w.name} · ${m.name}` });
+  }
+  for (const { m, dir, label } of scopes) {
+    const e = cached(m.id, dir, "outdated");
+    if (!e) load(m.id, dir, "outdated");
+    if (!e || e.status === "loading") anyLoading = true;
+    const n = e?.data?.length || 0;
+    total += n;
+    if (e?.status === "error") {
+      html += `<div class="section"><div class="section-head"><h2>${glyph(m.id)} ${esc(label)}</h2></div><div class="notice bad selectable">${esc(e.error)}</div></div>`;
+      continue;
+    }
+    if (!n) continue;
+    html += `<div class="section"><div class="section-head"><h2>${glyph(m.id)} ${esc(label)} <span class="count">${n}</span></h2>
+      <button class="btn small" data-upall="${esc(m.id)}" data-dir="${esc(dir || "")}">Update all</button></div>
+      <div class="list">${e.data.map((p) => pkgRow(p, { manager: m.id, dir, mode: "updates" })).join("")}</div></div>`;
+  }
+  if (anyLoading) {
+    const waiting = scopes.filter(({ m, dir }) => cached(m.id, dir, "outdated")?.status !== "ok" && cached(m.id, dir, "outdated")?.status !== "error");
+    html += `<div class="loading">${spinner} Checking ${esc(waiting.map((s) => s.label).join(", "))}…</div>`;
+  }
+  if (!html) {
+    html = `<div class="empty"><img src="mark.svg" alt=""><h3>All caught up</h3><p>${
+      state.snap.apps.length || mgrs.length
+        ? "Every app and package Pakyard watches is on its newest version."
+        : "Add an app from its GitHub, GitLab or Codeberg releases to start tracking it."
+    }</p>${state.snap.apps.length ? "" : `<button class="btn primary" id="go-apps">Add an app</button>`}
+    <p class="iokig-line">Pakyard is free, from <a href="#" data-href="https://iokig.com">iokig</a>. <a href="#" data-href="https://ko-fi.com/slastrina">Buy us a coffee</a> if it helps.</p></div>`;
+  }
+  header("Updates", anyLoading ? "Checking…" : total ? `${total} update${total === 1 ? "" : "s"} waiting` : "Everything is current", [
+    { label: "Check again", icon: ICON_REFRESH, onClick: refreshEverything },
+  ]);
+  const c = $("#content");
+  c.innerHTML = html;
+  wirePkgActions(c);
+  wireAppRows(c);
+  $("#go-apps", c)?.addEventListener("click", () => go({ kind: "apps" }));
+  for (const a of c.querySelectorAll("[data-href]")) a.onclick = (e) => { e.preventDefault(); invoke("open_url", { url: a.dataset.href }); };
+  $("#update-all-apps", c)?.addEventListener("click", async () => {
+    for (const a of apps) await installApp(a.id);
+  });
+  for (const b of c.querySelectorAll("[data-upall]")) {
+    b.onclick = () => {
+      const m = mgrMeta(b.dataset.upall);
+      runTask({ manager: m.id, dir: b.dataset.dir || null, action: "upgradeall", title: `Updating everything (${m.name})` });
+    };
+  }
+}
+
+async function refreshEverything() {
+  for (const k of [...state.cache.keys()]) if (k.endsWith("|outdated")) state.cache.delete(k);
+  rerender();
+  try {
+    const apps = await invoke("apps_check", { ids: null });
+    state.snap.apps = apps;
+  } catch (e) {
+    toast(String(e), true);
+  }
+  renderNav();
+  rerender();
+}
+
+// ── Apps from releases ──────────────────────────────────────────────────────────────
+function hostLabel(repo) {
+  return repo.kind === "github" ? "GitHub" : repo.kind === "gitlab" ? "GitLab" : repo.host;
+}
+
+function avatar(app) {
+  const owner = app.repo.path.split("/")[0];
+  const letter = esc(app.name.slice(0, 1).toUpperCase());
+  if (app.repo.kind === "github") {
+    return `<div class="avatar" data-letter="${letter}"><img src="https://github.com/${encodeURIComponent(owner)}.png?size=80" alt=""></div>`;
+  }
+  return `<div class="avatar">${letter}</div>`;
+}
+
+function appRow(a) {
+  const prog = state.progress.get(a.id);
+  const latest = a.latest?.version;
+  let status = `${esc(a.repo.path)} · ${esc(hostLabel(a.repo))}${a.installedVersion ? "" : " · not installed"}`;
+  if (a.lastError) status = `<span class="error-text">${esc(a.lastError)}</span>`;
+  else if (!a.latest) status += " · no releases yet";
+  else if (!a.candidates.length) status += ` · <span class="error-text">no download for this device</span>`;
+  let action;
+  if (prog) {
+    const pct = prog.total ? Math.round((prog.received / prog.total) * 100) : 0;
+    action = `<div><div class="meta">${prog.stage === "download" ? `Downloading ${pct ? pct + "%" : ""}` : "Installing…"}</div>
+      <div class="progress${prog.stage !== "download" || !pct ? " indeterminate" : ""}"><i style="width:${pct}%"></i></div></div>`;
+  } else if (a.candidates.length) {
+    const store = state.snap.edition === "store";
+    const label = store ? "Download" : !a.installedVersion ? "Install" : a.updateAvailable ? "Update" : "Reinstall";
+    action = `<button class="btn small ${label === "Reinstall" ? "ghost" : "primary"}" data-app-install="${esc(a.id)}">${label}</button>`;
+  } else action = "";
+  return `<div class="row app-row" data-app="${esc(a.id)}">
+    ${avatar(a)}
+    <div style="min-width:0"><div class="name">${esc(a.name)}${a.latest?.prerelease ? '<span class="tag">pre-release</span>' : ""}</div><div class="meta">${status}</div></div>
+    ${verCell(a.installedVersion, latest, !!a.installedVersion && a.updateAvailable)}
+    <div class="actions">${action}<button class="icon-btn" data-app-more="${esc(a.id)}" aria-label="Details for ${esc(a.name)}">
+      <svg viewBox="0 0 20 20"><circle cx="5" cy="10" r="1.4" fill="currentColor"/><circle cx="10" cy="10" r="1.4" fill="currentColor"/><circle cx="15" cy="10" r="1.4" fill="currentColor"/></svg></button></div>
+  </div>`;
+}
+
+function wireAppRows(root) {
+  for (const img of root.querySelectorAll(".avatar img")) {
+    img.onerror = () => img.replaceWith(document.createTextNode(img.parentElement?.dataset.letter || ""));
+  }
+  for (const b of root.querySelectorAll("[data-app-install]")) b.onclick = () => installApp(b.dataset.appInstall);
+  for (const b of root.querySelectorAll("[data-app-more]")) b.onclick = () => appDetails(b.dataset.appMore);
+}
+
+async function installApp(id, asset = null) {
+  const a = state.snap.apps.find((x) => x.id === id);
+  if (!a) return;
+  if (state.snap.edition === "store") {
+    // Store builds open the download; "I've installed it" records the version.
+    try {
+      await invoke("app_install", { id, asset });
+      const ok = await modal({
+        title: `Downloading ${a.name} ${a.latest?.version || ""}`,
+        sub: "Open the file to install it. Pakyard will compare future releases with this version.",
+        actions: [{ label: "Not yet", value: false, kind: "ghost" }, { label: "I've installed it", value: true, kind: "primary" }],
+      });
+      if (ok) replaceApp(await invoke("app_edit", { edit: { id, installedVersion: a.latest?.version || "" } }));
+      renderNav();
+      rerender();
+    } catch (e) {
+      toast(String(e), true);
+    }
+    return;
+  }
+  taskFor(`app:${id}`, `${a.installedVersion ? "Updating" : "Installing"} ${a.name}`);
+  state.progress.set(id, { stage: "download", received: 0, total: 0 });
+  rerender();
+  try {
+    const updated = await invoke("app_install", { id, asset });
+    replaceApp(updated);
+    toast(`${a.name} ${updated.installedVersion || ""} is ready`);
+  } catch (e) {
+    toast(`${a.name}: ${e}`, true);
+  }
+  state.progress.delete(id);
+  renderNav();
+  rerender();
+}
+
+function replaceApp(updated) {
+  const i = state.snap.apps.findIndex((x) => x.id === updated.id);
+  if (i >= 0) state.snap.apps[i] = updated;
+  else state.snap.apps.push(updated);
+}
+
+function renderApps() {
+  const apps = [...state.snap.apps].sort((a, b) => (b.updateAvailable - a.updateAvailable) || a.name.localeCompare(b.name));
+  header("Apps from releases", `${apps.length} tracked · GitHub, GitLab and Codeberg`, [
+    { label: "Check now", icon: ICON_REFRESH, onClick: refreshEverything },
+  ]);
+  const p = state.preview;
+  let html = `<form class="add-box" id="add-form">
+      <input class="field" id="add-url" placeholder="Paste a repository link: github.com/owner/app, gitlab.com/group/app, codeberg.org/owner/app" autocomplete="off" spellcheck="false">
+      <button class="btn primary" type="submit" ${state.previewBusy ? "disabled" : ""}>${state.previewBusy ? spinner : ""}Look up</button>
+    </form>`;
+  if (p) {
+    const best = p.candidates[0];
+    html += `<div class="preview">
+      <h3>${esc(p.repo.path)}</h3>
+      <div class="meta">${esc(hostLabel(p.repo))} · ${p.releaseCount} release${p.releaseCount === 1 ? "" : "s"}${
+        p.latest ? ` · newest <b>${esc(p.latest.version)}</b>${p.latest.publishedAt ? ` on ${esc(p.latest.publishedAt.slice(0, 10))}` : ""}` : ""
+      }</div>
+      ${
+        p.alreadyTracked
+          ? '<p class="error-text">Already in your yard.</p>'
+          : !p.latest
+            ? '<p class="error-text">No releases yet: Pakyard will watch for the first one.</p>'
+            : best
+              ? `<p class="meta">Pakyard would install <code>${esc(best.name)}</code>${best.size ? ` (${size(best.size)})` : ""}${
+                  p.candidates.length > 1 ? `, one of ${p.candidates.length} that fit this device` : ""
+                }.</p>`
+              : `<p class="error-text">The newest release has no download for this device. Set a file filter below if the name is unusual.</p>`
+      }
+      <div class="grid">
+        <label class="stack">Name<input class="field" id="pv-name" value="${esc(p.name)}"></label>
+        <label class="stack">Version you already have (optional)<input class="field" id="pv-installed" placeholder="leave blank if none"></label>
+        <label class="stack">File filter (regular expression, optional)<input class="field" id="pv-filter" placeholder="e.g. arm64.*\\.dmg$" spellcheck="false"></label>
+      </div>
+      <label class="check"><input type="checkbox" id="pv-pre"> Include pre-releases</label>
+      <div class="toolbar" style="margin:14px 0 0">
+        <button class="btn primary" id="pv-add" ${p.alreadyTracked ? "disabled" : ""}>Track</button>
+        <button class="btn" id="pv-add-install" ${p.alreadyTracked || !best ? "disabled" : ""}>Track and install</button>
+        <button class="btn ghost" id="pv-cancel">Cancel</button>
+      </div>
+    </div>`;
+  }
+  if (!apps.length && !p) {
+    html += `<div class="empty"><img src="mark.svg" alt=""><h3>Your yard is empty</h3>
+      <p>Paste the link to any project that publishes releases. Pakyard picks the right download for this ${esc(
+        state.snap.platform.os === "android" ? "phone" : "computer"
+      )}, installs it, and tells you when there's a new version.</p>
+      <button class="btn" id="import-btn">Import a list…</button></div>`;
+  } else if (apps.length) {
+    html += `<div class="list">${apps.map(appRow).join("")}</div>`;
+  }
+  const c = $("#content");
+  const typed = $("#add-url")?.value || "";
+  c.innerHTML = html;
+  $("#add-url").value = typed;
+  wireAppRows(c);
+  $("#add-form").onsubmit = async (e) => {
+    e.preventDefault();
+    const url = $("#add-url").value.trim();
+    if (!url) return;
+    state.previewBusy = true;
+    rerender();
+    try {
+      state.preview = await invoke("app_preview", { url, prereleases: false });
+      state.preview.url = url;
+    } catch (err) {
+      toast(String(err), true);
+    }
+    state.previewBusy = false;
+    rerender();
+  };
+  $("#import-btn", c)?.addEventListener("click", importList);
+  if (p) {
+    $("#pv-pre").onchange = async (e) => {
+      try {
+        const keep = state.preview.url;
+        state.preview = await invoke("app_preview", { url: keep, prereleases: e.target.checked });
+        state.preview.url = keep;
+        rerender();
+        setTimeout(() => ($("#pv-pre").checked = e.target.checked));
+      } catch (err) {
+        toast(String(err), true);
+      }
+    };
+    $("#pv-cancel").onclick = () => {
+      state.preview = null;
+      rerender();
+    };
+    const add = async (andInstall) => {
+      try {
+        const app = await invoke("app_add", {
+          app: {
+            url: state.preview.url,
+            name: $("#pv-name").value,
+            installedVersion: $("#pv-installed").value || null,
+            options: { prereleases: $("#pv-pre").checked, assetFilter: $("#pv-filter").value || null, androidPackage: null },
+          },
+        });
+        replaceApp(app);
+        state.preview = null;
+        $("#add-url").value = "";
+        renderNav();
+        rerender();
+        toast(`Tracking ${app.name}`);
+        if (andInstall) installApp(app.id);
+      } catch (err) {
+        toast(String(err), true);
+      }
+    };
+    $("#pv-add").onclick = () => add(false);
+    $("#pv-add-install").onclick = () => add(true);
+  }
+}
+
+async function appDetails(id) {
+  const a = state.snap.apps.find((x) => x.id === id);
+  if (!a) return;
+  const r = a.latest;
+  const cands = a.candidates;
+  const body = `
+    <div class="form-grid">
+      <label>Name<input class="field" id="d-name" value="${esc(a.name)}"></label>
+      <label>Installed version (blank if not installed)<input class="field" id="d-installed" value="${esc(a.installedVersion || "")}"></label>
+      <label>File filter (regular expression)<input class="field" id="d-filter" value="${esc(a.options.assetFilter || "")}" spellcheck="false"></label>
+      ${isMobile() ? `<label>Android package<input class="field" id="d-pkg" value="${esc(a.options.androidPackage || "")}" placeholder="read from the APK on install"></label>` : ""}
+      <label class="check"><input type="checkbox" id="d-pre" ${a.options.prereleases ? "checked" : ""}> Include pre-releases</label>
+    </div>
+    ${
+      cands.length > 1
+        ? `<h4 style="margin:18px 0 8px">Downloads that fit this device</h4><div class="asset-pick">${cands
+            .map(
+              (c, i) => `<label><input type="radio" name="asset" value="${esc(c.name)}" ${i === 0 ? "checked" : ""}>${esc(c.name)}<small>${size(c.size)}</small></label>`
+            )
+            .join("")}</div>`
+        : ""
+    }
+    ${r ? `<h4 style="margin:18px 0 6px">${esc(r.title)} <span class="tag">${esc(r.version)}</span></h4><div class="notes selectable">${esc(r.notes || "No release notes.").slice(0, 6000)}</div>` : ""}`;
+  const choice = await modal({
+    title: a.name,
+    sub: `${esc(a.repo.path)} · checked ${ago(a.lastChecked)}${a.installedPath ? ` · ${esc(a.installedPath)}` : ""}`,
+    body,
+    actions: [
+      { label: "Stop tracking", value: "remove", kind: "ghost danger" },
+      { label: "Open page", value: "open", kind: "ghost" },
+      ...(a.installedPath && !isMobile() ? [{ label: "Show", value: "reveal", kind: "ghost" }] : []),
+      ...(cands.length ? [{ label: "Install selected", value: (d) => "install:" + ($('input[name="asset"]:checked', d)?.value || ""), kind: "" }] : []),
+      {
+        label: "Save",
+        kind: "primary",
+        value: (d) => ({
+          name: $("#d-name", d).value,
+          installedVersion: $("#d-installed", d).value,
+          options: {
+            prereleases: $("#d-pre", d).checked,
+            assetFilter: $("#d-filter", d).value || null,
+            androidPackage: $("#d-pkg", d)?.value || a.options.androidPackage || null,
+          },
+        }),
+      },
+    ],
+  });
+  if (!choice) return;
+  if (choice === "remove") {
+    if (await confirmBox(`Stop tracking ${a.name}?`, "The app stays installed; Pakyard just stops watching it.", "Stop tracking")) {
+      await invoke("app_remove", { id });
+      state.snap.apps = state.snap.apps.filter((x) => x.id !== id);
+      renderNav();
+      rerender();
+    }
+  } else if (choice === "open") {
+    invoke("open_url", { url: r?.htmlUrl || `https://${a.repo.host}/${a.repo.path}` }).catch((e) => toast(String(e), true));
+  } else if (choice === "reveal") {
+    invoke("app_reveal", { id }).catch((e) => toast(String(e), true));
+  } else if (typeof choice === "string" && choice.startsWith("install:")) {
+    installApp(id, choice.slice(8) || null);
+  } else if (typeof choice === "object") {
+    try {
+      replaceApp(await invoke("app_edit", { edit: { id, ...choice } }));
+      renderNav();
+      rerender();
+    } catch (e) {
+      toast(String(e), true);
+    }
+  }
+}
+
+// ── One package manager (global or in a project) ────────────────────────────────────
+function renderManager() {
+  const v = state.view;
+  const m = mgrMeta(v.id);
+  const ws = v.ws ? workspace(v.ws) : null;
+  const dir = ws?.dir || null;
+  if (!m) return;
+
+  const installed = cached(m.id, dir, "list");
+  const outdated = cached(m.id, dir, "outdated");
+  if (!installed) load(m.id, dir, "list");
+  if (!outdated) load(m.id, dir, "outdated");
+
+  const tabs = [
+    ["installed", "Installed", installed?.data?.length ? `<span class="badge quiet">${installed.data.length}</span>` : ""],
+    ["updates", "Updates", outdated?.data?.length ? `<span class="badge">${outdated.data.length}</span>` : outdated?.status === "loading" ? spinner : ""],
+    ...(m.search ? [["search", ws ? "Add packages" : "Search", ""]] : []),
+  ];
+  if (m.system) tabs[0][1] = "Installed";
+
+  const sub = ws ? `${ws.dir}` : `${m.version || m.name} · ${m.blurb}`;
+  const actions = [{ label: "Refresh", icon: ICON_REFRESH, onClick: () => { invalidate(m.id, dir); rerender(); renderNav(); } }];
+  if (m.refresh && !ws) actions.unshift({ label: "Update index", title: `Fetch the newest package lists (${m.name})`, kind: "ghost", onClick: () => runTask({ manager: m.id, dir: null, action: "refresh", title: `Updating ${m.name}'s package index` }) });
+  if (outdated?.data?.length) actions.push({ label: "Update all", icon: ICON_UP, kind: "primary", onClick: () => runTask({ manager: m.id, dir, action: "upgradeall", title: `Updating everything (${m.name}${ws ? ` in ${ws.name}` : ""})` }) });
+  if (ws) actions.push({ label: "Remove project", kind: "ghost", onClick: () => removeProject(ws) });
+  if (m.system && m.id !== "msstore") actions.splice(1, 0, { label: "Open system settings", kind: "ghost", onClick: () => invoke("open_system_updates").catch((e) => toast(String(e), true)) });
+  header(`${glyph(m.id)} ${esc(ws ? `${ws.name} · ${m.name}` : m.name)}`, sub, actions);
+
+  let html = `<div class="tabs">${tabs
+    .map(([id, label, badge]) => `<button class="tab${v.tab === id ? " active" : ""}" data-tab="${id}">${label}${badge}</button>`)
+    .join("")}</div>`;
+
+  if (v.tab === "installed") {
+    const f = state.filter.toLowerCase();
+    const outMap = new Map((outdated?.data || []).map((p) => [p.id, p.latest]));
+    let rows = (installed?.data || []).map((p) => ({ ...p, latest: outMap.get(p.id) || null }));
+    const deps = rows.filter((p) => p.kind === "dependency").length;
+    const showDeps = state.showDeps;
+    if (!showDeps) rows = rows.filter((p) => p.kind !== "dependency");
+    if (f) rows = rows.filter((p) => `${p.id} ${p.name} ${p.description || ""}`.toLowerCase().includes(f));
+    const shown = rows.slice(0, 400);
+    html += `<div class="toolbar"><input class="field" id="filter" placeholder="Filter ${installed?.data?.length || ""} packages" value="${esc(state.filter)}" autocomplete="off" spellcheck="false">
+      ${deps ? `<label class="check"><input type="checkbox" id="show-deps" ${showDeps ? "checked" : ""}> Show ${deps} dependencies</label>` : ""}</div>`;
+    html += listBlock(installed, shown.map((p) => pkgRow(p, { manager: m.id, dir, mode: "installed" })), f ? "Nothing matches that filter." : "Nothing installed yet.");
+    if (rows.length > shown.length) html += `<p class="meta" style="margin-top:10px">Showing the first ${shown.length} of ${rows.length}: filter to find the rest.</p>`;
+  } else if (v.tab === "updates") {
+    html += listBlock(outdated, (outdated?.data || []).map((p) => pkgRow(p, { manager: m.id, dir, mode: "updates" })), "Everything here is on its newest version.");
+  } else {
+    const q = state.search.trim();
+    const res = q ? cached(m.id, dir, "search", q) : null;
+    const installedIds = new Set((installed?.data || []).map((p) => p.id));
+    html += `<form class="toolbar" id="search-form"><input class="field" id="search" placeholder="Search ${esc(m.name)}${
+      ["pip", "pipx", "poetry", "uv"].includes(m.id) ? " (exact PyPI name)" : ""
+    }" value="${esc(state.search)}" autocomplete="off" spellcheck="false"><button class="btn primary">Search</button></form>`;
+    if (q && res) html += listBlock(res, res.data.map((p) => pkgRow(p, { manager: m.id, dir, mode: "search", installedIds })), `No results for “${q}”.`);
+  }
+  const c = $("#content");
+  c.innerHTML = html;
+  for (const b of c.querySelectorAll("[data-tab]")) b.onclick = () => { state.view.tab = b.dataset.tab; render(); };
+  const filter = $("#filter", c);
+  if (filter) filter.oninput = (e) => { state.filter = e.target.value; rerender(); };
+  const deps = $("#show-deps", c);
+  if (deps) deps.onchange = (e) => { state.showDeps = e.target.checked; rerender(); };
+  const sf = $("#search-form", c);
+  if (sf) {
+    sf.onsubmit = (e) => {
+      e.preventDefault();
+      state.search = $("#search", c).value;
+      if (state.search.trim()) load(m.id, dir, "search", { query: state.search.trim(), force: true });
+    };
+    if (!state.search) $("#search", c).focus();
+  }
+  wirePkgActions(c);
+}
+
+function renderMissing() {
+  const m = mgrMeta(state.view.id);
+  header(`${glyph(m.id)} ${esc(m.name)}`, "Not installed on this computer");
+  $("#content").innerHTML = `<div class="empty"><h3>${esc(m.name)} isn't installed</h3>
+    <p>${esc(m.blurb)}. Pakyard looks for <code>${esc(m.program)}</code> on your PATH; install it and it shows up here.</p>
+    <button class="btn primary" id="get">Get ${esc(m.name)}</button>
+    <button class="btn ghost" id="hide">Hide from the list</button></div>`;
+  $("#get").onclick = () => invoke("open_url", { url: m.homepage });
+  $("#hide").onclick = async () => {
+    state.snap.settings.hiddenManagers.push(m.id);
+    state.managers = state.managers.filter((x) => x.id !== m.id || x.available);
+    await saveSettings();
+    go({ kind: "updates" });
+  };
+}
+
+// ── Projects ────────────────────────────────────────────────────────────────────────
+async function addProject() {
+  let dir;
+  try {
+    dir = await dialog.open({ directory: true, multiple: false, title: "Choose a project folder" });
+  } catch (e) {
+    return toast(String(e), true);
+  }
+  if (!dir) return;
+  try {
+    const ws = await invoke("workspace_add", { dir, managers: null });
+    if (!state.snap.workspaces.find((w) => w.id === ws.id)) state.snap.workspaces.push(ws);
+    const missing = ws.managers.filter((id) => !mgrMeta(id)?.available);
+    if (missing.length) toast(`${ws.name} uses ${missing.join(", ")}, which isn't installed`, true);
+    go({ kind: "manager", id: ws.managers[0], ws: ws.id, tab: "installed" });
+  } catch (e) {
+    toast(String(e), true);
+  }
+}
+
+async function removeProject(ws) {
+  if (!(await confirmBox(`Remove ${ws.name} from Pakyard?`, "The folder and its packages stay as they are.", "Remove"))) return;
+  await invoke("workspace_remove", { id: ws.id });
+  state.snap.workspaces = state.snap.workspaces.filter((w) => w.id !== ws.id);
+  go({ kind: "updates" });
+}
+
+// ── Settings ────────────────────────────────────────────────────────────────────────
+async function saveSettings() {
+  try {
+    state.snap.settings = await invoke("settings_save", { settings: state.snap.settings });
+    applyTheme();
+  } catch (e) {
+    toast(String(e), true);
+  }
+}
+
+function applyTheme() {
+  const t = state.snap?.settings.theme || "system";
+  const light = t === "light" || (t === "system" && matchMedia("(prefers-color-scheme: light)").matches);
+  document.documentElement.dataset.theme = light ? "light" : "dark";
+}
+
+function renderSettings(soft) {
+  header("Settings", `Pakyard ${state.snap.version} · ${state.snap.platform.os} ${state.snap.platform.arch}`);
+  if (soft && $("#settings-form")) return; // don't clobber what's being typed
+  const s = state.snap.settings;
+  const togg = state.managers
+    .map(
+      (m) => `<label class="check"><input type="checkbox" data-mgr="${esc(m.id)}" ${s.hiddenManagers.includes(m.id) ? "" : "checked"}>
+      ${glyph(m.id)} ${esc(m.name)}${m.available ? "" : ' <span class="tag">not found</span>'}</label>`
+    )
+    .join("");
+  $("#content").innerHTML = `<form class="settings" id="settings-form">
+    <fieldset><legend>Updates</legend>
+      <div class="set"><div>Check for new releases<p>Pakyard checks tracked apps in the background while it's open.</p></div>
+        <select class="field" id="s-every">${[[0, "Never"], [1, "Every hour"], [6, "Every 6 hours"], [12, "Every 12 hours"], [24, "Daily"]]
+          .map(([v, l]) => `<option value="${v}" ${s.checkEveryHours === v ? "selected" : ""}>${l}</option>`)
+          .join("")}</select></div>
+      ${
+        isMobile() || state.snap.edition === "store"
+          ? ""
+          : `<div class="set"><div>Package managers and system updates<p>Background checks also ask every package manager and the system for updates.</p></div>
+        <label class="check"><input type="checkbox" id="s-managers" ${s.checkManagers ? "checked" : ""}> Include them</label></div>`
+      }
+      ${
+        isMobile()
+          ? `<div class="set"><div>When Pakyard is closed<p>Android checks your apps every few hours in the background and notifies you. Nothing is sent anywhere but the release sites.</p></div>
+        <label class="check"><input type="checkbox" id="s-bg" ${s.backgroundAndroid ? "checked" : ""}> Keep checking</label></div>
+        <div class="set"><div>Second screen<p>On dual-screen devices, show what needs updating on the other screen.</p></div>
+        <label class="check"><input type="checkbox" id="s-second" ${s.secondScreen ? "checked" : ""}> Use the second screen</label></div>`
+          : ""
+      }
+      <div class="set"><div>Notifications<p>A system notification when something new is ready.</p></div>
+        <div class="toolbar" style="margin:0"><label class="check"><input type="checkbox" id="s-notify" ${s.notify ? "checked" : ""}> Notify me</label><button class="btn small ghost" id="s-test-note">Test</button></div></div>
+    </fieldset>
+    ${
+      isMobile()
+        ? ""
+        : `<fieldset><legend>Pakyard</legend>
+      <div class="set"><div>Start at login<p>Pakyard starts in the ${state.snap.platform.os === "macos" ? "menu bar" : "system tray"} without opening a window.</p></div>
+        <label class="check"><input type="checkbox" id="s-login" ${s.launchAtLogin ? "checked" : ""}> Start with ${state.snap.platform.os === "macos" ? "macOS" : state.snap.platform.os === "windows" ? "Windows" : "the desktop"}</label></div>
+      <div class="set"><div>${state.snap.platform.os === "macos" ? "Menu bar" : "System tray"} icon<p>Shows how many updates are waiting; closing the window keeps Pakyard running there.</p></div>
+        <label class="check"><input type="checkbox" id="s-tray" ${s.tray ? "checked" : ""}> Show the icon</label></div>
+    </fieldset>`
+    }
+    <fieldset><legend>About</legend>
+      <div class="set"><div>Pakyard ${esc(state.snap.version)}<p id="self-status">${selfStatus()}</p></div>
+        <div class="toolbar" style="margin:0">${
+          state.snap.edition === "store"
+            ? ""
+            : `<label class="check"><input type="checkbox" id="s-selfcheck" ${s.updateCheck ? "checked" : ""}> Check daily</label><button class="btn small" id="s-selfnow">Check now</button>`
+        }</div></div>
+      <div class="set"><div>Support Pakyard<p>Pakyard is free. If it saves you time, a coffee keeps it going.</p></div>
+        <div><button class="btn kofi" id="s-kofi">♥ Support on Ko-fi</button></div></div>
+    </fieldset>
+    <fieldset><legend>Access tokens</legend>
+      <div class="set"><div>GitHub token<p>Optional. Raises GitHub's limit from 60 to 5,000 checks an hour and reaches private repositories. Without one, Pakyard uses your GitHub CLI (gh) login if you have one.</p></div>
+        <input class="field" type="password" id="s-gh" value="${esc(s.githubToken || "")}" placeholder="github_pat_…" autocomplete="off"></div>
+      <div class="set"><div>GitLab token<p>Optional, for private GitLab projects (read_api scope).</p></div>
+        <input class="field" type="password" id="s-gl" value="${esc(s.gitlabToken || "")}" placeholder="glpat-…" autocomplete="off"></div>
+    </fieldset>
+    ${
+      state.managers.length
+        ? `<fieldset><legend>Package managers in the sources pane</legend><div class="mgr-toggles">${togg}</div></fieldset>`
+        : ""
+    }
+    <fieldset><legend>Appearance</legend>
+      <div class="set"><div>Theme</div><select class="field" id="s-theme">${["system", "dark", "light"]
+        .map((t) => `<option value="${t}" ${s.theme === t ? "selected" : ""}>${t[0].toUpperCase() + t.slice(1)}</option>`)
+        .join("")}</select></div>
+    </fieldset>
+    <fieldset><legend>Your list</legend>
+      <div class="set"><div>Import<p>A Pakyard export, any JSON list of apps with a <code>url</code>, or repository links one per line.</p></div>
+        <div class="toolbar" style="margin:0"><button class="btn" id="s-import">From a file…</button><button class="btn ghost" id="s-paste">Paste links…</button></div></div>
+      <div class="set"><div>Export<p>Your tracked apps and projects, without tokens.</p></div>
+        <div><button class="btn" id="s-export">Export…</button></div></div>
+    </fieldset>
+    <p class="meta">Pakyard by <a href="#" id="s-iokig">iokig</a>. Your list stays on this device.</p>
+  </form>`;
+  const f = $("#settings-form");
+  f.onsubmit = (e) => e.preventDefault();
+  for (const b of f.querySelectorAll("button")) b.type = "button";
+  const save = () => {
+    s.checkEveryHours = Number($("#s-every").value);
+    s.notify = $("#s-notify").checked;
+    if ($("#s-managers")) s.checkManagers = $("#s-managers").checked;
+    if ($("#s-bg")) s.backgroundAndroid = $("#s-bg").checked;
+    if ($("#s-second")) s.secondScreen = $("#s-second").checked;
+    if ($("#s-login")) s.launchAtLogin = $("#s-login").checked;
+    if ($("#s-tray")) s.tray = $("#s-tray").checked;
+    if ($("#s-selfcheck")) s.updateCheck = $("#s-selfcheck").checked;
+    s.githubToken = $("#s-gh").value.trim() || null;
+    s.gitlabToken = $("#s-gl").value.trim() || null;
+    s.theme = $("#s-theme").value;
+    s.hiddenManagers = [...f.querySelectorAll("[data-mgr]")].filter((c) => !c.checked).map((c) => c.dataset.mgr);
+    saveSettings();
+    renderNav();
+  };
+  for (const el of f.querySelectorAll("select, input[type=checkbox]")) el.onchange = save;
+  for (const el of f.querySelectorAll("input[type=password]")) el.onchange = save;
+  $("#s-import").onclick = importFile;
+  $("#s-kofi").onclick = () => invoke("open_url", { url: "https://ko-fi.com/slastrina" });
+  $("#s-test-note").onclick = () => notifyTest();
+  const now = $("#s-selfnow");
+  if (now) now.onclick = selfCheck;
+  wireSelfActions();
+  $("#s-paste").onclick = importList;
+  $("#s-export").onclick = exportFile;
+  $("#s-iokig").onclick = (e) => { e.preventDefault(); invoke("open_url", { url: "https://iokig.com" }); };
+}
+
+function selfStatus() {
+  const me = state.self;
+  if (!me) return "Checking…";
+  if (me.newer) {
+    const how =
+      me.how === "install"
+        ? `<button class="btn small primary" id="self-install">Update and restart</button>`
+        : me.how === "homebrew"
+          ? `Run <code>brew upgrade --cask pakyard</code>.`
+          : `<a href="#" id="self-open">Download it</a>.`;
+    return `Version ${esc(me.latest)} is out. <a href="#" id="self-notes">What's new</a> · ${how}`;
+  }
+  return me.latest ? "You have the newest version." : "Up to date as far as Pakyard knows.";
+}
+
+function wireSelfActions() {
+  $("#self-install")?.addEventListener("click", async (e) => {
+    e.target.disabled = true;
+    e.target.textContent = "Downloading…";
+    try {
+      await invoke("install_update");
+    } catch (err) {
+      toast(String(err), true);
+      e.target.disabled = false;
+      e.target.textContent = "Update and restart";
+    }
+  });
+  for (const id of ["self-open", "self-notes"]) {
+    $("#" + id)?.addEventListener("click", (e) => {
+      e.preventDefault();
+      invoke("open_update", { url: null });
+    });
+  }
+}
+
+async function selfCheck() {
+  try {
+    const r = await invoke("check_for_updates");
+    state.self = await invoke("self_info");
+    toast(r.newer ? `Pakyard ${r.latest} is out` : "Pakyard is up to date");
+  } catch (e) {
+    toast(String(e), true);
+  }
+  const el = $("#self-status");
+  if (el) {
+    el.innerHTML = selfStatus();
+    wireSelfActions();
+  }
+  renderNav();
+}
+
+async function notifyTest() {
+  const n = T.notification;
+  try {
+    let ok = await n.isPermissionGranted();
+    if (!ok) ok = (await n.requestPermission()) === "granted";
+    if (!ok) return toast("Notifications are turned off for Pakyard in the system settings", true);
+    n.sendNotification({ title: "Pakyard", body: "Notifications work. You'll hear about new versions here." });
+  } catch (e) {
+    toast(String(e), true);
+  }
+}
+
+async function importFile() {
+  try {
+    const path = await dialog.open({ multiple: false, filters: [{ name: "Lists", extensions: ["json", "txt"] }] });
+    if (!path) return;
+    const r = await invoke("import_path", { path });
+    afterImport(r);
+  } catch (e) {
+    toast(String(e), true);
+  }
+}
+
+async function importList() {
+  const text = await modal({
+    title: "Import apps",
+    sub: "Paste repository links (one per line) or an exported JSON list.",
+    body: `<textarea class="field" id="imp" rows="10" style="width:100%" placeholder="https://github.com/owner/app"></textarea>`,
+    actions: [{ label: "Cancel", value: null, kind: "ghost" }, { label: "Import", kind: "primary", value: (d) => $("#imp", d).value }],
+  });
+  if (!text) return;
+  try {
+    afterImport(await invoke("import_data", { text }));
+  } catch (e) {
+    toast(String(e), true);
+  }
+}
+
+async function afterImport(r) {
+  toast(`Added ${r.added} app${r.added === 1 ? "" : "s"}${r.skipped ? `, skipped ${r.skipped}` : ""}`);
+  state.snap = await invoke("snapshot");
+  renderNav();
+  render();
+}
+
+async function exportFile() {
+  try {
+    const path = await dialog.save({ defaultPath: "pakyard.json", filters: [{ name: "JSON", extensions: ["json"] }] });
+    if (!path) return;
+    await invoke("export_to", { path });
+    toast("Exported");
+  } catch (e) {
+    toast(String(e), true);
+  }
+}
+
+// ── Start ───────────────────────────────────────────────────────────────────────────
+async function start() {
+  state.snap = await invoke("snapshot");
+  document.documentElement.dataset.os = state.snap.platform.os;
+  try {
+    const last = JSON.parse(localStorage.getItem("pakyard.view") || "null");
+    if (last && ["updates", "apps", "settings"].includes(last.kind)) state.view = last;
+  } catch {}
+  applyTheme();
+  matchMedia("(prefers-color-scheme: light)").addEventListener("change", applyTheme);
+  renderNav();
+  render();
+
+  $("#nav-settings").onclick = () => go({ kind: "settings" });
+  $("#iokig-card").onclick = (e) => {
+    const a = e.target.closest("[data-href]");
+    if (a) invoke("open_url", { url: a.dataset.href });
+  };
+  $("#menu-btn").onclick = () => $("#shell").classList.add("drawer");
+  $("#scrim").onclick = () => $("#shell").classList.remove("drawer");
+  $("#activity-bar").onclick = () => $("#activity").classList.toggle("open");
+
+  await listen("task", ({ payload }) => {
+    const t = taskFor(payload.task, payload.task.startsWith("app:") ? "Installing" : "Working");
+    if (payload.line != null) t.lines.push(payload.line);
+    if (payload.done) {
+      t.done = true;
+      t.ok = payload.ok;
+    }
+    renderActivity();
+  });
+  await listen("progress", ({ payload }) => {
+    if (payload.stage === "done") state.progress.delete(payload.app);
+    else state.progress.set(payload.app, payload);
+    if (state.view.kind === "apps" || state.view.kind === "updates") rerender();
+  });
+  await listen("navigate", ({ payload }) => {
+    if (payload === "settings") go({ kind: "settings" });
+    else if (payload === "check") {
+      go({ kind: "updates" });
+      refreshEverything();
+    }
+  });
+  await listen("self-update", async () => {
+    state.self = await invoke("self_info");
+    renderNav();
+  });
+  await listen("background-outdated", ({ payload }) => {
+    state.cache.set(key(payload.manager, null, "outdated"), { status: "ok", data: payload.packages, at: Date.now() });
+    renderNav();
+    rerender();
+  });
+  invoke("self_info").then((me) => {
+    state.self = me;
+    renderNav();
+  });
+  if (state.snap.settings.notify && T.notification) {
+    T.notification.isPermissionGranted().then((ok) => ok || T.notification.requestPermission()).catch(() => {});
+  }
+  await listen("apps-changed", async () => {
+    state.snap = await invoke("snapshot");
+    renderNav();
+    rerender();
+  });
+
+  if (!isMobile()) {
+    state.managers = await invoke("managers_detect");
+    renderNav();
+    render();
+    // Warm the update counts for the sources pane, a few managers at a time.
+    const queue = visibleManagers().map((m) => () => load(m.id, null, "outdated"));
+    const worker = async () => { while (queue.length) await queue.shift()(); };
+    await Promise.all([worker(), worker(), worker()]);
+  }
+}
+
+start().catch((e) => {
+  document.body.innerHTML = `<pre style="padding:20px;color:#ef7461">${esc(e?.stack || e)}</pre>`;
+});
