@@ -60,7 +60,7 @@ jobs:
         if: runner.os == 'Linux'
         run: |
           sudo apt-get update
-          sudo apt-get install -y libwebkit2gtk-4.1-dev librsvg2-dev libxdo-dev patchelf rpm
+          sudo apt-get install -y libwebkit2gtk-4.1-dev libayatana-appindicator3-dev librsvg2-dev libxdo-dev patchelf rpm
 
       # Tauri treats an empty APPLE_* variable as "sign with this", so only export the ones
       # whose secrets are set.
@@ -161,7 +161,8 @@ jobs:
       - uses: android-actions/setup-android@v3
       - name: NDK
         run: |
-          sdkmanager --install "ndk;27.1.12297006" "platforms;android-37" "build-tools;37.0.0"
+          yes | sdkmanager --licenses > /dev/null || true
+          yes | sdkmanager --install "ndk;27.1.12297006" "platforms;android-37" "build-tools;37.0.0" > /dev/null
           echo "NDK_HOME=$ANDROID_SDK_ROOT/ndk/27.1.12297006" >> "$GITHUB_ENV"
       - uses: dtolnay/rust-toolchain@stable
         with:
