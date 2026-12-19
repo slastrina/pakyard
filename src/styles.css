@@ -277,8 +277,9 @@ dialog::backdrop { background: rgba(10, 9, 5, 0.55); backdrop-filter: blur(2px);
 .modal-head h3 { margin: 0; font-size: 16px; }
 .modal-head p { margin: 4px 0 0; color: var(--muted); font-size: 12.5px; }
 .modal-body { padding: 10px 20px; overflow-y: auto; max-height: 58vh; }
-.modal-foot { display: flex; justify-content: flex-end; gap: 8px; padding: 12px 20px 18px; }
-.notes { white-space: pre-wrap; font-size: 12.5px; color: var(--muted); line-height: 1.55; }
+.modal-foot { display: flex; flex-wrap: wrap; justify-content: flex-end; gap: 8px; padding: 12px 20px 18px; }
+.modal-body { overflow-x: hidden; }
+.notes { white-space: pre-wrap; overflow-wrap: anywhere; font-size: 12.5px; color: var(--muted); line-height: 1.55; }
 .asset-pick { display: flex; flex-direction: column; gap: 6px; }
 .asset-pick label { display: flex; gap: 10px; align-items: center; padding: 8px 10px; border: 1px solid var(--line-soft); border-radius: 8px; cursor: pointer; font: 12px var(--mono); }
 .asset-pick label:hover { border-color: var(--faint); }
@@ -286,6 +287,7 @@ dialog::backdrop { background: rgba(10, 9, 5, 0.55); backdrop-filter: blur(2px);
 .asset-pick small { margin-left: auto; color: var(--faint); font-family: var(--sans); }
 .form-grid { display: grid; gap: 12px; }
 .form-grid label { display: flex; flex-direction: column; gap: 5px; font-size: 12px; color: var(--muted); }
+.form-grid label.check { flex-direction: row; align-items: center; gap: 8px; justify-self: start; }
 
 .toast-stack { position: fixed; right: 18px; bottom: 18px; display: flex; flex-direction: column; gap: 8px; z-index: 50; }
 .toast {
@@ -299,6 +301,8 @@ dialog::backdrop { background: rgba(10, 9, 5, 0.55); backdrop-filter: blur(2px);
 /* ── Narrow screens and Android ────────────────────────────────────────── */
 .scrim { display: none; }
 @media (max-width: 760px) {
+  .modal-foot { justify-content: stretch; }
+  .modal-foot > button { flex: 1 1 calc(50% - 4px); white-space: nowrap; }
   .shell { grid-template-columns: 1fr; }
   .sources {
     position: fixed; inset: 0 auto 0 0; width: 280px; z-index: 30;
