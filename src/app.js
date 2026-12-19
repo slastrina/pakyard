@@ -183,7 +183,7 @@ async function load(id, dir, what, { force = false, query = "" } = {}) {
   state.cache.set(k, entry);
   rerender();
   try {
-    const cmd = { list: "pm_list", outdated: "pm_outdated", search: "pm_search" }[what];
+    const cmd = { list: "pm_list", outdated: "pm_outdated", search: "pm_search", sources: "pm_sources" }[what];
     entry.data = await invoke(cmd, { manager: id, dir: dir || null, query });
     entry.status = "ok";
   } catch (e) {
@@ -215,8 +215,9 @@ function busy(manager, dir, pkgId) {
     (!pkgId && [...state.running].some((k) => k.startsWith(`${manager}|${dir || ""}|`)));
 }
 
-async function runTask({ manager, dir, action, pkg, title }) {
+async function runTask({ manager, dir, action, pkg, source, title }) {
   const whole = action === "upgradeall" || action === "refresh";
+  if (source) pkg = { id: `source:${source.name}` };
   if (busy(manager, dir, whole ? null : pkg?.id)) {
     toast(`${title}: already running`);
     return;
@@ -230,7 +231,7 @@ async function runTask({ manager, dir, action, pkg, title }) {
   openActivity(true);
   renderActivity();
   try {
-    await invoke("pm_run", { task: id, manager, dir: dir || null, action, package: pkg || null });
+    await invoke("pm_run", { task: id, manager, dir: dir || null, action, package: source ? null : pkg || null, source: source || null });
     toast(`${title}: done`);
   } catch (e) {
     toast(`${title}: ${e}`, true);
@@ -1001,6 +1002,7 @@ function renderManager() {
     ["installed", "Installed", installed?.data?.length ? `<span class="badge quiet">${installed.data.length}</span>` : ""],
     ["updates", "Updates", outdated?.data?.length ? `<span class="badge">${outdated.data.length}</span>` : outdated?.status === "loading" ? spinner : ""],
     ...(m.search ? [["search", ws ? "Add packages" : "Search", ""]] : []),
+    ...(hasSources(m, ws) ? [["sources", m.sources[0].toUpperCase() + m.sources.slice(1), ""]] : []),
   ];
   if (m.system) tabs[0][1] = "Installed";
 
@@ -1029,6 +1031,8 @@ function renderManager() {
       ${deps ? `<label class="check"><input type="checkbox" id="show-deps" ${showDeps ? "checked" : ""}> Show ${deps} dependencies</label>` : ""}</div>`;
     html += listBlock(installed, shown.map((p) => pkgRow(p, { manager: m.id, dir, mode: "installed" })), f ? "Nothing matches that filter." : "Nothing installed yet.");
     if (rows.length > shown.length) html += `<p class="meta" style="margin-top:10px">Showing the first ${shown.length} of ${rows.length}: filter to find the rest.</p>`;
+  } else if (v.tab === "sources") {
+    html += sourcesTab(m, dir);
   } else if (v.tab === "updates") {
     html += listBlock(outdated, (outdated?.data || []).map((p) => pkgRow(p, { manager: m.id, dir, mode: "updates" })), "Everything here is on its newest version.");
   } else {
@@ -1057,6 +1061,63 @@ function renderManager() {
     if (!state.search) $("#search", c).focus();
   }
   wirePkgActions(c);
+  wireSources(c, m, dir);
+}
+
+// ── Sources: taps, repositories, buckets, remotes, registries ───────────────────────
+// Poetry's sources belong to a project, so they show only inside one.
+const hasSources = (m, ws) => !!m.sources && !m.system && (m.id !== "poetry" || !!ws);
+
+function sourcesTab(m, dir) {
+  const e = cached(m.id, dir, "sources") || (load(m.id, dir, "sources"), null);
+  const rows = (e?.data || []).map((x) => {
+    const working = busy(m.id, dir, `source:${x.name}`);
+    const url = x.url && x.url !== x.name ? x.url : "";
+    return `<div class="row">
+      <div><div class="name selectable">${esc(x.name)}</div>${url ? `<div class="meta selectable">${esc(url)}</div>` : ""}</div>
+      <span></span>
+      <div class="actions">${working ? `<button class="btn small" disabled>${spinner}</button>` : `<button class="btn small ghost danger" data-src-rm="${esc(x.name)}">Remove</button>`}</div>
+    </div>`;
+  });
+  const word = { repositories: "repository", registries: "registry", "package indexes": "index" }[m.sources] || m.sources.replace(/s$/, "");
+  return `<div class="toolbar"><p class="meta" style="flex:1">Where ${esc(m.name)} gets packages from${m.sourceExample.startsWith("pls") ? `, like <code>${esc(m.sourceExample.replace(/^pls source add\s*/, "").split(" --")[0])}</code>` : ""}.</p>
+      <button class="btn primary" id="src-add">Add ${esc(word)}</button></div>
+    ${listBlock(e, rows, `No ${m.sources} added.`)}`;
+}
+
+function wireSources(c, m, dir) {
+  const add = $("#src-add", c);
+  if (!add) return;
+  add.onclick = async () => {
+    const ex = m.sourceExample.replace(/^pls source add\s*/, "");
+    const v = await modal({
+      title: `Add to ${m.name}'s ${m.sources}`,
+      sub: `For example: <code>${esc(ex)}</code>`,
+      body: `<div class="form-grid">
+        <label>Name<input class="field" id="src-name" spellcheck="false" autocomplete="off" placeholder="${esc(ex.split(" ")[0])}"></label>
+        <label>Link (when it needs one)<input class="field" id="src-url" spellcheck="false" autocomplete="off" placeholder="https://…"></label></div>`,
+      actions: [
+        { label: "Cancel", value: "cancel", kind: "ghost" },
+        { label: "Add", kind: "primary", value: (d) => ({ name: $("#src-name", d).value.trim(), url: $("#src-url", d).value.trim() || null }) },
+      ],
+    });
+    if (!v || v === "cancel" || !v.name) return;
+    await runTask({ manager: m.id, dir, action: "addsource", source: v, title: `Adding ${v.name} to ${m.name}` });
+    invalidateSources(m.id, dir);
+  };
+  for (const b of c.querySelectorAll("[data-src-rm]")) {
+    b.onclick = async () => {
+      const name = b.dataset.srcRm;
+      if (!(await confirmBox(`Remove ${name}?`, `${esc(m.name)} stops getting packages from it. Anything already installed from it stays.`))) return;
+      await runTask({ manager: m.id, dir, action: "removesource", source: { name, url: null }, title: `Removing ${name} from ${m.name}` });
+      invalidateSources(m.id, dir);
+    };
+  }
+}
+
+function invalidateSources(id, dir) {
+  state.cache.delete(key(id, dir, "sources"));
+  rerender();
 }
 
 function renderMissing() {

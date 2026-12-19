@@ -53,13 +53,19 @@ installs it the native way, and Pakyard tracks it from then on.
 | `pls run <name> [args…]` | Run a shortcut, an app Pakyard installed, or any app by name |
 | `pls bind <name> <app \| script \| command>` | Make a shortcut (`--here` runs it in the current folder) |
 | `pls unbind <name>` / `pls shortcuts` | Delete a shortcut / list them |
+| `pls sources` | Each manager's taps, repositories, buckets, remotes and registries |
+| `pls source add <name> [url]` | Add one: `user/repo`, `ppa:user/name`, `copr:user/project`, `flathub`, `@scope <url>`… |
+| `pls source remove <name>` | Remove one |
+| `pls tap <user/repo>` / `pls untap` | Homebrew taps (`pls bucket` for Scoop, `pls remote` for Flatpak) |
 | `pls managers` | Which package managers pls can use here, and their versions |
 | `pls open` | Open the Pakyard window |
 | `pls completions <zsh\|bash\|fish\|powershell>` | Tab completion, including your shortcut names |
 
-Options work everywhere they make sense: `--with <manager>`, `--dir <project folder>` (a
-project's own npm, pnpm, Yarn, pip, Poetry or uv packages), `--pre` (pre-releases),
-`-n`/`--dry-run`, `-y`/`--yes` and `--json` for scripts.
+Options work everywhere they make sense: `--with <manager>` or just `--brew`, `--npm`,
+`--winget`… for any manager, `--cask` / `--formula` for one kind of Homebrew package,
+`--dev` for a project's dev dependency, `--dir <project folder>` (a project's own npm, pnpm,
+Yarn, pip, Poetry or uv packages), `--pre` (pre-releases), `-n`/`--dry-run`, `-y`/`--yes`
+and `--json` for scripts.
 
 ```console
 $ pls install ripgrep
@@ -79,6 +85,21 @@ $ cd ~/code/site && pls bind deploy "npm run build && npx wrangler deploy" --her
 ✓ pls run deploy → npm run build && npx wrangler deploy (command, in ~/code/site)
 
 $ pls run deploy -- --env production     # extra words are passed along
+
+$ pls install docker --cask             # the app, not the command-line formula
+$ pls install vitest --dev               # a dev dependency of the project you're in
+$ pls install bat --cargo
+
+$ pls tap hashicorp/tap && pls install terraform
+$ pls source add ppa:deadsnakes/ppa      # pls works out it's APT's
+$ pls source add @acme https://npm.acme.dev
+$ pls sources
+Homebrew taps (2)
+  hashicorp/tap  https://github.com/hashicorp/homebrew-tap
+  slastrina/tap  https://github.com/slastrina/homebrew-tap
+npm registries (2)
+  registry  https://registry.npmjs.org/
+  @acme     https://npm.acme.dev/
 
 $ pls update typescript --dir ~/code/site
 $ pls outdated --json | jq '.packages[].manager'
@@ -109,6 +130,9 @@ Pakyard tells you and lets you pick a different name, like `please`.
 - **Live activity drawer** streams each command's output as it runs.
 - **Background checks** and notifications when a tracked app has a new release.
 - **Import and export** your list (JSON, or one repository link per line).
+- **Sources**: each manager's page has a tab for its Homebrew taps, APT repositories and
+  PPAs, dnf repos and Copr projects, Flatpak remotes, Scoop buckets, winget and Chocolatey
+  sources, npm registries, pip indexes and RubyGems sources: add and remove them there.
 - **System updates** next to everything else: macOS Software Update, Windows Update,
   Microsoft Store apps and Linux firmware (fwupd).
 - **Menu bar / system tray** icon with the update count, **start at login**, background

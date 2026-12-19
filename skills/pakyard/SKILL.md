@@ -29,7 +29,9 @@ Microsoft Store, Linux firmware).
 If the user has Pakyard's command line turned on, the same things work in a terminal with
 `pls`: `pls outdated --json`, `pls search <words> --json`, `pls install <name> --with <manager> -y`,
 `pls update <name>`, `pls info <owner/repo> --json`. Pass `-y` (it otherwise asks) and
-`--dry-run` to preview. `pls run <name>` starts the user's own shortcuts; list them with
+`--dry-run` to preview. `--brew`, `--npm`… pick a manager and `--cask` a Homebrew cask.
+`pls sources --json` lists taps, repositories and registries; `pls source add <name> [url]`
+adds one (ask first: it changes where packages come from). `pls run <name>` starts the user's own shortcuts; list them with
 `pls shortcuts --json`.
 
 ## Rules

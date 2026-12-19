@@ -42,7 +42,7 @@ fn err(e: impl std::fmt::Display) -> String {
     e.to_string()
 }
 
-struct AppState {
+pub(crate) struct AppState {
     store: Mutex<Store>,
     http: reqwest::Client,
 }
@@ -422,6 +422,10 @@ struct ManagerStatus {
     meta: managers::Meta,
     available: bool,
     version: Option<String>,
+    /// What it calls the places it gets packages from ("taps", "remotes"…), when Pakyard can
+    /// change them.
+    sources: Option<&'static str>,
+    source_example: &'static str,
 }
 
 #[tauri::command]
@@ -433,7 +437,13 @@ async fn managers_detect() -> Res<Vec<ManagerStatus>> {
     let found = futures_util::future::join_all(managers::for_this_os().into_iter().map(|m| async move {
         let available = platform::find_program(m.meta().program).is_some();
         let version = if available { m.version().await } else { None };
-        ManagerStatus { meta: m.meta().clone(), available, version }
+        ManagerStatus {
+            meta: m.meta().clone(),
+            available,
+            version,
+            sources: managers::sources::word(m.meta().id),
+            source_example: managers::sources::example(m.meta().id),
+        }
     }))
     .await;
     Ok(found)
@@ -477,6 +487,14 @@ enum Action {
     Upgrade,
     UpgradeAll,
     Refresh,
+    AddSource,
+    RemoveSource,
+}
+
+/// Where a manager's packages come from: its taps, repositories, remotes or registries.
+#[tauri::command]
+async fn pm_sources(manager: String, dir: Option<String>) -> Res<Vec<managers::sources::Source>> {
+    managers::sources::list(&manager, &scope(dir)).await.map_err(err)
 }
 
 /// Run a change and stream its output as `task` events under `task`.
@@ -488,6 +506,7 @@ async fn pm_run(
     dir: Option<String>,
     action: Action,
     package: Option<Package>,
+    source: Option<managers::sources::Source>,
 ) -> Res<()> {
     let m = mgr(&manager)?;
     let s = scope(dir);
@@ -498,6 +517,14 @@ async fn pm_run(
         Action::Upgrade => m.upgrade(&s, Some(need()?)),
         Action::UpgradeAll => m.upgrade(&s, None),
         Action::Refresh => m.refresh().ok_or_else(|| anyhow::anyhow!("{} has nothing to refresh", m.meta().name)),
+        Action::AddSource | Action::RemoveSource => {
+            let src = source.as_ref().ok_or_else(|| "Say which source".to_string())?;
+            if matches!(action, Action::AddSource) {
+                managers::sources::add(&manager, &s, &src.name, src.url.as_deref()).await
+            } else {
+                managers::sources::remove(&manager, &s, &src.name).await
+            }
+        }
     };
     let busy = |e: String| {
         let _ = handle.emit("task", exec::TaskEvent { task: task.clone(), line: Some(e.clone()), done: true, ok: false });
@@ -506,6 +533,7 @@ async fn pm_run(
     let cmd = cmd.map_err(|e| busy(e.to_string()))?;
     let target = match action {
         Action::UpgradeAll | Action::Refresh => None,
+        Action::AddSource | Action::RemoveSource => source.as_ref().map(|x| format!("source:{}", x.name)),
         _ => package.as_ref().map(|p| p.id.clone()),
     };
     let _lock = Running::claim(&manager, s.dir.as_deref(), target).map_err(busy)?;
@@ -1071,6 +1099,8 @@ pub fn run() {
                 cli::setup::refresh();
                 let settings = state.store.blocking_lock().data.settings.clone();
                 desktop::create_tray(app.handle(), &settings)?;
+                #[cfg(target_os = "macos")]
+                desktop::app_menu(app.handle())?;
                 desktop::set_autostart(app.handle(), settings.launch_at_login);
                 if desktop::started_hidden() && settings.tray {
                     desktop::hide_main(app.handle());
@@ -1083,11 +1113,7 @@ pub fn run() {
             #[cfg(desktop)]
             if let tauri::WindowEvent::CloseRequested { api, .. } = event {
                 let app = window.app_handle();
-                let tray = app
-                    .try_state::<Arc<AppState>>()
-                    .and_then(|s| s.store.try_lock().ok().map(|s| s.data.settings.tray))
-                    .unwrap_or(false);
-                if tray {
+                if desktop::tray_on(app) {
                     api.prevent_close();
                     desktop::hide_main(app);
                 }
@@ -1108,6 +1134,7 @@ pub fn run() {
             pm_outdated,
             pm_search,
             pm_run,
+            pm_sources,
             workspace_add,
             workspace_remove,
             project_check,

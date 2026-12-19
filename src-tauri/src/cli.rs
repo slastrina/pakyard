@@ -14,7 +14,7 @@
 
 use crate::agents::mcp::{self, InboxApp};
 use crate::exec::{self, Out};
-use crate::managers::{self, Manager, Package, Scope};
+use crate::managers::{self, sources as psrc, Manager, Package, Scope};
 use crate::shortcuts::{self, Shortcut};
 use crate::sources;
 use crate::store::{Data, TrackedApp};
@@ -121,6 +121,9 @@ fn ask(question: &str, default_yes: bool) -> bool {
 #[derive(Default)]
 struct Opts {
     with: Option<String>,
+    /// Narrows a manager's packages: "cask" or "formula" for Homebrew, "dev" for a project's
+    /// dev dependencies.
+    kind: Option<String>,
     dir: Option<PathBuf>,
     yes: bool,
     json: bool,
@@ -132,12 +135,51 @@ struct Opts {
     rest: Vec<String>,
 }
 
+/// `--brew`, `--npm`, `--chocolatey`…: shorthand for --with, by id or a common name.
+fn manager_flag(flag: &str) -> Option<&'static str> {
+    let name = flag.strip_prefix("--")?;
+    Some(match name {
+        "homebrew" => "brew",
+        "chocolatey" => "choco",
+        "apt-get" => "apt",
+        "yum" => "dnf",
+        "app-store" | "appstore" | "mac-app-store" => "mas",
+        "pip3" => "pip",
+        "rubygems" | "gems" => "gem",
+        "windows-update" => "windowsupdate",
+        "microsoft-store" | "ms-store" => "msstore",
+        "macos-update" | "software-update" => "softwareupdate",
+        x => managers::all().iter().map(|m| m.meta().id).find(|id| *id == x)?,
+    })
+}
+
 fn parse(args: &[String]) -> Result<Opts, String> {
     let mut o = Opts::default();
     let mut it = args.iter();
+    let set_with = |o: &mut Opts, id: &str| -> Result<(), String> {
+        match &o.with {
+            Some(w) if !w.eq_ignore_ascii_case(id) => Err(format!("Pick one package manager: --{w} or --{id}")),
+            _ => {
+                o.with = Some(id.to_string());
+                Ok(())
+            }
+        }
+    };
     while let Some(a) = it.next() {
         match a.as_str() {
-            "--with" | "-w" | "--using" => o.with = Some(it.next().ok_or("--with needs a package manager, like --with brew")?.clone()),
+            "--cask" | "--casks" | "--brew-cask" | "--brew-casks" => {
+                set_with(&mut o, "brew")?;
+                o.kind = Some("cask".into());
+            }
+            "--formula" | "--formulae" | "--brew-formula" | "--brew-formulae" => {
+                set_with(&mut o, "brew")?;
+                o.kind = Some("formula".into());
+            }
+            "--dev" | "-D" | "--save-dev" => o.kind = Some("dev".into()),
+            "--with" | "-w" | "--using" => {
+                let m = it.next().ok_or("--with needs a package manager, like --with brew")?.to_ascii_lowercase();
+                set_with(&mut o, &m)?;
+            }
             "--dir" | "-C" | "--in" => {
                 let d = it.next().ok_or("--dir needs a folder")?;
                 let p = PathBuf::from(d);
@@ -154,13 +196,18 @@ fn parse(args: &[String]) -> Result<Opts, String> {
             "--" => {
                 o.rest.extend(it.by_ref().cloned());
             }
-            s if s.starts_with("--with=") => o.with = Some(s["--with=".len()..].into()),
+            s if s.starts_with("--with=") => set_with(&mut o, &s["--with=".len()..].to_ascii_lowercase())?,
+            s if manager_flag(s).is_some() => set_with(&mut o, manager_flag(s).unwrap_or_default())?,
             s if s.starts_with('-') && s.len() > 1 && o.rest.is_empty() => return Err(format!("Unknown option {s}. See pls help")),
             _ => o.rest.push(a.clone()),
         }
     }
     if let Some(w) = &o.with {
         o.with = Some(w.to_ascii_lowercase());
+    }
+    // A dev dependency belongs to a project: this folder, unless --dir says another.
+    if o.kind.as_deref() == Some("dev") && o.dir.is_none() {
+        o.dir = std::env::current_dir().ok();
     }
     Ok(o)
 }
@@ -204,6 +251,9 @@ pub fn main(args: Vec<String>) -> i32 {
             "unbind" | "unalias" => unbind(&o),
             "shortcuts" | "binds" | "aliases" => shortcuts_list(&o),
             "managers" | "doctor" => managers_cmd(&o).await,
+            "source" | "sources" | "repo" | "repos" | "repository" | "repositories" | "tap" | "taps" | "untap" | "bucket" | "buckets" | "remote" | "remotes" | "registry" | "registries" => {
+                source_cmd(&cmd, o).await
+            }
             "open" | "window" | "ui" => open_window(),
             "completions" | "completion" => completions(&o),
             "_names" => {
@@ -270,6 +320,10 @@ fn help() {
         (c("pls bind <name> <app | script | command>"), "make a shortcut for pls run (--here runs it in this folder)"),
         (c("pls unbind <name>"), "delete a shortcut"),
         (c("pls shortcuts"), "list your shortcuts"),
+        (c("pls sources"), "taps, repositories, buckets, remotes and registries each manager uses"),
+        (c("pls source add <name> [url]"), "add one: user/repo, ppa:user/name, copr:user/project, flathub, @scope <url>…"),
+        (c("pls source remove <name>"), "remove one"),
+        (c("pls tap <user/repo> · pls untap"), "Homebrew taps (also: pls bucket for Scoop, pls remote for Flatpak)"),
         (c("pls managers"), "which package managers pls can use here"),
         (c("pls open"), "open the Pakyard window"),
         (c("pls completions <zsh|bash|fish|powershell>"), "tab completion for your shell"),
@@ -281,6 +335,9 @@ fn help() {
     println!("\n{}", bold("Options"));
     for (a, b) in [
         ("--with <manager>", "use one package manager: brew, winget, choco, scoop, apt, dnf, pacman, flatpak, snap, npm, pnpm, yarn, pip, pipx, poetry, uv, cargo, gem, mas"),
+        ("--brew, --npm, …", "the same, shorter: --<manager> for any of them"),
+        ("--cask, --formula", "only Homebrew casks, or only formulae (also --brew-cask)"),
+        ("--dev, -D", "a project's dev dependency (npm, pnpm, Yarn, Poetry, uv), in this folder"),
         ("--dir <folder>", "a project's own packages (npm, pnpm, Yarn, pip venv, Poetry, uv)"),
         ("--system", "pls update and outdated include OS updates too"),
         ("--pre", "consider pre-releases"),
@@ -288,12 +345,16 @@ fn help() {
         ("-y, --yes", "don't ask, pick the first match"),
         ("--json", "machine-readable output from list, outdated, search, info, managers"),
     ] {
-        println!("  {}{}  {}", c(a), " ".repeat(18usize.saturating_sub(a.len())), dim(b));
+        println!("  {}{}  {}", c(a), " ".repeat(18usize.saturating_sub(a.chars().count())), dim(b));
     }
     println!("\n{}", bold("Examples"));
     for e in [
         "pls install ripgrep",
         "pls install --with cargo bat",
+        "pls install docker --cask",
+        "pls install vitest --dev",
+        "pls tap slastrina/tap",
+        "pls source add ppa:deadsnakes/ppa",
         "pls install https://github.com/localsend/localsend",
         "pls update --system -y",
         "pls update typescript --dir ~/code/site",
@@ -342,6 +403,14 @@ fn pick_managers(o: &Opts, data: &Data, include_system: bool) -> Result<Vec<&'st
         .filter(|m| !data.settings.hidden_managers.iter().any(|h| h == m.meta().id))
         .filter(|m| installed(*m))
         .collect())
+}
+
+/// --cask / --formula keep only that kind of Homebrew package.
+fn kind_ok(p: &Package, o: &Opts) -> bool {
+    match o.kind.as_deref() {
+        Some(k @ ("cask" | "formula")) => p.kind.as_deref() == Some(k),
+        _ => true,
+    }
 }
 
 fn matches(p: &Package, q: &str) -> bool {
@@ -595,7 +664,7 @@ async fn install_one(o: &Opts, data: &Data, thing: &str) -> i32 {
     let mut near: Vec<(&'static dyn Manager, Package)> = vec![];
     for (m, r) in &found {
         if let Ok(list) = r {
-            for p in list {
+            for p in list.iter().filter(|p| kind_ok(p, o)) {
                 if matches(p, thing) {
                     exact.push((*m, p.clone()));
                 } else if near.iter().filter(|(x, _)| x.meta().id == m.meta().id).count() < 3 {
@@ -609,7 +678,8 @@ async fn install_one(o: &Opts, data: &Data, thing: &str) -> i32 {
         exact.push((ms[0], Package::new(thing, None)));
     }
     if exact.is_empty() {
-        say(format!("{} Nothing called {} in {names}.", red("✗"), bold(thing)));
+        let what = o.kind.as_deref().filter(|k| *k != "dev").map(|k| format!(" {k}")).unwrap_or_default();
+        say(format!("{} No{what} called {} in {names}.", red("✗"), bold(thing)));
         if !near.is_empty() {
             say("Close matches:");
             for (m, p) in near.iter().take(8) {
@@ -631,6 +701,8 @@ async fn install_one(o: &Opts, data: &Data, thing: &str) -> i32 {
         o,
     );
     let Some((m, p)) = pick else { return fail("Nothing picked") };
+    let dev = Package { kind: Some("dev".into()), ..p.clone() };
+    let p = if o.kind.as_deref() == Some("dev") { &dev } else { p };
     let ok = run_change(o, &format!("Installing {} with {}", p.id, m.meta().name), m.install(&s, p)).await;
     if ok {
         0
@@ -658,7 +730,7 @@ async fn uninstall(o: &Opts) -> i32 {
     }))
     .await;
     let hits: Vec<(&'static dyn Manager, Package)> =
-        lists.into_iter().filter_map(|(m, r)| r.ok().map(|l| (m, l))).flat_map(|(m, l)| l.into_iter().filter(|p| matches(p, thing)).map(move |p| (m, p))).collect();
+        lists.into_iter().filter_map(|(m, r)| r.ok().map(|l| (m, l))).flat_map(|(m, l)| l.into_iter().filter(|p| matches(p, thing) && kind_ok(p, o)).map(move |p| (m, p))).collect();
     let Some((m, p)) = choose(&format!("{} is installed more than once", bold(thing)), &hits, |(m, p)| format!("{}  {}", m.meta().name, accent(&p.id)), o) else {
         return fail(format!("{thing} isn't installed by any package manager pls can see"));
     };
@@ -927,7 +999,7 @@ async fn update_one(o: &Opts, data: &Data, thing: &str) -> i32 {
     }))
     .await;
     let hits: Vec<(&'static dyn Manager, Package)> =
-        lists.into_iter().filter_map(|(m, r)| r.ok().map(|l| (m, l))).flat_map(|(m, l)| l.into_iter().filter(|p| matches(p, thing)).map(move |p| (m, p))).collect();
+        lists.into_iter().filter_map(|(m, r)| r.ok().map(|l| (m, l))).flat_map(|(m, l)| l.into_iter().filter(|p| matches(p, thing) && kind_ok(p, o)).map(move |p| (m, p))).collect();
     let Some((m, p)) = choose(&format!("{} has updates from more than one place", bold(thing)), &hits, |(m, p)| format!("{}  {}", m.meta().name, accent(&p.id)), o) else {
         say(format!("{} {} has no update waiting (or isn't installed).", green("✓"), bold(thing)));
         return 0;
@@ -969,12 +1041,13 @@ async fn search(o: &Opts) -> i32 {
     let mut any = false;
     for (m, r) in &found {
         match r {
-            Ok(l) if !l.is_empty() => {
+            Ok(l) if l.iter().any(|p| kind_ok(p, o)) => {
                 any = true;
-                println!("{} {}", bold(m.meta().name), dim(&format!("({})", l.len())));
                 // Exact matches first.
                 let mut l = l.clone();
+                l.retain(|p| kind_ok(p, o));
                 l.sort_by_key(|p| !matches(p, &q));
+                println!("{} {}", bold(m.meta().name), dim(&format!("({})", l.len())));
                 table(
                     &l.iter()
                         .take(8)
@@ -1011,7 +1084,7 @@ async fn list(o: &Opts) -> i32 {
         let s = scope(o);
         let mut out = vec![];
         for m in ms {
-            match m.list(&s).await {
+            match m.list(&s).await.map(|l| l.into_iter().filter(|p| kind_ok(p, o)).collect::<Vec<_>>()) {
                 Ok(l) => {
                     if o.json {
                         out.push(json!({ "manager": m.meta().id, "packages": l }));
@@ -1271,6 +1344,206 @@ async fn managers_cmd(o: &Opts) -> i32 {
     0
 }
 
+// ── Package sources ─────────────────────────────────────────────────────────────────
+
+/// The managers here whose sources pls can show: the one named, or every installed one.
+fn source_managers(o: &Opts) -> Result<Vec<&'static dyn Manager>, String> {
+    if let Some(id) = &o.with {
+        let m = managers::get(id).ok_or_else(|| format!("pls doesn't know a package manager called {id}. See pls managers"))?;
+        if psrc::word(id).is_none() {
+            return Err(format!("{} doesn't have sources pls can change", m.meta().name));
+        }
+        if !installed(m) {
+            return Err(format!("{} isn't installed here", m.meta().name));
+        }
+        return Ok(vec![m]);
+    }
+    Ok(managers::for_this_os()
+        .into_iter()
+        .filter(|m| psrc::word(m.meta().id).is_some() && installed(*m))
+        // pnpm and Yarn share npm's registries; Poetry's live in a project.
+        .filter(|m| !matches!(m.meta().id, "pnpm" | "yarn") && (m.meta().id != "poetry" || o.dir.is_some()))
+        .collect())
+}
+
+/// `pls sources`, `pls source add|remove`, and the Homebrew-flavoured `pls tap` / `pls untap`
+/// (likewise `bucket` for Scoop, `remote` for Flatpak, `registry` for npm).
+async fn source_cmd(cmd: &str, mut o: Opts) -> i32 {
+    let implied = match cmd {
+        "tap" | "taps" | "untap" => Some("brew"),
+        "bucket" | "buckets" => Some("scoop"),
+        "remote" | "remotes" => Some("flatpak"),
+        "registry" | "registries" => Some("npm"),
+        _ => None,
+    };
+    if let (Some(m), None) = (implied, &o.with) {
+        o.with = Some(m.into());
+    }
+    let first = o.rest.first().map(|s| s.to_ascii_lowercase());
+    let action = match (cmd, first.as_deref()) {
+        ("untap", _) => "remove",
+        (_, Some("add" | "new" | "+")) => {
+            o.rest.remove(0);
+            "add"
+        }
+        (_, Some("remove" | "rm" | "delete" | "del" | "-")) => {
+            o.rest.remove(0);
+            "remove"
+        }
+        (_, Some("list" | "ls")) => {
+            o.rest.remove(0);
+            "list"
+        }
+        (_, None) => "list",
+        // `pls tap user/repo`, `pls bucket extras`: adding is what's meant.
+        _ if implied.is_some() => "add",
+        (_, Some(other)) => {
+            say(red(&format!("✗ pls source {other}? Use add, remove or list. Like {}", psrc::example("brew"))));
+            return 2;
+        }
+    };
+    match action {
+        "list" => sources_list(&o).await,
+        "add" => source_add(&o).await,
+        _ => source_remove(&o).await,
+    }
+}
+
+async fn sources_list(o: &Opts) -> i32 {
+    let ms = match source_managers(o) {
+        Ok(m) => m,
+        Err(e) => return fail(e),
+    };
+    let s = scope(o);
+    let all = join_all(ms.iter().map(|m| {
+        let s = s.clone();
+        async move { (*m, psrc::list(m.meta().id, &s).await) }
+    }))
+    .await;
+    if o.json {
+        let v: Vec<_> = all
+            .iter()
+            .map(|(m, r)| match r {
+                Ok(l) => json!({ "manager": m.meta().id, "kind": psrc::word(m.meta().id), "sources": l }),
+                Err(e) => json!({ "manager": m.meta().id, "error": e.to_string() }),
+            })
+            .collect();
+        println!("{}", serde_json::to_string_pretty(&v).unwrap_or_default());
+        return 0;
+    }
+    if all.is_empty() {
+        say("None of the package managers here have sources pls can change.");
+        return 0;
+    }
+    for (m, r) in &all {
+        let word = psrc::word(m.meta().id).unwrap_or("sources");
+        match r {
+            Ok(l) => {
+                println!("{} {}", bold(m.meta().name), dim(&format!("{word} ({})", l.len())));
+                if l.is_empty() {
+                    say(dim(&format!("  none added · {}", psrc::example(m.meta().id))));
+                }
+                table(&l.iter().map(|x| vec![accent(&x.name), dim(x.url.as_deref().filter(|u| *u != x.name).unwrap_or(""))]).collect::<Vec<_>>());
+            }
+            Err(e) => say(format!("{} {}: {}", yellow("!"), m.meta().name, dim(&short(&e.to_string(), 80)))),
+        }
+    }
+    say(dim("Add one with pls source add <name> [url] (--brew, --apt, --flatpak… to say which)."));
+    0
+}
+
+async fn source_add(o: &Opts) -> i32 {
+    let Some(spec) = o.rest.first().cloned() else {
+        say(red("✗ Add what? Like pls source add user/repo, ppa:user/name, flathub, or @scope <url>"));
+        return 2;
+    };
+    let url = o.rest.get(1).cloned();
+    if o.rest.len() > 2 {
+        say(red("✗ A source is a name and maybe a link. Put a deb line in quotes."));
+        return 2;
+    }
+    let id = match &o.with {
+        Some(w) => w.clone(),
+        None => {
+            let here: Vec<&str> = managers::for_this_os().into_iter().filter(|m| psrc::word(m.meta().id).is_some() && installed(*m) && !matches!(m.meta().id, "pnpm" | "yarn")).map(|m| m.meta().id).collect();
+            match psrc::guess(&spec, url.as_deref(), &here) {
+                Some(id) => id.to_string(),
+                None => {
+                    say(format!("{} Which package manager is {} for?", red("✗"), bold(&spec)));
+                    if !here.is_empty() {
+                        say(dim(&format!("Say with one of: {}", here.iter().map(|m| format!("--{m}")).collect::<Vec<_>>().join(" "))));
+                    }
+                    return 2;
+                }
+            }
+        }
+    };
+    let ms = match source_managers(&Opts { with: Some(id.clone()), dir: o.dir.clone(), ..Default::default() }) {
+        Ok(m) => m,
+        Err(e) => return fail(e),
+    };
+    let m = ms[0];
+    let word = psrc::word(&id).unwrap_or("sources");
+    let title = format!("Adding {spec} to {}'s {word}", m.meta().name);
+    let cmd = psrc::add(&id, &scope(o), &spec, url.as_deref()).await;
+    if run_change(o, &title, cmd).await {
+        if !o.dry_run && id == "apt" {
+            say(dim("Run pls update --apt to read the new repository's packages."));
+        }
+        0
+    } else {
+        1
+    }
+}
+
+async fn source_remove(o: &Opts) -> i32 {
+    let Some(name) = o.rest.first().cloned() else {
+        say(red("✗ Remove which? See pls sources"));
+        return 2;
+    };
+    let s = scope(o);
+    // Without a manager named, find whichever one has a source by that name.
+    let id = match &o.with {
+        Some(w) => w.clone(),
+        None => {
+            let ms = match source_managers(o) {
+                Ok(m) => m,
+                Err(e) => return fail(e),
+            };
+            let all = join_all(ms.iter().map(|m| {
+                let s = s.clone();
+                async move { (*m, psrc::list(m.meta().id, &s).await.unwrap_or_default()) }
+            }))
+            .await;
+            let hits: Vec<_> = all
+                .into_iter()
+                .filter(|(_, l)| l.iter().any(|x| x.name.eq_ignore_ascii_case(&name) || x.url.as_deref() == Some(name.as_str())))
+                .map(|(m, _)| m)
+                .collect();
+            match choose(&format!("{} is a source in more than one place", bold(&name)), &hits, |m| m.meta().name.to_string(), o) {
+                Some(m) => m.meta().id.to_string(),
+                None => {
+                    if let Some(id) = psrc::guess(&name, None, &ms.iter().map(|m| m.meta().id).collect::<Vec<_>>()) {
+                        id.to_string()
+                    } else {
+                        return fail(format!("No package manager here has a source called {name}. See pls sources"));
+                    }
+                }
+            }
+        }
+    };
+    let Some(m) = managers::get(&id) else { return fail(format!("pls doesn't know a package manager called {id}")) };
+    if !o.yes && !o.dry_run && !ask(&format!("Remove {} from {}'s {}?", bold(&name), m.meta().name, psrc::word(&id).unwrap_or("sources")), true) {
+        return 1;
+    }
+    let cmd = psrc::remove(&id, &s, &name).await;
+    if run_change(o, &format!("Removing {name} from {}", m.meta().name), cmd).await {
+        0
+    } else {
+        1
+    }
+}
+
 fn open_window() -> i32 {
     let r = if cfg!(target_os = "macos") {
         std::process::Command::new("/usr/bin/open").args(["-b", "com.iokig.pakyard"]).status().map(|s| s.success())
@@ -1284,8 +1557,9 @@ fn open_window() -> i32 {
 }
 
 fn completions(o: &Opts) -> i32 {
-    const CMDS: &str = "install uninstall update outdated search list info track untrack run bind unbind shortcuts managers open completions help version thanks";
+    const CMDS: &str = "install uninstall update outdated search list info track untrack run bind unbind shortcuts sources source tap untap managers open completions help version thanks";
     const MGRS: &str = "brew mas winget choco scoop apt dnf pacman flatpak snap npm pnpm yarn pip pipx poetry uv cargo gem softwareupdate windowsupdate msstore fwupd";
+    let opts = format!("--with --dir --system --pre --dry-run --yes --json --cask --formula --dev {}", MGRS.split(' ').map(|m| format!("--{m}")).collect::<Vec<_>>().join(" "));
     let shell = o.rest.first().map(String::as_str).unwrap_or("");
     let script = match shell {
         "zsh" => format!(
@@ -1301,7 +1575,8 @@ _pls() {{
     run|unbind) (( CURRENT == 3 )) && compadd -- ${{(f)"$(pls _names 2>/dev/null)"}} || _files;;
     bind) _files;;
     completions) compadd zsh bash fish powershell;;
-    *) compadd -- --with --dir --system --pre --dry-run --yes --json;;
+    source|sources) (( CURRENT == 3 )) && compadd add remove list || compadd -- {opts};;
+    *) compadd -- {opts};;
   esac
 }}
 compdef _pls pls
@@ -1319,7 +1594,8 @@ compdef _pls pls
     run|unbind) [ "$COMP_CWORD" -eq 2 ] && COMPREPLY=($(compgen -W "$(pls _names 2>/dev/null)" -- "$cur")) || COMPREPLY=($(compgen -f -- "$cur"));;
     bind) COMPREPLY=($(compgen -f -- "$cur"));;
     completions) COMPREPLY=($(compgen -W "zsh bash fish powershell" -- "$cur"));;
-    *) COMPREPLY=($(compgen -W "--with --dir --system --pre --dry-run --yes --json" -- "$cur"));;
+    source|sources) [ "$COMP_CWORD" -eq 2 ] && COMPREPLY=($(compgen -W "add remove list" -- "$cur")) || COMPREPLY=($(compgen -W "{opts}" -- "$cur"));;
+    *) COMPREPLY=($(compgen -W "{opts}" -- "$cur"));;
   esac
 }}
 complete -F _pls pls
@@ -1332,7 +1608,8 @@ complete -F _pls pls
             s.push_str("complete -c pls -l dir -s C -x -a '(__fish_complete_directories)'\n");
             s.push_str("complete -c pls -n '__fish_seen_subcommand_from run unbind' -a '(pls _names 2>/dev/null)'\n");
             s.push_str("complete -c pls -n '__fish_seen_subcommand_from completions' -a 'zsh bash fish powershell'\n");
-            for f in ["system", "pre", "dry-run", "yes", "json", "here"] {
+            s.push_str("complete -c pls -n '__fish_seen_subcommand_from source sources' -a 'add remove list'\n");
+            for f in ["system", "pre", "dry-run", "yes", "json", "here", "cask", "formula", "dev"].into_iter().chain(MGRS.split(' ')) {
                 s.push_str(&format!("complete -c pls -l {f}\n"));
             }
             s
@@ -1344,7 +1621,8 @@ complete -F _pls pls
   $list = if ($parts.Count -le 2 -and -not $ast.ToString().EndsWith(' ')) {{ '{CMDS}'.Split(' ') }}
     elseif ($parts[-1] -in '--with','-w' -or $parts[-2] -in '--with','-w') {{ '{MGRS}'.Split(' ') }}
     elseif ($parts[1] -in 'run','unbind') {{ pls _names }}
-    else {{ '--with','--dir','--system','--pre','--dry-run','--yes','--json' }}
+    elseif ($parts[1] -in 'source','sources' -and $parts.Count -le 3) {{ 'add','remove','list' }}
+    else {{ '{opts}'.Split(' ') }}
   $list | Where-Object {{ $_ -like "$word*" }} | ForEach-Object {{ [System.Management.Automation.CompletionResult]::new($_, $_, 'ParameterValue', $_) }}
 }}
 "#
@@ -1384,6 +1662,21 @@ mod tests {
         assert!(matches(&p("homebrew/cask/firefox"), "firefox"));
         assert!(!matches(&p("ripgrep-all"), "ripgrep"));
         assert!(!matches(&p("@vscode/ripgrep"), "ripgrep"));
+    }
+
+    #[test]
+    fn manager_flags() {
+        let a = |v: &[&str]| v.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        let o = parse(&a(&["firefox", "--cask"])).unwrap();
+        assert_eq!((o.with.as_deref(), o.kind.as_deref()), (Some("brew"), Some("cask")));
+        let o = parse(&a(&["--chocolatey", "git"])).unwrap();
+        assert_eq!(o.with.as_deref(), Some("choco"));
+        assert_eq!(parse(&a(&["bat", "--cargo"])).unwrap().with.as_deref(), Some("cargo"));
+        assert!(parse(&a(&["--brew", "--npm", "x"])).is_err());
+        assert!(parse(&a(&["--brew", "--with", "brew", "x"])).is_ok());
+        let o = parse(&a(&["vitest", "-D"])).unwrap();
+        assert_eq!(o.kind.as_deref(), Some("dev"));
+        assert!(o.dir.is_some());
     }
 
     #[test]

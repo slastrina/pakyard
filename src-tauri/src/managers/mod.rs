@@ -12,6 +12,7 @@ use std::path::PathBuf;
 mod dev;
 mod linux;
 mod mac;
+pub mod sources;
 mod system;
 mod table;
 mod windows;

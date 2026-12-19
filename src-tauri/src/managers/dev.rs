@@ -159,6 +159,11 @@ fn g(s: &Scope) -> bool {
     s.global()
 }
 
+/// A project dev dependency (pls install --dev).
+fn dev(s: &Scope, p: &Package) -> bool {
+    !s.global() && p.kind.as_deref() == Some("dev")
+}
+
 #[async_trait]
 impl Manager for Npm {
     fn meta(&self) -> &'static Meta {
@@ -176,7 +181,7 @@ impl Manager for Npm {
         npm_search(q).await
     }
     fn install(&self, s: &Scope, p: &Package) -> Result<Cmd> {
-        Ok(Cmd::new("npm", &["install", &p.id]).args_if(g(s), &["-g"]).cwd(s.dir.as_ref()))
+        Ok(Cmd::new("npm", &["install", &p.id]).args_if(dev(s, p), &["--save-dev"]).args_if(g(s), &["-g"]).cwd(s.dir.as_ref()))
     }
     fn uninstall(&self, s: &Scope, p: &Package) -> Result<Cmd> {
         Ok(Cmd::new("npm", &["uninstall", &p.id]).args_if(g(s), &["-g"]).cwd(s.dir.as_ref()))
@@ -243,7 +248,7 @@ impl Manager for Pnpm {
         npm_search(q).await
     }
     fn install(&self, s: &Scope, p: &Package) -> Result<Cmd> {
-        Ok(Cmd::new("pnpm", &["add", &p.id]).args_if(g(s), &["-g"]).cwd(s.dir.as_ref()))
+        Ok(Cmd::new("pnpm", &["add", &p.id]).args_if(dev(s, p), &["-D"]).args_if(g(s), &["-g"]).cwd(s.dir.as_ref()))
     }
     fn uninstall(&self, s: &Scope, p: &Package) -> Result<Cmd> {
         Ok(Cmd::new("pnpm", &["remove", &p.id]).args_if(g(s), &["-g"]).cwd(s.dir.as_ref()))
@@ -317,7 +322,7 @@ impl Manager for Yarn {
         npm_search(q).await
     }
     fn install(&self, s: &Scope, p: &Package) -> Result<Cmd> {
-        Ok(Cmd::new("yarn", &["add", &p.id]).cwd(s.dir.as_ref()))
+        Ok(Cmd::new("yarn", &["add", &p.id]).args_if(dev(s, p), &["--dev"]).cwd(s.dir.as_ref()))
     }
     fn uninstall(&self, s: &Scope, p: &Package) -> Result<Cmd> {
         Ok(Cmd::new("yarn", &["remove", &p.id]).cwd(s.dir.as_ref()))
@@ -374,7 +379,7 @@ pub fn python_for(scope: &Scope) -> Result<String> {
     bail!("No virtualenv in {} (looked for .venv, venv and env)", dir.display())
 }
 
-fn pip(scope: &Scope, args: &[&str]) -> Result<Cmd> {
+pub(super) fn pip(scope: &Scope, args: &[&str]) -> Result<Cmd> {
     let py = python_for(scope)?;
     Ok(Cmd::new(&py, &["-m", "pip"]).args_if(true, args).cwd(scope.dir.as_ref()))
 }
@@ -548,7 +553,7 @@ impl Manager for Poetry {
         pypi_search(q).await
     }
     fn install(&self, s: &Scope, p: &Package) -> Result<Cmd> {
-        Ok(Cmd::new("poetry", &["add", &p.id]).cwd(s.dir.as_ref()))
+        Ok(Cmd::new("poetry", &["add", &p.id]).args_if(dev(s, p), &["--group", "dev"]).cwd(s.dir.as_ref()))
     }
     fn uninstall(&self, s: &Scope, p: &Package) -> Result<Cmd> {
         Ok(Cmd::new("poetry", &["remove", &p.id]).cwd(s.dir.as_ref()))
@@ -630,7 +635,7 @@ impl Manager for Uv {
     fn install(&self, s: &Scope, p: &Package) -> Result<Cmd> {
         Ok(match &s.dir {
             None => Cmd::new("uv", &["tool", "install", &p.id]),
-            Some(d) => Cmd::new("uv", &["add", &p.id]).cwd(Some(d)),
+            Some(d) => Cmd::new("uv", &["add", &p.id]).args_if(dev(s, p), &["--dev"]).cwd(Some(d)),
         })
     }
     fn uninstall(&self, s: &Scope, p: &Package) -> Result<Cmd> {

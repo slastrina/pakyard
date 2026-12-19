@@ -83,23 +83,16 @@ pub fn parse_brew_outdated(json: &str) -> Result<Vec<Package>> {
     Ok(out)
 }
 
-pub fn parse_brew_search(text: &str) -> Vec<Package> {
-    let mut kind = "formula";
-    let mut out = vec![];
-    for line in text.lines() {
-        let l = line.trim();
-        if l.starts_with("==>") {
-            kind = if l.contains("Cask") { "cask" } else { "formula" };
-            continue;
-        }
-        for name in l.split_whitespace() {
-            let name = name.trim_end_matches('✔');
-            if !name.is_empty() {
-                out.push(Package { kind: Some(kind.into()), ..Package::new(name, None) });
-            }
-        }
-    }
-    out
+/// One kind's `brew search --formula|--cask` output: names, a ✔ on installed ones, and a
+/// "==>" heading when printed to a terminal.
+pub fn parse_brew_names(text: &str, kind: &str) -> Vec<Package> {
+    text.lines()
+        .filter(|l| !l.starts_with("==>"))
+        .flat_map(str::split_whitespace)
+        .map(|n| n.trim_end_matches('✔'))
+        .filter(|n| !n.is_empty())
+        .map(|n| Package { kind: Some(kind.into()), ..Package::new(n, None) })
+        .collect()
 }
 
 #[async_trait]
@@ -120,8 +113,15 @@ impl Manager for Brew {
         parse_brew_outdated(&out.stdout_or_err()?)
     }
     async fn search(&self, _s: &Scope, q: &str) -> Result<Vec<Package>> {
-        let out = capture(&Cmd::new("brew", &["search", q])).await?;
-        Ok(parse_brew_search(&out.stdout))
+        // Piped, brew drops the Formulae/Casks headings, so ask for each kind on its own.
+        let (fc, cc) = (Cmd::new("brew", &["search", "--formula", q]), Cmd::new("brew", &["search", "--cask", q]));
+        let (f, c) = tokio::join!(capture(&fc), capture(&cc));
+        let mut out = vec![];
+        for (r, kind) in [(f, "formula"), (c, "cask")] {
+            let text = r?.stdout;
+            out.extend(parse_brew_names(&text, kind));
+        }
+        Ok(out)
     }
     fn install(&self, _s: &Scope, p: &Package) -> Result<Cmd> {
         Ok(brew_cmd("install", p))
@@ -234,10 +234,10 @@ mod tests {
 
     #[test]
     fn brew_search() {
-        let p = parse_brew_search("==> Formulae\nwget ✔\nwget2\n\n==> Casks\nwgetgui\n");
-        assert_eq!(p.len(), 3);
+        let p = parse_brew_names("==> Formulae\nwget ✔\nwget2\n", "formula");
+        assert_eq!(p.len(), 2);
         assert_eq!(p[0].id, "wget");
-        assert_eq!(p[2].kind.as_deref(), Some("cask"));
+        assert_eq!(parse_brew_names("firefox\nfirefox@esr\n", "cask")[1].kind.as_deref(), Some("cask"));
     }
 
     #[test]

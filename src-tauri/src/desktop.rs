@@ -31,6 +31,43 @@ pub fn hide_main<R: Runtime>(app: &AppHandle<R>) {
     let _ = app.set_activation_policy(tauri::ActivationPolicy::Accessory);
 }
 
+/// The macOS app menu with ⌘Q rebound: while the tray is on, it hides Pakyard to the menu
+/// bar like closing the window does, and only "Quit Pakyard" in the tray menu really quits.
+/// (Logging out and shutting down still quit, since they don't go through this item.)
+#[cfg(target_os = "macos")]
+pub fn app_menu(app: &AppHandle) -> tauri::Result<()> {
+    use tauri::menu::MenuItemKind;
+    let menu = Menu::default(app)?;
+    if let Some(MenuItemKind::Submenu(sub)) = menu.items()?.into_iter().next() {
+        for item in sub.items()? {
+            if let MenuItemKind::Predefined(p) = &item {
+                if p.text()?.starts_with("Quit") {
+                    sub.remove(&item)?;
+                }
+            }
+        }
+        sub.append(&MenuItem::with_id(app, "app-quit", "Quit Pakyard", true, Some("CmdOrCtrl+Q"))?)?;
+    }
+    app.set_menu(menu)?;
+    app.on_menu_event(|app, e| {
+        if e.id().as_ref() == "app-quit" {
+            if tray_on(app) {
+                hide_main(app);
+            } else {
+                app.exit(0);
+            }
+        }
+    });
+    Ok(())
+}
+
+/// Whether Pakyard lives on in the tray when its window goes.
+pub fn tray_on(app: &AppHandle) -> bool {
+    app.try_state::<std::sync::Arc<crate::AppState>>()
+        .and_then(|s| s.store.try_lock().ok().map(|s| s.data.settings.tray))
+        .unwrap_or(false)
+}
+
 fn menu(app: &AppHandle, s: &Settings) -> tauri::Result<Menu<tauri::Wry>> {
     let n = UPDATE_COUNT.load(std::sync::atomic::Ordering::Relaxed);
     let status = MenuItem::with_id(

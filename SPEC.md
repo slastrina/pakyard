@@ -91,6 +91,16 @@ shell for `$PATH` once (4 s timeout) and adds the usual install locations.
   elevation on macOS/Linux, UAC on Windows); exit status decides success.
 - Release installs reuse `install.rs` through `exec::Out::Terminal`, then write `inbox.json`
   (new app, installed version, or removal), which the window merges.
+- `--<manager>` is shorthand for `--with`; `--cask` / `--formula` keep one kind of Homebrew
+  package (search runs `brew search --formula` and `--cask` separately, since piped output
+  has no headings); `--dev` installs a dev dependency in the current folder.
+- Sources (`managers/sources.rs`): list, add and remove each manager's taps, repositories,
+  remotes, buckets, registries or indexes. `pls source add` guesses the manager from the
+  shape (`ppa:` → APT, `copr:` / `.repo` → dnf, `@scope` → npm, `user/repo` → Homebrew,
+  `.flatpakrepo` / flathub → Flatpak); the window shows the same as a tab per manager.
+  pacman's are listed but changed by editing /etc/pacman.conf.
+- macOS ⌘Q hides Pakyard to the menu bar while the tray is on; "Quit Pakyard" in the tray
+  menu (or logging out) quits.
 - `pls run`: shortcut → tracked app's installed path → program on PATH → macOS app by name.
   Shortcuts (`shortcuts.json`) are an app, a file/script, or a command line run with
   `$SHELL -lc '<command> "$@"'` (Windows `cmd /C`), optionally in a fixed folder.
