@@ -495,14 +495,50 @@ async fn pm_run(
         Action::UpgradeAll => m.upgrade(&s, None),
         Action::Refresh => m.refresh().ok_or_else(|| anyhow::anyhow!("{} has nothing to refresh", m.meta().name)),
     };
-    let cmd = match cmd {
-        Ok(c) => c,
-        Err(e) => {
-            let _ = handle.emit("task", exec::TaskEvent { task, line: Some(e.to_string()), done: true, ok: false });
-            return Err(e.to_string());
-        }
+    let busy = |e: String| {
+        let _ = handle.emit("task", exec::TaskEvent { task: task.clone(), line: Some(e.clone()), done: true, ok: false });
+        e
     };
+    let cmd = cmd.map_err(|e| busy(e.to_string()))?;
+    let target = match action {
+        Action::UpgradeAll | Action::Refresh => None,
+        _ => package.as_ref().map(|p| p.id.clone()),
+    };
+    let _lock = Running::claim(&manager, s.dir.as_deref(), target).map_err(busy)?;
     exec::stream(&handle, &task, &cmd).await.map_err(err)
+}
+
+/// Changes in flight, as (manager, project folder, package; None for everything). A second
+/// click while a package is still updating (a cargo build can take minutes) is turned away
+/// instead of starting another process on the same thing.
+static RUNNING: std::sync::Mutex<Vec<(String, Option<PathBuf>, Option<String>)>> = std::sync::Mutex::new(Vec::new());
+
+struct Running((String, Option<PathBuf>, Option<String>));
+
+impl Running {
+    fn claim(manager: &str, dir: Option<&std::path::Path>, pkg: Option<String>) -> Result<Running, String> {
+        let mut all = RUNNING.lock().unwrap_or_else(|e| e.into_inner());
+        let dir = dir.map(PathBuf::from);
+        let clash = all.iter().find(|(m, d, p)| m == manager && *d == dir && (p.is_none() || pkg.is_none() || *p == pkg));
+        if let Some((_, _, p)) = clash {
+            return Err(match p {
+                Some(p) => format!("{p} is already being changed. Wait for that to finish."),
+                None => "An update of everything here is already running. Wait for it to finish.".into(),
+            });
+        }
+        let key = (manager.to_string(), dir, pkg);
+        all.push(key.clone());
+        Ok(Running(key))
+    }
+}
+
+impl Drop for Running {
+    fn drop(&mut self) {
+        let mut all = RUNNING.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(i) = all.iter().position(|k| *k == self.0) {
+            all.remove(i);
+        }
+    }
 }
 
 // ── Projects ────────────────────────────────────────────────────────────────────────
@@ -1024,4 +1060,23 @@ pub fn run() {
         ])
         .run(tauri::generate_context!())
         .expect("error while running Pakyard");
+}
+
+#[cfg(test)]
+mod running_tests {
+    use super::Running;
+
+    #[test]
+    fn a_second_change_to_the_same_thing_waits() {
+        let a = Running::claim("cargo-test", None, Some("ripgrep".into())).unwrap();
+        assert!(Running::claim("cargo-test", None, Some("ripgrep".into())).is_err(), "same package twice");
+        assert!(Running::claim("cargo-test", None, None).is_err(), "update all while one package updates");
+        let b = Running::claim("cargo-test", None, Some("bat".into())).unwrap();
+        let elsewhere = Running::claim("cargo-test", Some(std::path::Path::new("/p")), None).unwrap();
+        drop((a, b, elsewhere));
+        let all = Running::claim("cargo-test", None, None).unwrap();
+        assert!(Running::claim("cargo-test", None, Some("bat".into())).is_err(), "a package while everything updates");
+        drop(all);
+        assert!(Running::claim("cargo-test", None, Some("ripgrep".into())).is_ok(), "free again once it exits");
+    }
 }

@@ -17,6 +17,7 @@ const state = {
   view: { kind: "updates" },
   cache: new Map(), // "id|dir|what" → { status, data, error, at }
   tasks: new Map(), // task id → { title, lines, done, ok, scope }
+  running: new Set(), // runKey()s of changes in flight
   progress: new Map(), // app id → { stage, received, total }
   preview: null,
   previewBusy: false,
@@ -140,7 +141,6 @@ function modal({ title, sub = "", body = "", actions = [] }) {
       b.textContent = a.label;
       b.onclick = () => {
         const v = a.value === undefined ? a.label : typeof a.value === "function" ? a.value(dlg) : a.value;
-        if (v === false) return; // validation failed: keep it open
         dlg.close();
         resolve(v);
       };
@@ -208,7 +208,22 @@ function taskFor(id, title) {
   return state.tasks.get(id);
 }
 
+// Changes still running, so a redraw keeps their buttons locked until the process exits.
+const runKey = (manager, dir, pkgId) => `${manager}|${dir || ""}|${pkgId || "*"}`;
+function busy(manager, dir, pkgId) {
+  return state.running.has(runKey(manager, dir, pkgId)) || state.running.has(runKey(manager, dir, null)) ||
+    (!pkgId && [...state.running].some((k) => k.startsWith(`${manager}|${dir || ""}|`)));
+}
+
 async function runTask({ manager, dir, action, pkg, title }) {
+  const whole = action === "upgradeall" || action === "refresh";
+  if (busy(manager, dir, whole ? null : pkg?.id)) {
+    toast(`${title}: already running`);
+    return;
+  }
+  const rk = runKey(manager, dir, whole ? null : pkg?.id);
+  state.running.add(rk);
+  rerender();
   const id = `t${Date.now().toString(36)}${Math.random().toString(36).slice(2, 6)}`;
   const t = taskFor(id, title);
   t.scope = { manager, dir };
@@ -220,6 +235,7 @@ async function runTask({ manager, dir, action, pkg, title }) {
   } catch (e) {
     toast(`${title}: ${e}`, true);
   }
+  state.running.delete(rk);
   invalidate(manager, dir);
   rerender();
   renderNav();
@@ -491,7 +507,10 @@ function pkgRow(p, { manager, dir, mode, installedIds }) {
   const kindTag = p.kind && !["formula"].includes(p.kind) ? `<span class="tag${p.kind === "cask" ? " accent" : ""}">${esc(p.kind)}</span>` : "";
   let actions = "";
   const data = esc(JSON.stringify(p));
-  if (mode === "search") {
+  const working = busy(manager, dir, p.id);
+  if (working) {
+    actions = `<button class="btn small" disabled title="Running: see the activity drawer">${spinner}</button>`;
+  } else if (mode === "search") {
     actions = installedIds?.has(p.id)
       ? '<span class="tag good">installed</span>'
       : `<button class="btn small primary" data-act="install" data-pkg='${data}'>Install</button>`;
@@ -562,7 +581,7 @@ function renderUpdates() {
     }
     if (!n) continue;
     html += `<div class="section"><div class="section-head"><h2>${glyph(m.id)} ${esc(label)} <span class="count">${n}</span></h2>
-      <button class="btn small" data-upall="${esc(m.id)}" data-dir="${esc(dir || "")}">Update all</button></div>
+      <button class="btn small" data-upall="${esc(m.id)}" data-dir="${esc(dir || "")}"${busy(m.id, dir) ? " disabled" : ""}>${busy(m.id, dir) ? `${spinner} Updating…` : "Update all"}</button></div>
       <div class="list">${e.data.map((p) => pkgRow(p, { manager: m.id, dir, mode: "updates" })).join("")}</div></div>`;
   }
   if (anyLoading) {
@@ -712,7 +731,18 @@ function wireAppRows(root) {
 
 async function installApp(id, asset = null) {
   const a = state.snap.apps.find((x) => x.id === id);
-  if (!a) return;
+  if (!a || installing.has(id)) return;
+  installing.add(id);
+  try {
+    await installAppOnce(a, id, asset);
+  } finally {
+    installing.delete(id);
+  }
+}
+
+const installing = new Set();
+
+async function installAppOnce(a, id, asset) {
   if (state.snap.edition === "store") {
     // Store builds open the download; "I've installed it" records the version.
     try {
@@ -977,7 +1007,7 @@ function renderManager() {
   const sub = ws ? `${ws.dir}` : `${m.version || m.name} · ${m.blurb}`;
   const actions = [{ label: "Refresh", icon: ICON_REFRESH, onClick: () => { invalidate(m.id, dir); rerender(); renderNav(); } }];
   if (m.refresh && !ws) actions.unshift({ label: "Update index", title: `Fetch the newest package lists (${m.name})`, kind: "ghost", onClick: () => runTask({ manager: m.id, dir: null, action: "refresh", title: `Updating ${m.name}'s package index` }) });
-  if (outdated?.data?.length) actions.push({ label: "Update all", icon: ICON_UP, kind: "primary", onClick: () => runTask({ manager: m.id, dir, action: "upgradeall", title: `Updating everything (${m.name}${ws ? ` in ${ws.name}` : ""})` }) });
+  if (outdated?.data?.length) actions.push({ label: busy(m.id, dir) ? "Updating…" : "Update all", icon: ICON_UP, kind: "primary", disabled: busy(m.id, dir), onClick: () => runTask({ manager: m.id, dir, action: "upgradeall", title: `Updating everything (${m.name}${ws ? ` in ${ws.name}` : ""})` }) });
   if (ws) actions.push({ label: "Remove project", kind: "ghost", onClick: () => removeProject(ws) });
   if (m.system && m.id !== "msstore") actions.splice(1, 0, { label: "Open system settings", kind: "ghost", onClick: () => invoke("open_system_updates").catch((e) => toast(String(e), true)) });
   header(`${glyph(m.id)} ${esc(ws ? `${ws.name} · ${m.name}` : m.name)}`, sub, actions);
