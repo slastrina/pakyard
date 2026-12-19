@@ -66,6 +66,17 @@ shell for `$PATH` once (4 s timeout) and adds the usual install locations.
 - Settings: check interval, notifications, GitHub/GitLab tokens, which managers show,
   theme, import/export.
 
+## Agents (`src-tauri/src/agents/`)
+
+- `pakyard --mcp`: JSON-RPC 2.0 MCP server on stdio, no window. Tools: list_updates,
+  list_apps, check_releases, track_app, list_package_managers, search_packages,
+  install_package, update_packages. `track_app` writes `inbox.json` in the data folder; the
+  window merges it (on Check now and every few minutes) so the two never overwrite saves.
+- Settings → Agents: `harness.rs` and `jsonc.rs` are shared with Rattleboard. They find each
+  agent app's config, preview the exact edit, back the file up, and add or remove the
+  `pakyard` MCP entry and `skills/pakyard/SKILL.md`. Release builds refresh installed skills at
+  launch.
+
 ## Data
 
 `<app data>/pakyard.json`: tracked apps (repo, options, installed version, last release),

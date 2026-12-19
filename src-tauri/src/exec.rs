@@ -89,7 +89,29 @@ impl Cmd {
             c
         };
 
-        #[cfg(not(any(target_os = "linux", windows)))]
+        // macOS: the standard administrator password prompt, through AppleScript.
+        #[cfg(target_os = "macos")]
+        let mut cmd = if self.elevate {
+            let quote = |s: &str| format!("'{}'", s.replace('\'', r"'\''"));
+            let line = std::iter::once(program.to_string_lossy().to_string())
+                .chain(self.args.iter().cloned())
+                .map(|a| quote(&a))
+                .collect::<Vec<_>>()
+                .join(" ");
+            let script = format!(
+                "do shell script \"{} 2>&1\" with administrator privileges",
+                line.replace('\\', "\\\\").replace('"', "\\\"")
+            );
+            let mut c = Command::new("/usr/bin/osascript");
+            c.args(["-e", &script]);
+            c
+        } else {
+            let mut c = Command::new(&program);
+            c.args(&self.args);
+            c
+        };
+
+        #[cfg(not(any(target_os = "linux", windows, target_os = "macos")))]
         let mut cmd = {
             let mut c = Command::new(&program);
             c.args(&self.args);

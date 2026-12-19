@@ -383,3 +383,7 @@ dialog::backdrop { background: rgba(10, 9, 5, 0.55); backdrop-filter: blur(2px);
 
 .token-row { display: flex; gap: 6px; align-items: center; margin-bottom: 6px; }
 .token-row .field { flex: 1; min-width: 0; }
+
+pre.diff { margin: 0; padding: 8px 10px; border-radius: 8px; background: var(--bg); border: 1px solid var(--line-soft); font: 11.5px/1.5 var(--mono); white-space: pre-wrap; max-height: 260px; overflow: auto; color: var(--muted); }
+pre.diff .add { color: var(--good); }
+pre.diff .del { color: var(--bad); }

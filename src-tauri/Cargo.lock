@@ -2562,6 +2562,7 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "async-trait",
+ "dirs 6.0.0",
  "futures-util",
  "regex",
  "reqwest 0.12.28",
@@ -2578,6 +2579,7 @@ dependencies = [
  "tauri-plugin-single-instance",
  "tauri-plugin-updater",
  "tokio",
+ "toml_edit",
  "url",
  "which",
 ]
@@ -4379,6 +4381,7 @@ dependencies = [
  "indexmap 2.15.0",
  "toml_datetime",
  "toml_parser",
+ "toml_writer",
  "winnow",
 ]
 

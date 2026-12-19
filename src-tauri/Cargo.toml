@@ -28,6 +28,8 @@ regex = "1"
 url = "2"
 which = "7"
 anyhow = "1"
+dirs = "6"
+toml_edit = { version = "0.25", default-features = false, features = ["parse", "display"] }
 
 [target.'cfg(not(any(target_os = "android", target_os = "ios")))'.dependencies]
 tauri-plugin-single-instance = "2"

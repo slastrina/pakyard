@@ -7,6 +7,8 @@
 //! - **Projects** are folders whose own packages (npm, pnpm, Yarn, pip venvs, Poetry, uv)
 //!   are managed in place.
 
+#[cfg(desktop)]
+mod agents;
 mod assets;
 #[cfg(desktop)]
 mod desktop;
@@ -56,7 +58,7 @@ impl AppState {
 
 /// Without a token of its own, Pakyard borrows the GitHub CLI's login (if `gh` is signed in),
 /// which lifts GitHub's limit from 60 to 5,000 checks an hour. Asked once per run.
-fn gh_cli_token() -> Option<String> {
+pub(crate) fn gh_cli_token() -> Option<String> {
     static TOKEN: std::sync::OnceLock<Option<String>> = std::sync::OnceLock::new();
     TOKEN
         .get_or_init(|| {
@@ -146,7 +148,7 @@ async fn snapshot(state: St<'_>) -> Res<Snapshot> {
 
 // ── Apps from releases ──────────────────────────────────────────────────────────────
 
-fn newest(releases: &[Release], prereleases: bool) -> Option<Release> {
+pub(crate) fn newest_release(releases: &[Release], prereleases: bool) -> Option<Release> {
     releases
         .iter()
         .filter(|r| prereleases || !r.prerelease)
@@ -169,7 +171,7 @@ struct Preview {
 async fn app_preview(state: St<'_>, url: String, prereleases: bool) -> Res<Preview> {
     let repo = sources::parse(&url).map_err(err)?;
     let releases = sources::releases(&state.http, &repo, &state.tokens().await).await.map_err(err)?;
-    let latest = newest(&releases, prereleases);
+    let latest = newest_release(&releases, prereleases);
     let candidates = latest
         .as_ref()
         .map(|r| {
@@ -224,7 +226,7 @@ async fn app_add(state: St<'_>, app: AddApp) -> Res<AppView> {
 async fn check_one(state: &AppState, app: &mut TrackedApp) {
     match sources::releases(&state.http, &app.repo, &state.tokens().await).await {
         Ok(rel) => {
-            app.latest = newest(&rel, app.options.prereleases);
+            app.latest = newest_release(&rel, app.options.prereleases);
             app.last_error = None;
         }
         Err(e) => app.last_error = Some(e.to_string()),
@@ -250,6 +252,7 @@ fn sync_android_versions(handle: &AppHandle, apps: &mut [TrackedApp]) {
 
 #[tauri::command]
 async fn apps_check(handle: AppHandle, state: St<'_>, ids: Option<Vec<String>>) -> Res<Vec<AppView>> {
+    merge_inbox(&handle, &state).await;
     check_apps(&handle, &state, ids).await
 }
 
@@ -811,6 +814,7 @@ fn spawn_background_checks(handle: AppHandle, state: Arc<AppState>) {
         let mut announced: std::collections::HashSet<String> = Default::default();
         let mut last_run: u64 = 0;
         loop {
+            merge_inbox(&handle, &state).await;
             let (hours, notify_on, managers_on, hidden) = {
                 let s = &state.store.lock().await.data.settings;
                 (s.check_every_hours, s.notify, s.check_managers, s.hidden_managers.clone())
@@ -863,6 +867,53 @@ fn spawn_background_checks(handle: AppHandle, state: Arc<AppState>) {
     });
 }
 
+/// `pakyard --mcp` (desktop).
+pub fn serve_mcp() {
+    #[cfg(desktop)]
+    agents::mcp::serve();
+}
+
+/// Apps agents asked to track (`track_app`), waiting in the inbox: add them to the list.
+async fn merge_inbox(handle: &AppHandle, state: &AppState) {
+    #[cfg(desktop)]
+    {
+        let path = agents::mcp::inbox_path();
+        let Ok(text) = tokio::fs::read_to_string(&path).await else { return };
+        let _ = tokio::fs::remove_file(&path).await;
+        let Ok(items) = serde_json::from_str::<Vec<agents::mcp::InboxApp>>(&text) else { return };
+        let mut new_ids = vec![];
+        {
+            let mut s = state.store.lock().await;
+            for it in items {
+                let Ok(repo) = sources::parse(&it.url) else { continue };
+                if s.data.apps.iter().any(|a| a.repo == repo) {
+                    continue;
+                }
+                let id = store::new_id();
+                new_ids.push(id.clone());
+                s.data.apps.push(TrackedApp {
+                    id,
+                    name: it.name.unwrap_or_else(|| repo.name().to_string()),
+                    repo,
+                    installed_version: it.installed_version,
+                    latest: None,
+                    options: AppOptions { track_only: it.track_only, ..Default::default() },
+                    last_checked: None,
+                    last_error: None,
+                    installed_path: None,
+                    added_at: store::now(),
+                });
+            }
+            let _ = s.save();
+        }
+        if !new_ids.is_empty() {
+            let _ = check_apps(handle, state, Some(new_ids)).await;
+            let _ = handle.emit("apps-changed", ());
+        }
+    }
+    let _ = (handle, state);
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     let mut builder = tauri::Builder::default();
@@ -906,6 +957,7 @@ pub fn run() {
             }
             #[cfg(desktop)]
             {
+                agents::refresh_skills();
                 let settings = state.store.blocking_lock().data.settings.clone();
                 desktop::create_tray(app.handle(), &settings)?;
                 desktop::set_autostart(app.handle(), settings.launch_at_login);
@@ -956,6 +1008,12 @@ pub fn run() {
             open_url,
             set_update_count,
             token_test,
+            #[cfg(desktop)]
+            agents::agents_list,
+            #[cfg(desktop)]
+            agents::agents_preview,
+            #[cfg(desktop)]
+            agents::agents_apply,
             open_system_updates,
             second_screen,
             self_info,

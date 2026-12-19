@@ -47,6 +47,11 @@ use**, system-wide or inside a project folder.
   checks on your schedule with **notifications** (on Android too, while Pakyard is closed).
 - **Foldables and dual screens**: the sources pane sits either side of a fold's hinge, and
   dual-screen handhelds such as the AYN Thor show the update list on the second screen.
+- **Agents (MCP)**: Settings → Agents connects Claude Code, Claude Desktop, Cursor, Codex,
+  Gemini CLI, opencode and VS Code to Pakyard's MCP server (`pakyard --mcp`) and adds a
+  Pakyard skill, after showing the exact config edits. Agents can list what's out of date,
+  track apps, search, install and update packages, and only change things when you ask.
+- **Track only**: follow an app's releases and get notified without Pakyard installing it.
 - **Updates itself** from GitHub releases (signed), or with `brew upgrade` for Homebrew installs.
 - **Private by design**: no account, no telemetry. Tokens stay on the device; without one,
   Pakyard borrows your GitHub CLI login to avoid GitHub's anonymous rate limit.

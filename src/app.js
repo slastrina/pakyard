@@ -1132,6 +1132,14 @@ function renderSettings(soft) {
         ? `<fieldset><legend>Package managers in the sources pane</legend><div class="mgr-toggles">${togg}</div></fieldset>`
         : ""
     }
+    ${
+      isMobile() || state.snap.edition === "store"
+        ? ""
+        : `<fieldset><legend>Agents</legend>
+      <p class="meta" style="margin:8px 0 4px">Let AI agent apps see what needs updating and run updates for you, through Pakyard's MCP server and a skill that tells them when to. Pakyard shows every change to an app's config before making it, and backs the file up first.</p>
+      <div id="agents-list"><div class="loading">${spinner} Looking for agent apps…</div></div>
+    </fieldset>`
+    }
     <fieldset><legend>Appearance</legend>
       <div class="set"><div>Theme</div><select class="field" id="s-theme">${["system", "dark", "light"]
         .map((t) => `<option value="${t}" ${s.theme === t ? "selected" : ""}>${t[0].toUpperCase() + t.slice(1)}</option>`)
@@ -1205,7 +1213,66 @@ function renderSettings(soft) {
   $("#s-paste").onclick = importList;
   $("#s-export").onclick = exportFile;
   $("#s-iokig").onclick = (e) => { e.preventDefault(); invoke("open_url", { url: "https://iokig.com" }); };
+  if ($("#agents-list")) loadAgents();
 }
+
+async function loadAgents(view) {
+  const box = $("#agents-list");
+  if (!box) return;
+  try {
+    view = view || (await invoke("agents_list"));
+  } catch (e) {
+    box.innerHTML = `<div class="notice bad">${esc(e)}</div>`;
+    return;
+  }
+  const rows = [...view.harnesses].sort((a, b) => b.installed - a.installed || a.name.localeCompare(b.name));
+  box.innerHTML =
+    (view.warning ? `<div class="notice">${esc(view.warning)}</div>` : "") +
+    rows
+      .map(
+        (h) => `<div class="set"><div>${esc(h.name)} ${h.connected ? '<span class="tag good">connected</span>' : h.installed ? "" : '<span class="tag">not found</span>'}
+        <p>${esc(h.note || (h.skill ? "MCP server and the Pakyard skill" : "MCP server"))} · <code>${esc(h.config)}</code></p></div>
+        <div>${
+          h.connected
+            ? `<button class="btn small ghost" type="button" data-agent="${esc(h.id)}" data-connect="0">Disconnect</button>`
+            : `<button class="btn small${h.installed ? " primary" : ""}" type="button" data-agent="${esc(h.id)}" data-connect="1">Connect</button>`
+        }</div></div>`
+      )
+      .join("");
+  for (const b of box.querySelectorAll("[data-agent]")) {
+    b.onclick = () => connectAgent(b.dataset.agent, b.dataset.connect === "1", rows.find((h) => h.id === b.dataset.agent));
+  }
+}
+
+async function connectAgent(id, connect, h) {
+  let preview;
+  try {
+    preview = await invoke("agents_preview", { id, connect });
+  } catch (e) {
+    return toast(String(e), true);
+  }
+  if (!preview.files.length) return toast(`${h.name} is already ${connect ? "connected" : "disconnected"}`);
+  const body = preview.files
+    .map(
+      (f) => `<h4 style="margin:12px 0 6px;font-size:12.5px">${f.action === "create" ? "Create" : f.action === "delete" ? "Remove" : "Edit"} <code>${esc(f.path)}</code></h4>
+      <pre class="diff">${f.diff.map((l) => `<span class="${l.startsWith("+") ? "add" : l.startsWith("-") ? "del" : ""}">${esc(l)}</span>`).join("\n")}</pre>`
+    )
+    .join("");
+  const ok = await modal({
+    title: `${connect ? "Connect" : "Disconnect"} ${h.name}`,
+    sub: connect ? `${esc(h.name)} will start Pakyard's MCP server when it needs it. Restart ${esc(h.name)} afterwards.` : "Takes out exactly what Pakyard added.",
+    body,
+    actions: [{ label: "Cancel", value: false, kind: "ghost" }, { label: connect ? "Connect" : "Disconnect", value: true, kind: "primary" }],
+  });
+  if (ok !== true) return;
+  try {
+    loadAgents(await invoke("agents_apply", { id, connect, token: preview.token }));
+    toast(connect ? `${h.name} is connected. Restart it to pick up Pakyard.` : `${h.name} is disconnected`);
+  } catch (e) {
+    toast(String(e), true);
+  }
+}
+
 
 function selfStatus() {
   const me = state.self;
