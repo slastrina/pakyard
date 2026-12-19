@@ -158,12 +158,12 @@ jobs:
         with:
           distribution: temurin
           java-version: '17'
-      - uses: android-actions/setup-android@v3
+      # The runner image already has the Android SDK; add the NDK version the build uses.
       - name: NDK
         run: |
-          yes | sdkmanager --licenses > /dev/null || true
-          yes | sdkmanager --install "ndk;27.1.12297006" "platforms;android-37" "build-tools;37.0.0" > /dev/null
-          echo "NDK_HOME=$ANDROID_SDK_ROOT/ndk/27.1.12297006" >> "$GITHUB_ENV"
+          SDKM="$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager"
+          yes | "$SDKM" --install "ndk;27.1.12297006" "platforms;android-36" > /dev/null
+          echo "NDK_HOME=$ANDROID_HOME/ndk/27.1.12297006" >> "$GITHUB_ENV"
       - uses: dtolnay/rust-toolchain@stable
         with:
           targets: aarch64-linux-android,armv7-linux-androideabi,x86_64-linux-android,i686-linux-android

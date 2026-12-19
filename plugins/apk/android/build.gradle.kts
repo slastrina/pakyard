@@ -7,7 +7,7 @@ plugins {
 
 android {
     namespace = "com.iokig.pakyard.apk"
-    compileSdk = 37
+    compileSdk = 36
 
     defaultConfig {
         minSdk = 21
