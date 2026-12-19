@@ -273,7 +273,12 @@ dialog {
   box-shadow: 0 30px 80px rgba(0, 0, 0, 0.45);
 }
 dialog::backdrop { background: rgba(10, 9, 5, 0.55); backdrop-filter: blur(2px); }
-.modal-head { padding: 18px 20px 6px; }
+.modal-x {
+  position: absolute; top: 10px; right: 10px; width: 32px; height: 32px; border: 0; border-radius: 8px;
+  background: transparent; color: var(--muted); font-size: 22px; line-height: 1; cursor: pointer;
+}
+.modal-x:hover { background: var(--line-soft); color: var(--text); }
+.modal-head { padding: 18px 48px 6px 20px; }
 .modal-head h3 { margin: 0; font-size: 16px; }
 .modal-head p { margin: 4px 0 0; color: var(--muted); font-size: 12.5px; }
 .modal-body { padding: 10px 20px; overflow-y: auto; max-height: 58vh; }

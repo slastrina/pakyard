@@ -115,9 +115,20 @@ function verCell(version, latest, showArrow) {
 const spinner = '<span class="spin"></span>';
 
 // ── Modal ───────────────────────────────────────────────────────────────────────────
+let modalPops = 0;
+window.addEventListener("popstate", () => {
+  if (modalPops) return void modalPops--;
+  const dlg = $("#modal");
+  if (dlg.open) {
+    dlg.dataset.popped = "1";
+    dlg.close();
+  }
+});
+
 function modal({ title, sub = "", body = "", actions = [] }) {
   const dlg = $("#modal");
   dlg.innerHTML = `
+    <button class="modal-x" aria-label="Close" title="Close">×</button>
     <div class="modal-head"><h3>${esc(title)}</h3>${sub ? `<p>${sub}</p>` : ""}</div>
     <div class="modal-body">${body}</div>
     <div class="modal-foot"></div>`;
@@ -135,13 +146,29 @@ function modal({ title, sub = "", body = "", actions = [] }) {
       };
       foot.appendChild(b);
     }
-    dlg.onclose = () => resolve(null);
+    $(".modal-x", dlg).onclick = () => dlg.close();
+    // A tap on the dimmed backdrop lands on the dialog element itself, outside its box.
+    dlg.onclick = (e) => {
+      if (e.target !== dlg) return;
+      const r = dlg.getBoundingClientRect();
+      if (e.clientX < r.left || e.clientX > r.right || e.clientY < r.top || e.clientY > r.bottom) dlg.close();
+    };
+    // Android's Back button (and gesture) goes back in history: give the dialog its own entry.
+    history.pushState({ modal: true }, "");
+    delete dlg.dataset.popped;
+    dlg.onclose = () => {
+      if (!dlg.dataset.popped) {
+        modalPops++; // our own history.back(), not the user's
+        history.back();
+      }
+      resolve(null);
+    };
     dlg.showModal();
   });
 }
 
 const confirmBox = (title, sub, label = "Remove") =>
-  modal({ title, sub, actions: [{ label: "Cancel", value: false, kind: "ghost" }, { label, value: true, kind: "primary" }] }).then(
+  modal({ title, sub, actions: [{ label: "Cancel", value: "cancel", kind: "ghost" }, { label, value: true, kind: "primary" }] }).then(
     (v) => v === true
   );
 
