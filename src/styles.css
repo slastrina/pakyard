@@ -242,6 +242,7 @@ label.check input { accent-color: var(--accent); width: 15px; height: 15px; }
 .settings .set { display: grid; grid-template-columns: 1fr minmax(0, 300px); gap: 16px; align-items: center; padding: 10px 0; border-top: 1px solid var(--line-soft); }
 .settings .set:first-of-type { border-top: 0; }
 .settings .set p { margin: 2px 0 0; font-size: 12px; color: var(--muted); }
+.sc-form { display: flex; flex-direction: column; gap: 6px; }
 .mgr-toggles { display: grid; grid-template-columns: repeat(auto-fill, minmax(190px, 1fr)); gap: 8px 16px; padding-top: 8px; }
 
 /* ── Activity drawer ───────────────────────────────────────────────────── */

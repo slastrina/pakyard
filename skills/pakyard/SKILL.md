@@ -24,6 +24,14 @@ Microsoft Store, Linux firmware).
 - `install_package`, `update_packages`: change the system. Leave `package` out of
   `update_packages` to update everything that manager has outdated.
 
+## Without the MCP tools
+
+If the user has Pakyard's command line turned on, the same things work in a terminal with
+`pls`: `pls outdated --json`, `pls search <words> --json`, `pls install <name> --with <manager> -y`,
+`pls update <name>`, `pls info <owner/repo> --json`. Pass `-y` (it otherwise asks) and
+`--dry-run` to preview. `pls run <name>` starts the user's own shortcuts; list them with
+`pls shortcuts --json`.
+
 ## Rules
 
 - **Read freely, change only when asked.** Don't install or update anything the user didn't

@@ -21,7 +21,7 @@ pub fn data_dir() -> PathBuf {
     dirs::data_dir().unwrap_or_default().join("com.iokig.pakyard")
 }
 
-fn load() -> Data {
+pub(crate) fn load() -> Data {
     std::fs::read_to_string(data_dir().join("pakyard.json"))
         .ok()
         .and_then(|s| serde_json::from_str(&s).ok())
@@ -32,8 +32,9 @@ pub fn inbox_path() -> PathBuf {
     data_dir().join("inbox.json")
 }
 
-/// An app an agent asked to track, waiting for the window to add it.
-#[derive(serde::Serialize, serde::Deserialize, Clone)]
+/// A change to the app list from an agent or `pls`, waiting for the window to make it: track
+/// a new app, record a version `pls` installed, or stop tracking one.
+#[derive(serde::Serialize, serde::Deserialize, Clone, Default)]
 #[serde(rename_all = "camelCase")]
 pub struct InboxApp {
     pub url: String,
@@ -41,9 +42,13 @@ pub struct InboxApp {
     pub installed_version: Option<String>,
     #[serde(default)]
     pub track_only: bool,
+    #[serde(default)]
+    pub installed_path: Option<String>,
+    #[serde(default)]
+    pub remove: bool,
 }
 
-fn push_inbox(item: InboxApp) -> Result<(), String> {
+pub(crate) fn push_inbox(item: InboxApp) -> Result<(), String> {
     let path = inbox_path();
     let mut list: Vec<InboxApp> = std::fs::read_to_string(&path).ok().and_then(|s| serde_json::from_str(&s).ok()).unwrap_or_default();
     list.push(item);
@@ -114,7 +119,7 @@ fn scope(a: &Map<String, Value>) -> Scope {
     Scope { dir: arg(a, "dir").map(PathBuf::from) }
 }
 
-fn tokens(d: &Data) -> sources::Tokens {
+pub(crate) fn tokens(d: &Data) -> sources::Tokens {
     sources::Tokens {
         github: d.settings.github_token.clone().filter(|t| !t.is_empty()).or_else(crate::gh_cli_token),
         gitlab: d.settings.gitlab_token.clone(),
@@ -220,6 +225,7 @@ async fn call_tool(name: &str, a: &Map<String, Value>) -> Result<Value, String> 
                 name: arg(a, "name").map(String::from),
                 installed_version: arg(a, "installed_version").map(String::from),
                 track_only: a.get("track_only").and_then(|v| v.as_bool()).unwrap_or(false),
+                ..Default::default()
             })?;
             Ok(json!({ "result": format!("Added {} to Pakyard. It shows up in the Pakyard window within a few minutes (or straight away if it's open and you click Check now).", repo.path) }))
         }

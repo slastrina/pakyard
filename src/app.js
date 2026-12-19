@@ -1192,7 +1192,15 @@ function renderSettings(soft) {
     ${
       isMobile() || state.snap.edition === "store"
         ? ""
-        : `<fieldset><legend>Agents</legend>
+        : `<fieldset><legend>Command line</legend>
+      <p class="meta" style="margin:8px 0 4px">Ask your computer nicely: <code>pls install ripgrep</code>, <code>pls update</code>, <code>pls run deploy</code>. The same package managers, apps and shortcuts as this window, from any terminal.</p>
+      <div id="cli-box"><div class="loading">${spinner}</div></div>
+    </fieldset>
+    <fieldset><legend>Shortcuts for pls run</legend>
+      <p class="meta" style="margin:8px 0 4px">Give an app, a script or a command a short name, then start it with <code>pls run &lt;name&gt;</code>. Anything after the name is passed along.</p>
+      <div id="sc-box"><div class="loading">${spinner}</div></div>
+    </fieldset>
+    <fieldset><legend>Agents</legend>
       <p class="meta" style="margin:8px 0 4px">Let AI agent apps see what needs updating and run updates for you, through Pakyard's MCP server and a skill that tells them when to. Pakyard shows every change to an app's config before making it, and backs the file up first.</p>
       <div id="agents-list"><div class="loading">${spinner} Looking for agent apps…</div></div>
     </fieldset>`
@@ -1271,6 +1279,97 @@ function renderSettings(soft) {
   $("#s-export").onclick = exportFile;
   $("#s-iokig").onclick = (e) => { e.preventDefault(); invoke("open_url", { url: "https://iokig.com" }); };
   if ($("#agents-list")) loadAgents();
+  if ($("#cli-box")) loadCli();
+  if ($("#sc-box")) loadShortcuts();
+}
+
+// ── Settings → Command line and shortcuts ───────────────────────────────────────────
+async function loadCli(st, name = "pls") {
+  const box = $("#cli-box");
+  if (!box) return;
+  try {
+    st = st || (await invoke("cli_status", { name }));
+  } catch (e) {
+    box.innerHTML = `<div class="notice bad">${esc(e)}</div>`;
+    return;
+  }
+  const cmd = st.name || name;
+  box.innerHTML = st.path
+    ? `<div class="set"><div><code>${esc(cmd)}</code> <span class="tag good">ready</span><p>Open a terminal and try <code>${esc(cmd)} help</code>. The launcher is at <code>${esc(st.path)}</code>.</p>
+        ${st.pathHint ? `<p class="error-text selectable">${esc(st.pathHint)}</p>` : ""}</div>
+        <div><button class="btn small ghost" type="button" id="cli-remove">Remove</button></div></div>`
+    : `<div class="set"><div>Add the <code>${esc(cmd)}</code> command<p>${
+        st.conflict
+          ? `<span class="error-text">Something else is already called ${esc(cmd)} (<code>${esc(st.conflict)}</code>).</span> Pick another name.`
+          : "Puts a small launcher on your PATH that runs Pakyard's command line."
+      }</p></div>
+        <div class="toolbar" style="margin:0"><input class="field" id="cli-name" value="${esc(cmd)}" spellcheck="false" style="max-width:110px">
+        <button class="btn small primary" type="button" id="cli-add">Add</button></div></div>`;
+  $("#cli-remove", box)?.addEventListener("click", async () => loadCli(await invoke("cli_remove")));
+  const add = $("#cli-add", box);
+  if (add) {
+    const input = $("#cli-name", box);
+    input.onchange = () => loadCli(null, input.value.trim() || "pls");
+    add.onclick = async () => {
+      try {
+        const n = input.value.trim() || "pls";
+        loadCli(await invoke("cli_install", { name: n }), n);
+        toast(`Ready: open a terminal and type ${n} help`);
+      } catch (e) {
+        toast(String(e), true);
+      }
+    };
+  }
+}
+
+async function loadShortcuts(list) {
+  const box = $("#sc-box");
+  if (!box) return;
+  try {
+    list = list || (await invoke("shortcuts_list"));
+  } catch (e) {
+    box.innerHTML = `<div class="notice bad">${esc(e)}</div>`;
+    return;
+  }
+  const kinds = { app: "app", file: "file or script", command: "command" };
+  box.innerHTML =
+    list
+      .map(
+        (s) => `<div class="set"><div><code>pls run ${esc(s.name)}</code><p class="selectable">${esc(s.target)} · ${kinds[s.kind] || s.kind}${s.dir ? ` · in ${esc(s.dir)}` : ""}</p></div>
+        <div><button class="btn small ghost danger" type="button" data-sc-del="${esc(s.name)}">Delete</button></div></div>`
+      )
+      .join("") +
+    `<div class="set"><div>New shortcut<p>A name, then what it runs: pick an app or script, or type a command like <code>npm run dev</code>.</p></div>
+      <div class="sc-form"><input class="field" id="sc-name" placeholder="name" spellcheck="false">
+      <input class="field" id="sc-target" placeholder="app, script or command" spellcheck="false">
+      <div class="toolbar" style="margin:0"><button class="btn small ghost" type="button" id="sc-pick">Choose…</button>
+      <button class="btn small ghost" type="button" id="sc-dir" title="Run it in this folder">Folder…</button>
+      <button class="btn small primary" type="button" id="sc-add">Add</button></div>
+      <p class="meta" id="sc-dir-label" hidden></p></div></div>`;
+  let dir = null;
+  for (const b of box.querySelectorAll("[data-sc-del]")) b.onclick = async () => loadShortcuts(await invoke("shortcut_remove", { name: b.dataset.scDel }));
+  const dialog = window.__TAURI__.dialog;
+  $("#sc-pick", box).onclick = async () => {
+    const mac = state.snap.platform.os === "macos";
+    const p = await dialog.open({ multiple: false, directory: false, defaultPath: mac ? "/Applications" : undefined });
+    if (p) {
+      $("#sc-target", box).value = p;
+      if (!$("#sc-name", box).value) $("#sc-name", box).value = p.split(/[\\/]/).pop().replace(/\.(app|exe|sh|cmd|bat|ps1|AppImage)$/i, "").toLowerCase().replace(/[^a-z0-9._-]+/g, "-");
+    }
+  };
+  $("#sc-dir", box).onclick = async () => {
+    dir = await dialog.open({ directory: true, multiple: false });
+    const l = $("#sc-dir-label", box);
+    l.hidden = !dir;
+    l.textContent = dir ? `Runs in ${dir}` : "";
+  };
+  $("#sc-add", box).onclick = async () => {
+    try {
+      loadShortcuts(await invoke("shortcut_add", { name: $("#sc-name", box).value, target: $("#sc-target", box).value, dir }));
+    } catch (e) {
+      toast(String(e), true);
+    }
+  };
 }
 
 async function loadAgents(view) {

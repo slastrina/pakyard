@@ -54,11 +54,23 @@ impl Cmd {
     }
 
     fn command(&self) -> Result<Command> {
+        self.command_for(false)
+    }
+
+    /// `terminal`: run from `pls` in a terminal, where sudo can ask for the password itself.
+    fn command_for(&self, terminal: bool) -> Result<Command> {
         let program = crate::platform::find_program(&self.program)
             .ok_or_else(|| anyhow!("{} isn't installed (or isn't on the PATH)", self.program))?;
 
+        #[cfg(unix)]
+        if terminal && self.elevate && !is_root() {
+            let mut c = Command::new("sudo");
+            c.arg(&program).args(&self.args);
+            return Ok(self.finish(c, true));
+        }
+
         #[cfg(target_os = "linux")]
-        let mut cmd = if self.elevate && !is_root() {
+        let cmd = if self.elevate && !is_root() {
             let pkexec = crate::platform::find_program("pkexec")
                 .ok_or_else(|| anyhow!("This needs administrator rights, and pkexec isn't installed"))?;
             let mut c = Command::new(pkexec);
@@ -72,7 +84,7 @@ impl Cmd {
         };
 
         #[cfg(windows)]
-        let mut cmd = if self.elevate {
+        let cmd = if self.elevate {
             // Start-Process -Verb RunAs shows the UAC prompt; its output goes to its own window.
             let quoted: Vec<String> = self.args.iter().map(|a| format!("'{}'", a.replace('\'', "''"))).collect();
             let script = format!(
@@ -91,7 +103,7 @@ impl Cmd {
 
         // macOS: the standard administrator password prompt, through AppleScript.
         #[cfg(target_os = "macos")]
-        let mut cmd = if self.elevate {
+        let cmd = if self.elevate {
             let quote = |s: &str| format!("'{}'", s.replace('\'', r"'\''"));
             let line = std::iter::once(program.to_string_lossy().to_string())
                 .chain(self.args.iter().cloned())
@@ -112,12 +124,16 @@ impl Cmd {
         };
 
         #[cfg(not(any(target_os = "linux", windows, target_os = "macos")))]
-        let mut cmd = {
+        let cmd = {
             let mut c = Command::new(&program);
             c.args(&self.args);
             c
         };
 
+        Ok(self.finish(cmd, terminal))
+    }
+
+    fn finish(&self, mut cmd: Command, terminal: bool) -> Command {
         cmd.env("PATH", crate::platform::search_path())
             .env("NO_COLOR", "1")
             .env("HOMEBREW_NO_COLOR", "1")
@@ -126,23 +142,30 @@ impl Cmd {
             .env("NPM_CONFIG_UPDATE_NOTIFIER", "false")
             .env("PIP_DISABLE_PIP_VERSION_CHECK", "1")
             .env("DEBIAN_FRONTEND", "noninteractive")
-            .stdin(Stdio::null())
+            .stdin(if terminal { Stdio::inherit() } else { Stdio::null() })
             .kill_on_drop(true);
         if let Some(dir) = &self.cwd {
             cmd.current_dir(dir);
         }
         #[cfg(windows)]
-        {
+        if !terminal {
             const CREATE_NO_WINDOW: u32 = 0x0800_0000;
             cmd.creation_flags(CREATE_NO_WINDOW);
         }
-        Ok(cmd)
+        cmd
     }
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(unix)]
 fn is_root() -> bool {
     std::env::var("USER").map(|u| u == "root").unwrap_or(false)
+}
+
+/// Where a change reports to: the window's activity drawer, or the terminal `pls` runs in.
+#[derive(Clone, Copy)]
+pub enum Out<'a> {
+    Window(&'a AppHandle),
+    Terminal,
 }
 
 pub struct Output {
@@ -192,7 +215,11 @@ pub struct TaskEvent {
 
 /// Run a change (install, upgrade, …), sending each output line to the window as a
 /// `task` event so the log can follow along.
-pub async fn stream(app: &AppHandle, task: &str, cmd: &Cmd) -> Result<()> {
+pub async fn stream(out: Out<'_>, task: &str, cmd: &Cmd) -> Result<()> {
+    let app = match out {
+        Out::Window(app) => app,
+        Out::Terminal => return run_in_terminal(cmd).await,
+    };
     let send = |line: Option<String>, done: bool, ok: bool| {
         let _ = app.emit("task", TaskEvent { task: task.to_string(), line, done, ok });
     };
@@ -236,6 +263,21 @@ pub async fn stream(app: &AppHandle, task: &str, cmd: &Cmd) -> Result<()> {
         Ok(())
     } else {
         bail!("{} failed", cmd.display())
+    }
+}
+
+/// `pls`: the package manager talks to the terminal directly (its own progress bars,
+/// prompts and colours), and its exit status decides success.
+async fn run_in_terminal(cmd: &Cmd) -> Result<()> {
+    eprintln!("\x1b[2m$ {}\x1b[0m", cmd.display());
+    let mut c = cmd.command_for(true)?;
+    c.env_remove("NO_COLOR").env_remove("HOMEBREW_NO_COLOR");
+    c.stdout(Stdio::inherit()).stderr(Stdio::inherit());
+    let status = c.status().await?;
+    if status.success() {
+        Ok(())
+    } else {
+        bail!("{} exited with code {}", cmd.program, status.code().unwrap_or(-1))
     }
 }
 

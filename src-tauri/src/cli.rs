@@ -1,0 +1,1602 @@
+//! `pls`: Pakyard from the terminal. Politely ask your computer to install, update and run
+//! things:
+//!
+//! ```text
+//! pls install ripgrep                 # finds it in Homebrew, winget, apt, npm, cargo, …
+//! pls install localsend/localsend     # an app from its GitHub releases
+//! pls update                          # everything that's out of date
+//! pls run deploy                      # a shortcut you bound with `pls bind`
+//! ```
+//!
+//! It uses the same package managers, release installer and saved list as the window. App
+//! list changes go through the inbox the window merges, so the two never overwrite each
+//! other's saves; shortcuts live in their own file.
+
+use crate::agents::mcp::{self, InboxApp};
+use crate::exec::{self, Out};
+use crate::managers::{self, Manager, Package, Scope};
+use crate::shortcuts::{self, Shortcut};
+use crate::sources;
+use crate::store::{Data, TrackedApp};
+use futures_util::future::join_all;
+use serde_json::json;
+use std::io::{BufRead, IsTerminal, Write};
+use std::path::PathBuf;
+
+const VERSION: &str = env!("CARGO_PKG_VERSION");
+
+// ── Output ──────────────────────────────────────────────────────────────────────────
+
+fn color() -> bool {
+    std::env::var_os("NO_COLOR").is_none() && std::io::stderr().is_terminal()
+}
+fn paint(code: &str, s: &str) -> String {
+    if color() {
+        format!("\x1b[{code}m{s}\x1b[0m")
+    } else {
+        s.to_string()
+    }
+}
+fn bold(s: &str) -> String {
+    paint("1", s)
+}
+fn dim(s: &str) -> String {
+    paint("2", s)
+}
+fn green(s: &str) -> String {
+    paint("32", s)
+}
+fn yellow(s: &str) -> String {
+    paint("33", s)
+}
+fn red(s: &str) -> String {
+    paint("31", s)
+}
+fn accent(s: &str) -> String {
+    paint("38;5;208", s)
+}
+
+fn say(s: impl AsRef<str>) {
+    eprintln!("{}", s.as_ref());
+}
+fn fail(s: impl AsRef<str>) -> i32 {
+    eprintln!("{} {}", red("✗"), s.as_ref());
+    1
+}
+
+fn short(s: &str, n: usize) -> String {
+    let s = s.lines().next().unwrap_or("").trim();
+    if s.chars().count() <= n {
+        s.to_string()
+    } else {
+        format!("{}…", s.chars().take(n.saturating_sub(1)).collect::<String>())
+    }
+}
+
+/// Prints rows as aligned columns.
+fn table(rows: &[Vec<String>]) {
+    let visible = |s: &str| {
+        let mut n = 0;
+        let mut esc = false;
+        for c in s.chars() {
+            match (esc, c) {
+                (false, '\x1b') => esc = true,
+                (true, 'm') => esc = false,
+                (false, _) => n += 1,
+                _ => {}
+            }
+        }
+        n
+    };
+    let cols = rows.iter().map(|r| r.len()).max().unwrap_or(0);
+    let widths: Vec<usize> = (0..cols).map(|i| rows.iter().filter_map(|r| r.get(i)).map(|c| visible(c)).max().unwrap_or(0)).collect();
+    for r in rows {
+        let mut line = String::from("  ");
+        for (i, c) in r.iter().enumerate() {
+            line.push_str(c);
+            if i + 1 < r.len() {
+                line.push_str(&" ".repeat(widths[i].saturating_sub(visible(c)) + 2));
+            }
+        }
+        println!("{}", line.trim_end());
+    }
+}
+
+fn ask(question: &str, default_yes: bool) -> bool {
+    if !std::io::stdin().is_terminal() {
+        return default_yes;
+    }
+    eprint!("{} {} ", question, dim(if default_yes { "[Y/n]" } else { "[y/N]" }));
+    let _ = std::io::stderr().flush();
+    let mut line = String::new();
+    let _ = std::io::stdin().lock().read_line(&mut line);
+    match line.trim().to_ascii_lowercase().as_str() {
+        "" => default_yes,
+        a => a.starts_with('y'),
+    }
+}
+
+// ── Arguments ───────────────────────────────────────────────────────────────────────
+
+#[derive(Default)]
+struct Opts {
+    with: Option<String>,
+    dir: Option<PathBuf>,
+    yes: bool,
+    json: bool,
+    system: bool,
+    pre: bool,
+    track_only: bool,
+    dry_run: bool,
+    here: bool,
+    rest: Vec<String>,
+}
+
+fn parse(args: &[String]) -> Result<Opts, String> {
+    let mut o = Opts::default();
+    let mut it = args.iter();
+    while let Some(a) = it.next() {
+        match a.as_str() {
+            "--with" | "-w" | "--using" => o.with = Some(it.next().ok_or("--with needs a package manager, like --with brew")?.clone()),
+            "--dir" | "-C" | "--in" => {
+                let d = it.next().ok_or("--dir needs a folder")?;
+                let p = PathBuf::from(d);
+                let p = if p.is_relative() { std::env::current_dir().unwrap_or_default().join(p) } else { p };
+                o.dir = Some(p.canonicalize().map_err(|_| format!("{d} isn't a folder"))?);
+            }
+            "--here" => o.here = true,
+            "--yes" | "-y" => o.yes = true,
+            "--json" => o.json = true,
+            "--system" | "--os" => o.system = true,
+            "--pre" | "--prerelease" | "--prereleases" => o.pre = true,
+            "--track-only" | "--track" => o.track_only = true,
+            "--dry-run" | "-n" => o.dry_run = true,
+            "--" => {
+                o.rest.extend(it.by_ref().cloned());
+            }
+            s if s.starts_with("--with=") => o.with = Some(s["--with=".len()..].into()),
+            s if s.starts_with('-') && s.len() > 1 && o.rest.is_empty() => return Err(format!("Unknown option {s}. See pls help")),
+            _ => o.rest.push(a.clone()),
+        }
+    }
+    if let Some(w) = &o.with {
+        o.with = Some(w.to_ascii_lowercase());
+    }
+    Ok(o)
+}
+
+// ── Entry ───────────────────────────────────────────────────────────────────────────
+
+/// Runs `pls <args>` and returns the exit code.
+pub fn main(args: Vec<String>) -> i32 {
+    if cfg!(feature = "store") {
+        return fail("This edition of Pakyard doesn't include pls. Get the full one from iokig.com/pakyard.");
+    }
+    let Some(cmd) = args.first().map(|s| s.to_ascii_lowercase()) else {
+        help();
+        return 0;
+    };
+    let rest = &args[1..];
+    // `run` hands everything after the name to the program untouched.
+    if matches!(cmd.as_str(), "run" | "r" | "start" | "launch") {
+        return run(rest);
+    }
+    let o = match parse(rest) {
+        Ok(o) => o,
+        Err(e) => {
+            say(red(&e));
+            return 2;
+        }
+    };
+    let rt = tokio::runtime::Builder::new_multi_thread().enable_all().build().expect("runtime");
+    rt.block_on(async {
+        match cmd.as_str() {
+            "install" | "i" | "add" | "get" => install(&o).await,
+            "uninstall" | "remove" | "rm" | "delete" => uninstall(&o).await,
+            "update" | "upgrade" | "up" | "u" => update(&o).await,
+            "outdated" | "updates" | "check" => outdated(&o).await,
+            "search" | "s" | "find" => search(&o).await,
+            "list" | "ls" => list(&o).await,
+            "info" | "show" => info(&o).await,
+            "track" => track(&o).await,
+            "untrack" | "forget" => untrack(&o),
+            "bind" | "alias" => bind(&o),
+            "unbind" | "unalias" => unbind(&o),
+            "shortcuts" | "binds" | "aliases" => shortcuts_list(&o),
+            "managers" | "doctor" => managers_cmd(&o).await,
+            "open" | "window" | "ui" => open_window(),
+            "completions" | "completion" => completions(&o),
+            "_names" => {
+                for s in shortcuts::load() {
+                    println!("{}", s.name);
+                }
+                0
+            }
+            "thanks" | "thx" | "ty" | "thank" => {
+                println!("{} Any time.", accent("♥"));
+                println!("  {}", dim("Pakyard is free. If it saved you some time: ko-fi.com/slastrina"));
+                0
+            }
+            "help" | "-h" | "--help" => {
+                help();
+                0
+            }
+            "version" | "-v" | "-V" | "--version" => {
+                println!("pls (Pakyard) {VERSION}");
+                0
+            }
+            other => {
+                // `pls ripgrep` reads as a request to install it, but ask first.
+                say(format!("{} isn't a pls command.", bold(other)));
+                if !std::io::stdin().is_terminal() {
+                    say(dim("See pls help."));
+                    return 2;
+                }
+                if shortcuts::find(other).is_some() {
+                    say(format!("There's a shortcut called {other}: {}", accent(&format!("pls run {other}"))));
+                    return 2;
+                }
+                if ask(&format!("Did you mean {}?", accent(&format!("pls install {other}"))), false) {
+                    let mut o = o;
+                    o.rest.insert(0, other.to_string());
+                    install(&o).await
+                } else {
+                    2
+                }
+            }
+        }
+    })
+}
+
+fn help() {
+    let c = |s: &str| accent(s);
+    println!(
+        "{}  {}\n",
+        bold("pls"),
+        dim(&format!("ask your computer nicely · Pakyard {VERSION} · iokig.com/pakyard"))
+    );
+    let rows: Vec<(String, &str)> = vec![
+        (c("pls install <name>"), "install a package; pls looks in every package manager you have"),
+        (c("pls install <owner/repo | link>"), "install an app from its GitHub, GitLab or Codeberg releases"),
+        (c("pls uninstall <name>"), "remove a package, or an app Pakyard installed"),
+        (c("pls update [name]"), "update one thing, or everything that's out of date"),
+        (c("pls outdated"), "what has an update waiting"),
+        (c("pls search <words>"), "search every package manager at once"),
+        (c("pls list"), "apps Pakyard tracks (--with <manager> for its packages)"),
+        (c("pls info <name | repo>"), "the newest release, and which file fits this computer"),
+        (c("pls track <repo>"), "watch an app's releases without installing (--track-only)"),
+        (c("pls untrack <app>"), "stop watching an app"),
+        (c("pls run <name> [args…]"), "run a shortcut, a tracked app, or any installed app"),
+        (c("pls bind <name> <app | script | command>"), "make a shortcut for pls run (--here runs it in this folder)"),
+        (c("pls unbind <name>"), "delete a shortcut"),
+        (c("pls shortcuts"), "list your shortcuts"),
+        (c("pls managers"), "which package managers pls can use here"),
+        (c("pls open"), "open the Pakyard window"),
+        (c("pls completions <zsh|bash|fish|powershell>"), "tab completion for your shell"),
+    ];
+    let w = rows.iter().map(|(a, _)| a.chars().count()).max().unwrap_or(0);
+    for (a, b) in &rows {
+        println!("  {a}{}  {}", " ".repeat(w.saturating_sub(a.chars().count())), dim(b));
+    }
+    println!("\n{}", bold("Options"));
+    for (a, b) in [
+        ("--with <manager>", "use one package manager: brew, winget, choco, scoop, apt, dnf, pacman, flatpak, snap, npm, pnpm, yarn, pip, pipx, poetry, uv, cargo, gem, mas"),
+        ("--dir <folder>", "a project's own packages (npm, pnpm, Yarn, pip venv, Poetry, uv)"),
+        ("--system", "pls update and outdated include OS updates too"),
+        ("--pre", "consider pre-releases"),
+        ("-n, --dry-run", "show what would happen, change nothing"),
+        ("-y, --yes", "don't ask, pick the first match"),
+        ("--json", "machine-readable output from list, outdated, search, info, managers"),
+    ] {
+        println!("  {}{}  {}", c(a), " ".repeat(18usize.saturating_sub(a.len())), dim(b));
+    }
+    println!("\n{}", bold("Examples"));
+    for e in [
+        "pls install ripgrep",
+        "pls install --with cargo bat",
+        "pls install https://github.com/localsend/localsend",
+        "pls update --system -y",
+        "pls update typescript --dir ~/code/site",
+        "pls bind notes /Applications/Obsidian.app",
+        "pls bind deploy \"npm run build && npx wrangler deploy\" --here",
+        "pls run deploy",
+    ] {
+        println!("  {}", dim(&format!("$ {e}")));
+    }
+}
+
+// ── Package managers ────────────────────────────────────────────────────────────────
+
+fn scope(o: &Opts) -> Scope {
+    Scope { dir: o.dir.clone() }
+}
+
+fn installed(m: &dyn Manager) -> bool {
+    crate::platform::find_program(m.meta().program).is_some()
+}
+
+/// The package managers a command should use: the one named with --with, a project's
+/// managers with --dir, or every system-wide one installed here (OS updaters only with
+/// `include_system`).
+fn pick_managers(o: &Opts, data: &Data, include_system: bool) -> Result<Vec<&'static dyn Manager>, String> {
+    if let Some(id) = &o.with {
+        let m = managers::get(id).ok_or_else(|| format!("pls doesn't know a package manager called {id}. See pls managers"))?;
+        if !m.meta().platforms.contains(&crate::platform::current().os) {
+            return Err(format!("{} isn't available on this OS", m.meta().name));
+        }
+        if !installed(m) {
+            return Err(format!("{} isn't installed here", m.meta().name));
+        }
+        return Ok(vec![m]);
+    }
+    if let Some(dir) = &o.dir {
+        let found: Vec<_> = managers::detect_project(dir).into_iter().filter_map(managers::get).filter(|m| installed(*m)).collect();
+        if found.is_empty() {
+            return Err(format!("No project package manager found in {}", dir.display()));
+        }
+        return Ok(found);
+    }
+    Ok(managers::for_this_os()
+        .into_iter()
+        .filter(|m| m.meta().global && (include_system || !m.meta().system))
+        .filter(|m| !data.settings.hidden_managers.iter().any(|h| h == m.meta().id))
+        .filter(|m| installed(*m))
+        .collect())
+}
+
+fn matches(p: &Package, q: &str) -> bool {
+    let q = q.to_ascii_lowercase();
+    let id = p.id.to_ascii_lowercase();
+    // Also a Homebrew tap's user/tap/name and winget's Publisher.Name, but not an npm
+    // @scope/name (that's a different package).
+    id == q
+        || p.name.to_ascii_lowercase() == q
+        || (!id.starts_with('@') && id.matches('/').count() >= 2 && id.rsplit('/').next() == Some(q.as_str()))
+        || (id.contains('.') && !id.contains('/') && id.rsplit('.').next() == Some(q.as_str()))
+}
+
+/// Managers that search the same registry as one already in the list (pnpm and Yarn read
+/// npm's; uv reads PyPI like pip): searched once, through the first.
+fn same_registry(id: &str) -> &str {
+    match id {
+        "pnpm" | "yarn" => "npm",
+        "uv" | "pipx" | "poetry" => "pip",
+        x => x,
+    }
+}
+
+async fn search_all(ms: &[&'static dyn Manager], s: &Scope, q: &str) -> Vec<(&'static dyn Manager, anyhow::Result<Vec<Package>>)> {
+    let mut seen = std::collections::HashSet::new();
+    let unique: Vec<_> = ms.iter().filter(|m| m.meta().search && seen.insert(same_registry(m.meta().id))).collect();
+    join_all(unique.into_iter().map(|m| async move { (*m, m.search(s, q).await) })).await
+}
+
+fn searched(ms: &[&'static dyn Manager]) -> String {
+    let mut seen = std::collections::HashSet::new();
+    ms.iter().filter(|m| m.meta().search && seen.insert(same_registry(m.meta().id))).map(|m| m.meta().id).collect::<Vec<_>>().join(", ")
+}
+
+fn label(m: &dyn Manager) -> String {
+    format!("{:<8}", m.meta().id)
+}
+
+/// Picks one of several candidates, asking when it's not obvious.
+fn choose<'a, T>(what: &str, items: &'a [T], show: impl Fn(&T) -> String, o: &Opts) -> Option<&'a T> {
+    match items.len() {
+        0 => None,
+        1 => items.first(),
+        _ if o.yes || !std::io::stdin().is_terminal() => items.first(),
+        _ => {
+            say(format!("{what}:"));
+            for (i, it) in items.iter().enumerate() {
+                say(format!("  {} {}", accent(&format!("{}.", i + 1)), show(it)));
+            }
+            eprint!("Which one? {} ", dim("[1]"));
+            let _ = std::io::stderr().flush();
+            let mut line = String::new();
+            let _ = std::io::stdin().lock().read_line(&mut line);
+            let n = line.trim();
+            if n.is_empty() {
+                return items.first();
+            }
+            n.parse::<usize>().ok().filter(|n| *n >= 1).and_then(|n| items.get(n - 1))
+        }
+    }
+}
+
+async fn run_change(o: &Opts, title: &str, cmd: anyhow::Result<exec::Cmd>) -> bool {
+    let cmd = match cmd {
+        Ok(c) => c,
+        Err(e) => {
+            fail(format!("{title}: {e}"));
+            return false;
+        }
+    };
+    if o.dry_run {
+        say(format!("{} {}", dim("would run"), cmd.display()));
+        return true;
+    }
+    say(format!("{} {}", accent("›"), bold(title)));
+    match exec::stream(Out::Terminal, "pls", &cmd).await {
+        Ok(()) => {
+            say(format!("{} {title}", green("✓")));
+            true
+        }
+        Err(e) => {
+            fail(format!("{title}: {e}"));
+            false
+        }
+    }
+}
+
+// ── Apps from releases ──────────────────────────────────────────────────────────────
+
+/// "owner/repo", a repository link, or host/owner/repo; not an npm @scope/name or a
+/// Homebrew tap's user/tap/formula.
+fn is_repo(s: &str) -> bool {
+    if s.starts_with('@') {
+        return false;
+    }
+    if s.contains("://") || s.starts_with("git@") {
+        return true;
+    }
+    let parts: Vec<&str> = s.trim_end_matches('/').split('/').collect();
+    match parts.len() {
+        2 => !parts[0].contains('.') && parts.iter().all(|p| !p.is_empty()),
+        n if n >= 3 => parts[0].contains('.'),
+        _ => false,
+    }
+}
+
+fn find_app<'a>(data: &'a Data, q: &str) -> Option<&'a TrackedApp> {
+    let q = q.trim().to_ascii_lowercase();
+    data.apps.iter().find(|a| {
+        a.name.to_ascii_lowercase() == q || a.repo.path.to_ascii_lowercase() == q || a.repo.name().to_ascii_lowercase() == q || a.repo.web_url().to_ascii_lowercase() == q
+    })
+}
+
+fn tracked<'a>(data: &'a Data, repo: &sources::Repo) -> Option<&'a TrackedApp> {
+    data.apps.iter().find(|a| &a.repo == repo)
+}
+
+async fn newest(repo: &sources::Repo, data: &Data, pre: bool) -> Result<sources::Release, String> {
+    let rel = sources::releases(&sources::client(), repo, &mcp::tokens(data)).await.map_err(|e| e.to_string())?;
+    crate::newest_release(&rel, pre).ok_or_else(|| format!("{} has no releases yet", repo.path))
+}
+
+/// Downloads and installs the newest release of `repo`, then tells the window about it.
+async fn install_release(o: &Opts, data: &Data, input: &str) -> i32 {
+    let repo = match sources::parse(input) {
+        Ok(r) => r,
+        Err(e) => return fail(e.to_string()),
+    };
+    let known = tracked(data, &repo);
+    let pre = o.pre || known.is_some_and(|a| a.options.prereleases);
+    say(format!("{} {} {}", accent("›"), bold(&repo.path), dim(&format!("· {}", repo.host))));
+    let release = match newest(&repo, data, pre).await {
+        Ok(r) => r,
+        Err(e) => return fail(e),
+    };
+    let name = known.map(|a| a.name.clone()).unwrap_or_else(|| repo.name().to_string());
+    if o.track_only || known.is_some_and(|a| a.options.track_only) {
+        return track_repo(&repo, &name, None, true, &release.version);
+    }
+    let filter = known.and_then(|a| a.options.asset_filter.clone());
+    let ranked = crate::assets::rank(crate::platform::current(), &release.assets, filter.as_deref());
+    let Some((asset, _)) = ranked.first() else {
+        say(format!("{} {} {} has nothing that installs on this computer.", yellow("!"), name, release.version));
+        if ask("Track it anyway, so you hear about new releases?", true) {
+            return track_repo(&repo, &name, None, true, &release.version);
+        }
+        return 1;
+    };
+    if let Some(v) = known.and_then(|a| a.installed_version.as_deref()) {
+        if !crate::version::is_newer(&release.version, v) && !o.yes {
+            say(format!("{} {name} {v} is already the newest.", green("✓")));
+            if !ask("Install it again?", false) {
+                return 0;
+            }
+        }
+    }
+    say(format!("  {} {}  {}", release.version, dim(&asset.name), dim(&format!("{:.1} MB", asset.size as f64 / 1_048_576.0))));
+    if o.dry_run {
+        say(dim("  (dry run: nothing downloaded)"));
+        return 0;
+    }
+    let tokens = mcp::tokens(data);
+    let token = tokens.for_repo(&repo).map(String::from);
+    let http = sources::client();
+    let result = async {
+        let file = crate::install::download(Out::Terminal, "pls", &http, asset, &repo, token.as_deref()).await?;
+        crate::install::install(Out::Terminal, "pls", &file, &name).await
+    }
+    .await;
+    match result {
+        Ok(done) => {
+            let _ = mcp::push_inbox(InboxApp {
+                url: repo.web_url(),
+                name: Some(name.clone()),
+                installed_version: Some(release.version.clone()),
+                installed_path: done.path.clone(),
+                ..Default::default()
+            });
+            if done.handed_off {
+                say(format!("{} Handed {name} {} to the installer: finish there.", green("✓"), release.version));
+            } else {
+                say(format!(
+                    "{} Installed {name} {}{}",
+                    green("✓"),
+                    release.version,
+                    done.path.map(|p| dim(&format!(" → {p}"))).unwrap_or_default()
+                ));
+            }
+            if known.is_none() {
+                say(dim("  Pakyard tracks it now and will tell you about new releases."));
+            }
+            0
+        }
+        Err(e) => fail(format!("{name}: {e}")),
+    }
+}
+
+fn track_repo(repo: &sources::Repo, name: &str, installed: Option<String>, track_only: bool, latest: &str) -> i32 {
+    match mcp::push_inbox(InboxApp { url: repo.web_url(), name: Some(name.into()), installed_version: installed, track_only, ..Default::default() }) {
+        Ok(()) => {
+            say(format!("{} Tracking {name} (newest {latest}). Pakyard will tell you about new releases.", green("✓")));
+            0
+        }
+        Err(e) => fail(e),
+    }
+}
+
+// ── Commands ────────────────────────────────────────────────────────────────────────
+
+fn need<'a>(o: &'a Opts, what: &str) -> Result<&'a str, i32> {
+    o.rest.first().map(String::as_str).ok_or_else(|| {
+        say(format!("{} {}", red("✗"), what));
+        2
+    })
+}
+
+async fn install(o: &Opts) -> i32 {
+    if o.rest.is_empty() {
+        say(red("✗ What should pls install? Like pls install ripgrep, or pls install owner/repo"));
+        return 2;
+    }
+    let data = mcp::load();
+    let mut code = 0;
+    for thing in o.rest.clone() {
+        let c = install_one(o, &data, &thing).await;
+        if c != 0 {
+            code = c;
+        }
+    }
+    code
+}
+
+async fn install_one(o: &Opts, data: &Data, thing: &str) -> i32 {
+    if o.with.is_none() && o.dir.is_none() {
+        if is_repo(thing) {
+            return install_release(o, data, thing).await;
+        }
+        if let Some(a) = find_app(data, thing) {
+            return install_release(o, data, &a.repo.web_url()).await;
+        }
+    }
+    let ms = match pick_managers(o, data, false) {
+        Ok(m) => m,
+        Err(e) => return fail(e),
+    };
+    let s = scope(o);
+    let names = searched(&ms);
+    say(dim(&format!("Looking for {thing} in {names}…")));
+    let found = search_all(&ms, &s, thing).await;
+    let mut exact: Vec<(&'static dyn Manager, Package)> = vec![];
+    let mut near: Vec<(&'static dyn Manager, Package)> = vec![];
+    for (m, r) in &found {
+        if let Ok(list) = r {
+            for p in list {
+                if matches(p, thing) {
+                    exact.push((*m, p.clone()));
+                } else if near.iter().filter(|(x, _)| x.meta().id == m.meta().id).count() < 3 {
+                    near.push((*m, p.clone()));
+                }
+            }
+        }
+    }
+    // A manager without search (or a typo'd search) can still install by exact name.
+    if exact.is_empty() && o.with.is_some() && !ms[0].meta().search {
+        exact.push((ms[0], Package::new(thing, None)));
+    }
+    if exact.is_empty() {
+        say(format!("{} Nothing called {} in {names}.", red("✗"), bold(thing)));
+        if !near.is_empty() {
+            say("Close matches:");
+            for (m, p) in near.iter().take(8) {
+                say(format!("  {}  {}  {}", dim(&label(*m)), accent(&p.id), dim(&short(p.description.as_deref().unwrap_or(""), 60))));
+            }
+            say(dim("Install one with pls install <name> --with <manager>."));
+        }
+        return 1;
+    }
+    let pick = choose(
+        &format!("{} is in more than one place", bold(thing)),
+        &exact,
+        |(m, p)| {
+            let kind = p.kind.as_deref().filter(|k| *k != "formula").map(|k| format!(" ({k})")).unwrap_or_default();
+            let ver = p.latest.as_deref().or(p.version.as_deref()).map(|v| format!(" {v}")).unwrap_or_default();
+            let about = p.description.as_deref().map(|d| format!("  {}", dim(&short(d, 50)))).unwrap_or_default();
+            format!("{:<10} {}{}{about}", format!("{}{kind}", m.meta().name), accent(&p.id), dim(&ver))
+        },
+        o,
+    );
+    let Some((m, p)) = pick else { return fail("Nothing picked") };
+    let ok = run_change(o, &format!("Installing {} with {}", p.id, m.meta().name), m.install(&s, p)).await;
+    if ok {
+        0
+    } else {
+        1
+    }
+}
+
+async fn uninstall(o: &Opts) -> i32 {
+    let Ok(thing) = need(o, "What should pls uninstall?") else { return 2 };
+    let data = mcp::load();
+    if o.with.is_none() && o.dir.is_none() {
+        if let Some(a) = find_app(&data, thing).or_else(|| sources::parse(thing).ok().and_then(|r| tracked(&data, &r))) {
+            return uninstall_app(o, a);
+        }
+    }
+    let ms = match pick_managers(o, &data, false) {
+        Ok(m) => m,
+        Err(e) => return fail(e),
+    };
+    let s = scope(o);
+    let lists = join_all(ms.iter().map(|m| {
+        let s = s.clone();
+        async move { (*m, m.list(&s).await) }
+    }))
+    .await;
+    let hits: Vec<(&'static dyn Manager, Package)> =
+        lists.into_iter().filter_map(|(m, r)| r.ok().map(|l| (m, l))).flat_map(|(m, l)| l.into_iter().filter(|p| matches(p, thing)).map(move |p| (m, p))).collect();
+    let Some((m, p)) = choose(&format!("{} is installed more than once", bold(thing)), &hits, |(m, p)| format!("{}  {}", m.meta().name, accent(&p.id)), o) else {
+        return fail(format!("{thing} isn't installed by any package manager pls can see"));
+    };
+    if !o.yes && !o.dry_run && !ask(&format!("Remove {} ({})?", bold(&p.id), m.meta().name), true) {
+        return 1;
+    }
+    if run_change(o, &format!("Removing {} with {}", p.id, m.meta().name), m.uninstall(&s, p)).await {
+        0
+    } else {
+        1
+    }
+}
+
+/// An app from releases: stop tracking it, and move what Pakyard installed to the Trash.
+fn uninstall_app(o: &Opts, a: &TrackedApp) -> i32 {
+    let path = a.installed_path.clone().filter(|p| std::path::Path::new(p).exists());
+    let what = match &path {
+        Some(p) => format!("Move {} to the Trash and stop tracking it?", bold(p)),
+        None => format!("Stop tracking {}? {}", bold(&a.name), dim("(Pakyard doesn't know where it was installed, so remove it the usual way)")),
+    };
+    if o.dry_run {
+        say(format!("{} {what}", dim("would ask:")));
+        return 0;
+    }
+    if !o.yes && !ask(&what, path.is_none()) {
+        return 1;
+    }
+    if let Some(p) = &path {
+        if let Err(e) = trash(p) {
+            return fail(format!("Couldn't remove {p}: {e}"));
+        }
+    }
+    match mcp::push_inbox(InboxApp { url: a.repo.web_url(), remove: true, ..Default::default() }) {
+        Ok(()) => {
+            say(format!("{} {} removed from Pakyard", green("✓"), a.name));
+            0
+        }
+        Err(e) => fail(e),
+    }
+}
+
+fn trash(p: &str) -> Result<(), String> {
+    #[cfg(target_os = "macos")]
+    {
+        let script = format!("tell application \"Finder\" to delete POSIX file \"{}\"", p.replace('\\', "\\\\").replace('"', "\\\""));
+        let ok = std::process::Command::new("/usr/bin/osascript").args(["-e", &script]).output().map_err(|e| e.to_string())?;
+        if !ok.status.success() {
+            return Err(String::from_utf8_lossy(&ok.stderr).trim().to_string());
+        }
+        return Ok(());
+    }
+    #[cfg(target_os = "linux")]
+    {
+        if crate::platform::find_program("gio").is_some() && std::process::Command::new("gio").args(["trash", p]).status().is_ok_and(|s| s.success()) {
+        } else {
+            std::fs::remove_file(p).map_err(|e| e.to_string())?;
+        }
+        // The launcher entry Pakyard made for an AppImage.
+        if let Some(home) = crate::platform::home_dir() {
+            let stem = std::path::Path::new(p).file_stem().map(|s| s.to_string_lossy().to_lowercase()).unwrap_or_default();
+            let _ = std::fs::remove_file(PathBuf::from(home).join(format!(".local/share/applications/pakyard-{stem}.desktop")));
+        }
+        return Ok(());
+    }
+    #[allow(unreachable_code)]
+    {
+        let _ = p;
+        Err("remove it from Settings → Apps".into())
+    }
+}
+
+struct Pending {
+    apps: Vec<(TrackedApp, sources::Release)>,
+    packages: Vec<(&'static dyn Manager, Vec<Package>)>,
+    errors: Vec<(&'static dyn Manager, String)>,
+    skipped_system: usize,
+}
+
+/// Everything with an update waiting.
+async fn gather(o: &Opts, data: &Data) -> Result<Pending, String> {
+    let ms = pick_managers(o, data, o.system)?;
+    let s = scope(o);
+    let want_apps = o.with.is_none() && o.dir.is_none();
+    let http = sources::client();
+    let tokens = mcp::tokens(data);
+    let apps_fut = async {
+        if !want_apps {
+            return vec![];
+        }
+        let checks = join_all(data.apps.iter().map(|a| {
+            let (http, tokens) = (&http, &tokens);
+            async move { (a, sources::releases(http, &a.repo, tokens).await) }
+        }))
+        .await;
+        checks
+            .into_iter()
+            .filter_map(|(a, r)| {
+                let rel = crate::newest_release(&r.ok()?, a.options.prereleases)?;
+                let newer = match &a.installed_version {
+                    Some(v) => crate::version::is_newer(&rel.version, v),
+                    None => false,
+                };
+                newer.then(|| (a.clone(), rel))
+            })
+            .collect::<Vec<_>>()
+    };
+    let pk_fut = join_all(ms.iter().map(|m| {
+        let s = s.clone();
+        async move { (*m, m.outdated(&s).await) }
+    }));
+    let sys_fut = async {
+        if o.system || !want_apps {
+            return 0;
+        }
+        let sys: Vec<_> = managers::for_this_os().into_iter().filter(|m| m.meta().system && installed(*m)).collect();
+        let none = Scope::default();
+        join_all(sys.iter().map(|m| m.outdated(&none))).await.into_iter().filter_map(|r| r.ok()).map(|l| l.len()).sum()
+    };
+    let (apps, pks, skipped_system) = tokio::join!(apps_fut, pk_fut, sys_fut);
+    let mut packages = vec![];
+    let mut errors = vec![];
+    for (m, r) in pks {
+        match r {
+            Ok(l) if !l.is_empty() => packages.push((m, l)),
+            Ok(_) => {}
+            Err(e) => errors.push((m, short(&e.to_string(), 90))),
+        }
+    }
+    Ok(Pending { apps, packages, errors, skipped_system })
+}
+
+fn show_pending(p: &Pending) {
+    if !p.apps.is_empty() {
+        println!("{}", bold("Apps from releases"));
+        table(
+            &p.apps
+                .iter()
+                .map(|(a, r)| {
+                    vec![
+                        a.name.clone(),
+                        dim(a.installed_version.as_deref().unwrap_or("")),
+                        format!("→ {}", green(&r.version)),
+                        if a.options.track_only { dim("track only") } else { String::new() },
+                    ]
+                })
+                .collect::<Vec<_>>(),
+        );
+    }
+    for (m, list) in &p.packages {
+        println!("{}", bold(m.meta().name));
+        table(
+            &list
+                .iter()
+                .map(|x| vec![x.name.clone(), dim(x.version.as_deref().unwrap_or("")), format!("→ {}", green(x.latest.as_deref().unwrap_or("newer")))])
+                .collect::<Vec<_>>(),
+        );
+    }
+    for (m, e) in &p.errors {
+        say(format!("{} {}: {}", yellow("!"), m.meta().name, dim(e)));
+    }
+    if p.skipped_system > 0 {
+        say(dim(&format!("{} system update{} waiting too: add --system to include {}.", p.skipped_system, if p.skipped_system == 1 { "" } else { "s" }, if p.skipped_system == 1 { "it" } else { "them" })));
+    }
+}
+
+fn pending_json(p: &Pending) -> serde_json::Value {
+    json!({
+        "apps": p.apps.iter().map(|(a, r)| json!({ "name": a.name, "repo": a.repo.web_url(), "installed": a.installed_version, "latest": r.version, "trackOnly": a.options.track_only })).collect::<Vec<_>>(),
+        "packages": p.packages.iter().map(|(m, l)| json!({ "manager": m.meta().id, "outdated": l })).collect::<Vec<_>>(),
+        "errors": p.errors.iter().map(|(m, e)| json!({ "manager": m.meta().id, "error": e })).collect::<Vec<_>>(),
+    })
+}
+
+async fn outdated(o: &Opts) -> i32 {
+    let data = mcp::load();
+    if !o.json {
+        say(dim("Checking…"));
+    }
+    let p = match gather(o, &data).await {
+        Ok(p) => p,
+        Err(e) => return fail(e),
+    };
+    if o.json {
+        println!("{}", serde_json::to_string_pretty(&pending_json(&p)).unwrap_or_default());
+        return 0;
+    }
+    let n = p.apps.len() + p.packages.iter().map(|(_, l)| l.len()).sum::<usize>();
+    if n == 0 {
+        say(format!("{} Everything's up to date.", green("✓")));
+    }
+    show_pending(&p);
+    0
+}
+
+async fn update(o: &Opts) -> i32 {
+    let data = mcp::load();
+    if let Some(thing) = o.rest.first() {
+        return update_one(o, &data, thing).await;
+    }
+    say(dim("Checking what's out of date…"));
+    let p = match gather(o, &data).await {
+        Ok(p) => p,
+        Err(e) => return fail(e),
+    };
+    let installable: Vec<_> = p.apps.iter().filter(|(a, _)| !a.options.track_only).collect();
+    let n = installable.len() + p.packages.iter().map(|(_, l)| l.len()).sum::<usize>();
+    show_pending(&p);
+    if n == 0 {
+        say(format!("{} Everything's up to date.", green("✓")));
+        return 0;
+    }
+    if o.dry_run {
+        say(dim("(dry run: nothing changed)"));
+        return 0;
+    }
+    if !o.yes && !ask(&format!("Update {n} thing{}?", if n == 1 { "" } else { "s" }), true) {
+        return 1;
+    }
+    let s = scope(o);
+    let mut failed = 0;
+    for (a, _) in installable {
+        if install_release(&Opts { yes: true, ..Default::default() }, &data, &a.repo.web_url()).await != 0 {
+            failed += 1;
+        }
+    }
+    // OS updates last: they may ask for a password or want a restart.
+    let mut order: Vec<_> = p.packages.iter().collect();
+    order.sort_by_key(|(m, _)| m.meta().system);
+    for (m, list) in order {
+        // pip has no "upgrade everything": one package at a time.
+        if m.meta().id == "pip" {
+            for x in list {
+                if !run_change(o, &format!("Updating {} (pip)", x.name), m.upgrade(&s, Some(x))).await {
+                    failed += 1;
+                }
+            }
+        } else if !run_change(o, &format!("Updating everything from {}", m.meta().name), m.upgrade(&s, None)).await {
+            failed += 1;
+        }
+    }
+    if failed == 0 {
+        say(format!("\n{} All done.", green("✓")));
+        0
+    } else {
+        fail(format!("{failed} update{} didn't finish: see above", if failed == 1 { "" } else { "s" }))
+    }
+}
+
+async fn update_one(o: &Opts, data: &Data, thing: &str) -> i32 {
+    if o.with.is_none() && o.dir.is_none() {
+        if let Some(a) = find_app(data, thing) {
+            return install_release(o, data, &a.repo.web_url()).await;
+        }
+        if is_repo(thing) {
+            return install_release(o, data, thing).await;
+        }
+    }
+    let ms = match pick_managers(o, data, true) {
+        Ok(m) => m,
+        Err(e) => return fail(e),
+    };
+    let s = scope(o);
+    let lists = join_all(ms.iter().map(|m| {
+        let s = s.clone();
+        async move { (*m, m.outdated(&s).await) }
+    }))
+    .await;
+    let hits: Vec<(&'static dyn Manager, Package)> =
+        lists.into_iter().filter_map(|(m, r)| r.ok().map(|l| (m, l))).flat_map(|(m, l)| l.into_iter().filter(|p| matches(p, thing)).map(move |p| (m, p))).collect();
+    let Some((m, p)) = choose(&format!("{} has updates from more than one place", bold(thing)), &hits, |(m, p)| format!("{}  {}", m.meta().name, accent(&p.id)), o) else {
+        say(format!("{} {} has no update waiting (or isn't installed).", green("✓"), bold(thing)));
+        return 0;
+    };
+    let title = format!("Updating {} {} → {} ({})", p.name, p.version.as_deref().unwrap_or(""), p.latest.as_deref().unwrap_or("newest"), m.meta().name);
+    if run_change(o, &title, m.upgrade(&s, Some(p))).await {
+        0
+    } else {
+        1
+    }
+}
+
+async fn search(o: &Opts) -> i32 {
+    let q = o.rest.join(" ");
+    if q.trim().is_empty() {
+        say(red("✗ Search for what? Like pls search markdown editor"));
+        return 2;
+    }
+    let data = mcp::load();
+    let ms = match pick_managers(o, &data, false) {
+        Ok(m) => m,
+        Err(e) => return fail(e),
+    };
+    if !o.json {
+        say(dim(&format!("Searching {}…", searched(&ms))));
+    }
+    let found = search_all(&ms, &scope(o), &q).await;
+    if o.json {
+        let v: Vec<_> = found
+            .iter()
+            .map(|(m, r)| match r {
+                Ok(l) => json!({ "manager": m.meta().id, "results": l }),
+                Err(e) => json!({ "manager": m.meta().id, "error": e.to_string() }),
+            })
+            .collect();
+        println!("{}", serde_json::to_string_pretty(&v).unwrap_or_default());
+        return 0;
+    }
+    let mut any = false;
+    for (m, r) in &found {
+        match r {
+            Ok(l) if !l.is_empty() => {
+                any = true;
+                println!("{} {}", bold(m.meta().name), dim(&format!("({})", l.len())));
+                // Exact matches first.
+                let mut l = l.clone();
+                l.sort_by_key(|p| !matches(p, &q));
+                table(
+                    &l.iter()
+                        .take(8)
+                        .map(|p| {
+                            vec![
+                                accent(&p.id),
+                                dim(p.latest.as_deref().or(p.version.as_deref()).unwrap_or("")),
+                                dim(&p.kind.as_deref().filter(|k| *k != "formula").map(|k| format!("({k})")).unwrap_or_default()),
+                                short(p.description.as_deref().unwrap_or(""), 64),
+                            ]
+                        })
+                        .collect::<Vec<_>>(),
+                );
+            }
+            Ok(_) => {}
+            Err(e) => say(format!("{} {}: {}", yellow("!"), m.meta().name, dim(&short(&e.to_string(), 80)))),
+        }
+    }
+    if !any {
+        say(format!("Nothing found for {}.", bold(&q)));
+        return 1;
+    }
+    say(dim("Install with pls install <name> (add --with <manager> to pick where from)."));
+    0
+}
+
+async fn list(o: &Opts) -> i32 {
+    let data = mcp::load();
+    if o.with.is_some() || o.dir.is_some() {
+        let ms = match pick_managers(o, &data, true) {
+            Ok(m) => m,
+            Err(e) => return fail(e),
+        };
+        let s = scope(o);
+        let mut out = vec![];
+        for m in ms {
+            match m.list(&s).await {
+                Ok(l) => {
+                    if o.json {
+                        out.push(json!({ "manager": m.meta().id, "packages": l }));
+                    } else {
+                        println!("{} {}", bold(m.meta().name), dim(&format!("({})", l.len())));
+                        table(&l.iter().map(|p| vec![p.name.clone(), dim(p.version.as_deref().unwrap_or(""))]).collect::<Vec<_>>());
+                    }
+                }
+                Err(e) => {
+                    fail(format!("{}: {e}", m.meta().name));
+                }
+            }
+        }
+        if o.json {
+            println!("{}", serde_json::to_string_pretty(&out).unwrap_or_default());
+        }
+        return 0;
+    }
+    if o.json {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&data.apps.iter().map(|a| json!({ "name": a.name, "repo": a.repo.web_url(), "installed": a.installed_version, "latest": a.latest.as_ref().map(|l| &l.version), "trackOnly": a.options.track_only, "path": a.installed_path })).collect::<Vec<_>>()).unwrap_or_default()
+        );
+        return 0;
+    }
+    if data.apps.is_empty() {
+        say("Pakyard isn't tracking any apps yet. Try pls install owner/repo, or pls list --with brew for packages.");
+        return 0;
+    }
+    println!("{}", bold("Apps from releases"));
+    table(
+        &data
+            .apps
+            .iter()
+            .map(|a| {
+                let latest = a.latest.as_ref().map(|l| l.version.as_str()).unwrap_or("");
+                let inst = a.installed_version.as_deref().unwrap_or("");
+                let state = if a.options.track_only {
+                    dim("track only")
+                } else if inst.is_empty() {
+                    dim("not installed")
+                } else if !latest.is_empty() && crate::version::is_newer(latest, inst) {
+                    yellow(&format!("→ {latest}"))
+                } else {
+                    green("✓")
+                };
+                vec![a.name.clone(), dim(&a.repo.path), if inst.is_empty() { dim("–") } else { inst.to_string() }, state]
+            })
+            .collect::<Vec<_>>(),
+    );
+    say(dim("Packages: pls list --with <manager>. Shortcuts: pls shortcuts."));
+    0
+}
+
+async fn info(o: &Opts) -> i32 {
+    let Ok(thing) = need(o, "Info about what? Like pls info localsend/localsend") else { return 2 };
+    let data = mcp::load();
+    let repo = match find_app(&data, thing).map(|a| a.repo.clone()).map(Ok).unwrap_or_else(|| sources::parse(thing)) {
+        Ok(r) if is_repo(thing) || find_app(&data, thing).is_some() => r,
+        _ => {
+            // Not a repo: show where it's available as a package.
+            return search(&Opts { rest: vec![thing.to_string()], json: o.json, with: o.with.clone(), dir: o.dir.clone(), ..Default::default() }).await;
+        }
+    };
+    let known = tracked(&data, &repo);
+    let rel = match newest(&repo, &data, o.pre || known.is_some_and(|a| a.options.prereleases)).await {
+        Ok(r) => r,
+        Err(e) => return fail(e),
+    };
+    let ranked = crate::assets::rank(crate::platform::current(), &rel.assets, known.and_then(|a| a.options.asset_filter.as_deref()));
+    if o.json {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&json!({
+                "repo": repo.web_url(), "latest": rel.version, "title": rel.title, "published": rel.published_at, "url": rel.html_url,
+                "forThisComputer": ranked.first().map(|(a, _)| &a.name), "assets": rel.assets.iter().map(|a| &a.name).collect::<Vec<_>>(),
+                "tracked": known.is_some(), "installed": known.and_then(|a| a.installed_version.clone()),
+            }))
+            .unwrap_or_default()
+        );
+        return 0;
+    }
+    println!("{}  {}", bold(known.map(|a| a.name.as_str()).unwrap_or(repo.name())), dim(&repo.web_url()));
+    println!("  newest     {} {}", green(&rel.version), dim(&format!("· {}", rel.published_at.as_deref().unwrap_or("").get(..10).unwrap_or(""))));
+    if let Some(a) = known {
+        println!("  installed  {}", a.installed_version.as_deref().unwrap_or("–"));
+    } else {
+        println!("  {}", dim("not tracked: pls install or pls track to add it"));
+    }
+    match ranked.first() {
+        Some((a, _)) => println!("  for here   {}  {}", accent(&a.name), dim(&format!("{:.1} MB", a.size as f64 / 1_048_576.0))),
+        None => println!("  for here   {}", yellow("nothing in this release installs on this computer")),
+    }
+    if ranked.len() > 1 {
+        println!("  {}", dim(&format!("also: {}", ranked[1..].iter().take(4).map(|(a, _)| a.name.as_str()).collect::<Vec<_>>().join(", "))));
+    }
+    let notes = rel.notes.lines().filter(|l| !l.trim().is_empty()).take(6).collect::<Vec<_>>();
+    if !notes.is_empty() {
+        println!("\n{}", dim(&notes.join("\n")));
+    }
+    0
+}
+
+async fn track(o: &Opts) -> i32 {
+    let Ok(thing) = need(o, "Track what? Like pls track owner/repo") else { return 2 };
+    let data = mcp::load();
+    let repo = match sources::parse(thing) {
+        Ok(r) => r,
+        Err(e) => return fail(e.to_string()),
+    };
+    if let Some(a) = tracked(&data, &repo) {
+        say(format!("{} Pakyard already tracks {}.", green("✓"), a.name));
+        return 0;
+    }
+    let rel = match newest(&repo, &data, o.pre).await {
+        Ok(r) => r,
+        Err(e) => return fail(e),
+    };
+    track_repo(&repo, repo.name(), None, true, &rel.version)
+}
+
+fn untrack(o: &Opts) -> i32 {
+    let Ok(thing) = need(o, "Stop tracking which app?") else { return 2 };
+    let data = mcp::load();
+    let Some(a) = find_app(&data, thing).or_else(|| sources::parse(thing).ok().and_then(|r| tracked(&data, &r))) else {
+        return fail(format!("Pakyard isn't tracking {thing}. See pls list"));
+    };
+    match mcp::push_inbox(InboxApp { url: a.repo.web_url(), remove: true, ..Default::default() }) {
+        Ok(()) => {
+            say(format!("{} Stopped tracking {} (it stays installed).", green("✓"), a.name));
+            0
+        }
+        Err(e) => fail(e),
+    }
+}
+
+// ── Shortcuts ───────────────────────────────────────────────────────────────────────
+
+fn bind(o: &Opts) -> i32 {
+    if o.rest.len() < 2 {
+        say(red("✗ pls bind <name> <app | script | command>, like pls bind notes /Applications/Obsidian.app"));
+        return 2;
+    }
+    let cwd = std::env::current_dir().unwrap_or_default();
+    let dir = if o.here { Some(cwd.to_string_lossy().to_string()) } else { o.dir.as_ref().map(|d| d.to_string_lossy().to_string()) };
+    match shortcuts::bind(&o.rest[0], &o.rest[1..].join(" "), dir, &cwd) {
+        Ok(sc) => {
+            say(format!("{} {} → {} {}", green("✓"), accent(&format!("pls run {}", sc.name)), sc.target, dim(&format!("({}{})", sc.kind, sc.dir.as_ref().map(|d| format!(", in {d}")).unwrap_or_default()))));
+            0
+        }
+        Err(e) => fail(e.to_string()),
+    }
+}
+
+fn unbind(o: &Opts) -> i32 {
+    let Ok(name) = need(o, "Which shortcut?") else { return 2 };
+    match shortcuts::unbind(name) {
+        Ok(()) => {
+            say(format!("{} Deleted the {name} shortcut", green("✓")));
+            0
+        }
+        Err(e) => fail(e.to_string()),
+    }
+}
+
+fn shortcuts_list(o: &Opts) -> i32 {
+    let list = shortcuts::load();
+    if o.json {
+        println!("{}", serde_json::to_string_pretty(&list).unwrap_or_default());
+        return 0;
+    }
+    if list.is_empty() {
+        say("No shortcuts yet. Make one with pls bind <name> <app | script | command>.");
+        return 0;
+    }
+    table(&list.iter().map(|s| vec![accent(&s.name), s.target.clone(), dim(&s.kind), dim(s.dir.as_deref().unwrap_or(""))]).collect::<Vec<_>>());
+    0
+}
+
+/// `pls run <name> [args…]`: a shortcut, then an app Pakyard installed, then any app or
+/// program by that name.
+fn run(args: &[String]) -> i32 {
+    let Some(name) = args.first() else {
+        return shortcuts_list(&Opts::default());
+    };
+    // `pls run deploy -- --prod`: a leading -- only separates pls's words from the program's.
+    let extra = match args.get(1).map(String::as_str) {
+        Some("--") => &args[2..],
+        _ => &args[1..],
+    };
+    let sc = shortcuts::find(name).or_else(|| {
+        let data = mcp::load();
+        let a = find_app(&data, name)?;
+        let p = a.installed_path.clone().filter(|p| std::path::Path::new(p).exists())?;
+        let kind = if p.ends_with(".app") { "app" } else { "file" };
+        Some(Shortcut { name: name.clone(), target: p, kind: kind.into(), dir: None })
+    });
+    let mut cmd = match sc {
+        Some(sc) => shortcuts::command(&sc, extra),
+        None => {
+            if let Some(p) = crate::platform::find_program(name) {
+                let mut c = std::process::Command::new(p);
+                c.args(extra);
+                c
+            } else if cfg!(target_os = "macos")
+                && std::process::Command::new("/usr/bin/open").args(["-Ra", name]).stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null()).status().is_ok_and(|s| s.success())
+            {
+                // Any app by name: pls run safari
+                let mut c = std::process::Command::new("/usr/bin/open");
+                c.arg("-a").arg(name);
+                if !extra.is_empty() {
+                    c.arg("--args").args(extra);
+                }
+                c
+            } else {
+                return fail(format!("No shortcut, app or program called {name}. Make one with pls bind {name} <app | script | command>"));
+            }
+        }
+    };
+    cmd.env("PATH", crate::platform::search_path());
+    match cmd.status() {
+        Ok(s) => s.code().unwrap_or(1),
+        Err(e) => fail(format!("Couldn't start {name}: {e}")),
+    }
+}
+
+// ── Everything else ─────────────────────────────────────────────────────────────────
+
+async fn managers_cmd(o: &Opts) -> i32 {
+    let ms = managers::for_this_os();
+    let versions = join_all(ms.iter().map(|m| async move { if installed(*m) { m.version().await } else { None } })).await;
+    let data = mcp::load();
+    if o.json {
+        let v: Vec<_> = ms
+            .iter()
+            .zip(&versions)
+            .map(|(m, v)| json!({ "id": m.meta().id, "name": m.meta().name, "installed": installed(*m), "version": v, "system": m.meta().system, "project": m.meta().project, "search": m.meta().search }))
+            .collect();
+        println!("{}", serde_json::to_string_pretty(&v).unwrap_or_default());
+        return 0;
+    }
+    table(
+        &ms.iter()
+            .zip(&versions)
+            .map(|(m, v)| {
+                let hidden = data.settings.hidden_managers.iter().any(|h| h == m.meta().id);
+                vec![
+                    if installed(*m) { green("●") } else { dim("○") },
+                    accent(m.meta().id),
+                    m.meta().name.to_string(),
+                    dim(&short(v.as_deref().unwrap_or(if installed(*m) { "" } else { "not installed" }), 40)),
+                    dim(&[m.meta().system.then_some("OS updates"), m.meta().project.then_some("projects"), hidden.then_some("hidden in Pakyard")].into_iter().flatten().collect::<Vec<_>>().join(", ")),
+                ]
+            })
+            .collect::<Vec<_>>(),
+    );
+    0
+}
+
+fn open_window() -> i32 {
+    let r = if cfg!(target_os = "macos") {
+        std::process::Command::new("/usr/bin/open").args(["-b", "com.iokig.pakyard"]).status().map(|s| s.success())
+    } else {
+        std::env::current_exe().and_then(|exe| std::process::Command::new(exe).spawn()).map(|_| true)
+    };
+    match r {
+        Ok(true) => 0,
+        _ => fail("Couldn't open Pakyard"),
+    }
+}
+
+fn completions(o: &Opts) -> i32 {
+    const CMDS: &str = "install uninstall update outdated search list info track untrack run bind unbind shortcuts managers open completions help version thanks";
+    const MGRS: &str = "brew mas winget choco scoop apt dnf pacman flatpak snap npm pnpm yarn pip pipx poetry uv cargo gem softwareupdate windowsupdate msstore fwupd";
+    let shell = o.rest.first().map(String::as_str).unwrap_or("");
+    let script = match shell {
+        "zsh" => format!(
+            r#"#compdef pls
+_pls() {{
+  local -a cmds; cmds=({CMDS})
+  if (( CURRENT == 2 )); then compadd -- $cmds; return; fi
+  case $words[CURRENT-1] in
+    --with|-w) compadd -- {MGRS}; return;;
+    --dir|-C) _files -/; return;;
+  esac
+  case $words[2] in
+    run|unbind) (( CURRENT == 3 )) && compadd -- ${{(f)"$(pls _names 2>/dev/null)"}} || _files;;
+    bind) _files;;
+    completions) compadd zsh bash fish powershell;;
+    *) compadd -- --with --dir --system --pre --dry-run --yes --json;;
+  esac
+}}
+compdef _pls pls
+"#
+        ),
+        "bash" => format!(
+            r#"_pls() {{
+  local cur=${{COMP_WORDS[COMP_CWORD]}} prev=${{COMP_WORDS[COMP_CWORD-1]}}
+  if [ "$COMP_CWORD" -eq 1 ]; then COMPREPLY=($(compgen -W "{CMDS}" -- "$cur")); return; fi
+  case "$prev" in
+    --with|-w) COMPREPLY=($(compgen -W "{MGRS}" -- "$cur")); return;;
+    --dir|-C) COMPREPLY=($(compgen -d -- "$cur")); return;;
+  esac
+  case "${{COMP_WORDS[1]}}" in
+    run|unbind) [ "$COMP_CWORD" -eq 2 ] && COMPREPLY=($(compgen -W "$(pls _names 2>/dev/null)" -- "$cur")) || COMPREPLY=($(compgen -f -- "$cur"));;
+    bind) COMPREPLY=($(compgen -f -- "$cur"));;
+    completions) COMPREPLY=($(compgen -W "zsh bash fish powershell" -- "$cur"));;
+    *) COMPREPLY=($(compgen -W "--with --dir --system --pre --dry-run --yes --json" -- "$cur"));;
+  esac
+}}
+complete -F _pls pls
+"#
+        ),
+        "fish" => {
+            let mut s = String::from("complete -c pls -f\n");
+            s.push_str(&format!("complete -c pls -n __fish_use_subcommand -a '{CMDS}'\n"));
+            s.push_str(&format!("complete -c pls -l with -s w -x -a '{MGRS}'\n"));
+            s.push_str("complete -c pls -l dir -s C -x -a '(__fish_complete_directories)'\n");
+            s.push_str("complete -c pls -n '__fish_seen_subcommand_from run unbind' -a '(pls _names 2>/dev/null)'\n");
+            s.push_str("complete -c pls -n '__fish_seen_subcommand_from completions' -a 'zsh bash fish powershell'\n");
+            for f in ["system", "pre", "dry-run", "yes", "json", "here"] {
+                s.push_str(&format!("complete -c pls -l {f}\n"));
+            }
+            s
+        }
+        "powershell" | "pwsh" => format!(
+            r#"Register-ArgumentCompleter -Native -CommandName pls -ScriptBlock {{
+  param($word, $ast, $cursor)
+  $parts = $ast.CommandElements | ForEach-Object {{ $_.ToString() }}
+  $list = if ($parts.Count -le 2 -and -not $ast.ToString().EndsWith(' ')) {{ '{CMDS}'.Split(' ') }}
+    elseif ($parts[-1] -in '--with','-w' -or $parts[-2] -in '--with','-w') {{ '{MGRS}'.Split(' ') }}
+    elseif ($parts[1] -in 'run','unbind') {{ pls _names }}
+    else {{ '--with','--dir','--system','--pre','--dry-run','--yes','--json' }}
+  $list | Where-Object {{ $_ -like "$word*" }} | ForEach-Object {{ [System.Management.Automation.CompletionResult]::new($_, $_, 'ParameterValue', $_) }}
+}}
+"#
+        ),
+        _ => {
+            say("pls completions <zsh | bash | fish | powershell>");
+            say(dim("  zsh:        pls completions zsh > \"${fpath[1]}/_pls\""));
+            say(dim("  bash:       echo 'eval \"$(pls completions bash)\"' >> ~/.bashrc"));
+            say(dim("  fish:       pls completions fish > ~/.config/fish/completions/pls.fish"));
+            say(dim("  PowerShell: pls completions powershell >> $PROFILE"));
+            return 2;
+        }
+    };
+    print!("{script}");
+    0
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn tells_repos_from_packages() {
+        for r in ["localsend/localsend", "https://github.com/a/b", "github.com/a/b", "codeberg.org/x/y", "gitlab.com/g/sub/p", "git@github.com:a/b.git"] {
+            assert!(is_repo(r), "{r}");
+        }
+        for p in ["ripgrep", "@angular/cli", "homebrew/cask/firefox", "user/tap/formula", "python3.12", "Microsoft.PowerToys"] {
+            assert!(!is_repo(p), "{p}");
+        }
+    }
+
+    #[test]
+    fn exact_matches() {
+        let p = |id: &str| Package::new(id, None);
+        assert!(matches(&p("ripgrep"), "RipGrep"));
+        assert!(matches(&p("Microsoft.PowerToys"), "powertoys"));
+        assert!(matches(&p("homebrew/cask/firefox"), "firefox"));
+        assert!(!matches(&p("ripgrep-all"), "ripgrep"));
+        assert!(!matches(&p("@vscode/ripgrep"), "ripgrep"));
+    }
+
+    #[test]
+    fn options() {
+        let o = parse(&["--with".into(), "Brew".into(), "-y".into(), "jq".into(), "--json".into()]).unwrap();
+        assert_eq!(o.with.as_deref(), Some("brew"));
+        assert!(o.yes && o.json);
+        assert_eq!(o.rest, vec!["jq"]);
+        assert!(parse(&["--bogus".into()]).is_err());
+        let o = parse(&["deploy".into(), "--".into(), "--flag".into()]).unwrap();
+        assert_eq!(o.rest, vec!["deploy", "--flag"]);
+    }
+}
+
+// ── Putting pls on the PATH ─────────────────────────────────────────────────────────
+
+/// Settings → Command line: a tiny launcher script named `pls` (or a name the user picks
+/// when something else is already called pls) that runs `pakyard pls "$@"`.
+pub mod setup {
+    use serde::{Deserialize, Serialize};
+    use std::path::{Path, PathBuf};
+
+    const MARK: &str = "Pakyard's command line";
+
+    #[derive(Serialize, Deserialize, Default, Clone)]
+    #[serde(rename_all = "camelCase")]
+    struct Saved {
+        name: String,
+        path: String,
+    }
+
+    fn saved_path() -> PathBuf {
+        crate::agents::mcp::data_dir().join("pls.json")
+    }
+
+    fn saved() -> Option<Saved> {
+        std::fs::read_to_string(saved_path()).ok().and_then(|s| serde_json::from_str(&s).ok())
+    }
+
+    #[derive(Serialize)]
+    #[serde(rename_all = "camelCase")]
+    pub struct Status {
+        /// Installed: the name and where the launcher is.
+        pub name: Option<String>,
+        pub path: Option<String>,
+        /// Something else already answers to this name (another tool called pls).
+        pub conflict: Option<String>,
+        /// The folder the launcher would go in isn't on the PATH, so the shell needs telling.
+        pub path_hint: Option<String>,
+        pub available: bool,
+    }
+
+    fn exe() -> String {
+        let p = std::env::current_exe().ok().and_then(|p| p.canonicalize().ok().or(Some(p))).unwrap_or_default();
+        p.to_string_lossy().trim_start_matches(r"\\?\").to_string()
+    }
+
+    fn file_name(name: &str) -> String {
+        if cfg!(windows) {
+            format!("{name}.cmd")
+        } else {
+            name.to_string()
+        }
+    }
+
+    fn ours(p: &Path) -> bool {
+        std::fs::read_to_string(p).is_ok_and(|s| s.contains(MARK))
+    }
+
+    fn path_dirs() -> Vec<PathBuf> {
+        let sep = if cfg!(windows) { ';' } else { ':' };
+        let mut v: Vec<PathBuf> = std::env::var("PATH").unwrap_or_default().split(sep).map(PathBuf::from).collect();
+        v.extend(crate::platform::search_path().split(sep).map(PathBuf::from));
+        v
+    }
+
+    fn writable(d: &Path) -> bool {
+        let probe = d.join(format!(".pakyard-{}", std::process::id()));
+        let ok = std::fs::write(&probe, b"").is_ok();
+        let _ = std::fs::remove_file(probe);
+        ok
+    }
+
+    /// Where the launcher goes, and whether that folder is on the PATH already.
+    fn target_dir() -> (PathBuf, bool) {
+        let home = PathBuf::from(crate::platform::home_dir().unwrap_or_default());
+        if cfg!(windows) {
+            let base = dirs::data_local_dir().unwrap_or(home.clone()).join("Pakyard").join("bin");
+            let on = path_dirs().iter().any(|d| d == &base);
+            return (base, on);
+        }
+        let on_path = path_dirs();
+        let candidates = [PathBuf::from("/opt/homebrew/bin"), PathBuf::from("/usr/local/bin"), home.join(".local/bin"), home.join("bin")];
+        for c in &candidates {
+            if c.is_dir() && on_path.contains(c) && writable(c) {
+                return (c.clone(), true);
+            }
+        }
+        (home.join(".local/bin"), false)
+    }
+
+    /// Another program answering to `name`, if it isn't our launcher.
+    fn conflict(name: &str) -> Option<String> {
+        let found = which::which_in(name, Some(path_dirs().iter().map(|p| p.to_string_lossy().to_string()).collect::<Vec<_>>().join(if cfg!(windows) { ";" } else { ":" })), ".").ok()?;
+        (!ours(&found)).then(|| found.to_string_lossy().to_string())
+    }
+
+    pub fn status(name: &str) -> Status {
+        let s = saved().filter(|s| Path::new(&s.path).exists());
+        let (dir, on) = target_dir();
+        Status {
+            name: s.as_ref().map(|s| s.name.clone()),
+            path: s.as_ref().map(|s| s.path.clone()),
+            conflict: if s.as_ref().is_some_and(|s| s.name == name) { None } else { conflict(name) },
+            path_hint: (!on).then(|| hint(&dir)),
+            available: !cfg!(feature = "store"),
+        }
+    }
+
+    fn hint(dir: &Path) -> String {
+        if cfg!(windows) {
+            "Open a new terminal window to use it.".into()
+        } else {
+            format!("Add {} to your PATH: echo 'export PATH=\"{}:$PATH\"' >> ~/.zshrc", dir.display(), dir.display())
+        }
+    }
+
+    pub fn install(name: &str) -> Result<Status, String> {
+        crate::shortcuts::valid_name(name).map_err(|e| e.to_string())?;
+        if let Some(other) = conflict(name) {
+            return Err(format!("{other} is already called {name}. Pick another name, like please or pak."));
+        }
+        if let Some(old) = saved() {
+            if old.name != name && ours(Path::new(&old.path)) {
+                let _ = std::fs::remove_file(&old.path);
+            }
+        }
+        let (dir, on) = target_dir();
+        std::fs::create_dir_all(&dir).map_err(|e| format!("Couldn't make {}: {e}", dir.display()))?;
+        let file = dir.join(file_name(name));
+        write_launcher(&file)?;
+        if cfg!(windows) && !on {
+            add_to_user_path(&dir)?;
+        }
+        let s = Saved { name: name.into(), path: file.to_string_lossy().to_string() };
+        let _ = std::fs::create_dir_all(crate::agents::mcp::data_dir());
+        std::fs::write(saved_path(), serde_json::to_vec_pretty(&s).unwrap_or_default()).map_err(|e| e.to_string())?;
+        Ok(status(name))
+    }
+
+    fn write_launcher(file: &Path) -> Result<(), String> {
+        let exe = exe();
+        let text = if cfg!(windows) {
+            format!("@echo off\r\nrem {MARK} (pls). Remove it in Pakyard: Settings, Command line.\r\n\"{exe}\" pls %*\r\nexit /b %errorlevel%\r\n")
+        } else {
+            format!("#!/bin/sh\n# {MARK} (pls). Remove it in Pakyard: Settings → Command line.\nexec \"{}\" pls \"$@\"\n", exe.replace('"', "\\\""))
+        };
+        std::fs::write(file, text).map_err(|e| format!("Couldn't write {}: {e}", file.display()))?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(file, std::fs::Permissions::from_mode(0o755)).map_err(|e| e.to_string())?;
+        }
+        Ok(())
+    }
+
+    #[cfg(windows)]
+    fn add_to_user_path(dir: &Path) -> Result<(), String> {
+        let d = dir.to_string_lossy().replace('\'', "''");
+        let script = format!(
+            "$p=[Environment]::GetEnvironmentVariable('Path','User'); if (-not ($p -split ';' -contains '{d}')) {{ [Environment]::SetEnvironmentVariable('Path', (($p.TrimEnd(';')) + ';{d}').TrimStart(';'), 'User') }}"
+        );
+        use std::os::windows::process::CommandExt;
+        let ok = std::process::Command::new("powershell")
+            .args(["-NoProfile", "-NonInteractive", "-Command", &script])
+            .creation_flags(0x0800_0000)
+            .status()
+            .map_err(|e| e.to_string())?;
+        if ok.success() {
+            Ok(())
+        } else {
+            Err("Couldn't add Pakyard to your PATH".into())
+        }
+    }
+
+    #[cfg(not(windows))]
+    fn add_to_user_path(_: &Path) -> Result<(), String> {
+        Ok(())
+    }
+
+    pub fn remove() -> Result<(), String> {
+        if let Some(s) = saved() {
+            let p = Path::new(&s.path);
+            if ours(p) {
+                std::fs::remove_file(p).map_err(|e| format!("Couldn't remove {}: {e}", p.display()))?;
+            }
+        }
+        let _ = std::fs::remove_file(saved_path());
+        Ok(())
+    }
+
+    /// At launch: point an installed launcher at this copy of Pakyard (it may have moved, or
+    /// been updated into a new place). Release builds only.
+    pub fn refresh() {
+        if cfg!(debug_assertions) {
+            return;
+        }
+        if let Some(s) = saved() {
+            let p = Path::new(&s.path);
+            let want = exe();
+            if ours(p) && !std::fs::read_to_string(p).unwrap_or_default().contains(&want) {
+                let _ = write_launcher(p);
+            }
+        }
+    }
+}

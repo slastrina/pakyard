@@ -21,6 +21,74 @@ use**, system-wide or inside a project folder.
 | **Languages, globally** | npm, pnpm, pip, pipx, uv tools, Cargo, RubyGems |
 | **Languages, per project** | npm, pnpm, Yarn, pip (virtualenvs), Poetry, uv |
 
+## `pls`: ask your computer nicely
+
+Pakyard comes with a command line. Turn it on in **Settings → Command line**, then ask:
+
+<p align="center"><img src="docs/media/pls-dark.webp" width="820" alt="A terminal: pls install ripgrep finds it in Homebrew, npm, pip, Cargo and RubyGems and asks which; pls info localsend/localsend shows the newest release and the DMG that fits this Mac; pls bind deploy makes a shortcut and pls run deploy runs it"></p>
+
+```sh
+pls install jq                       # finds it in Homebrew, winget, apt, npm, Cargo, pip…
+pls install localsend/localsend      # an app straight from its GitHub releases
+pls update                           # everything that's out of date, in one go
+pls run deploy                       # a shortcut you bound to a script, app or command
+```
+
+`pls install` looks in every package manager you have at once. When a name lives in more
+than one (say Homebrew *and* npm), it asks which you meant. Give it `owner/repo` or a
+GitHub, GitLab or Codeberg link and it downloads the right release for your OS and CPU,
+installs it the native way, and Pakyard tracks it from then on.
+
+| Command | What it does |
+|---|---|
+| `pls install <name>` | Install a package, from whichever package manager has it (`--with brew` to choose) |
+| `pls install <owner/repo \| link>` | Install an app from its releases, and track it |
+| `pls uninstall <name>` | Remove a package, or move an app Pakyard installed to the Trash |
+| `pls update [name]` | Update one thing, or everything (`--system` adds macOS / Windows updates) |
+| `pls outdated` | What has an update waiting, grouped by source |
+| `pls search <words>` | Search every package manager at once |
+| `pls list` | Tracked apps and their versions (`--with npm` for a manager's packages) |
+| `pls info <repo>` | The newest release, its notes, and which file fits this computer |
+| `pls track <repo>` / `pls untrack <app>` | Follow an app's releases without installing / stop |
+| `pls run <name> [args…]` | Run a shortcut, an app Pakyard installed, or any app by name |
+| `pls bind <name> <app \| script \| command>` | Make a shortcut (`--here` runs it in the current folder) |
+| `pls unbind <name>` / `pls shortcuts` | Delete a shortcut / list them |
+| `pls managers` | Which package managers pls can use here, and their versions |
+| `pls open` | Open the Pakyard window |
+| `pls completions <zsh\|bash\|fish\|powershell>` | Tab completion, including your shortcut names |
+
+Options work everywhere they make sense: `--with <manager>`, `--dir <project folder>` (a
+project's own npm, pnpm, Yarn, pip, Poetry or uv packages), `--pre` (pre-releases),
+`-n`/`--dry-run`, `-y`/`--yes` and `--json` for scripts.
+
+```console
+$ pls install ripgrep
+Looking for ripgrep in brew, npm, pip, cargo, gem…
+ripgrep is in more than one place:
+  1. Homebrew   ripgrep
+  2. npm        ripgrep 0.3.1  [ripgrep](https://github.com/BurntSushi/ripgrep) …
+  3. pip        ripgrep 15.1.0  ripgrep is a line-oriented search tool that recur…
+  4. Cargo      ripgrep 16.0.0  ripgrep is a line-oriented search tool that recur…
+  5. RubyGems   ripgrep 0.1.4
+Which one? [1]
+
+$ pls bind notes /Applications/Obsidian.app
+✓ pls run notes → /Applications/Obsidian.app (app)
+
+$ cd ~/code/site && pls bind deploy "npm run build && npx wrangler deploy" --here
+✓ pls run deploy → npm run build && npx wrangler deploy (command, in ~/code/site)
+
+$ pls run deploy -- --env production     # extra words are passed along
+
+$ pls update typescript --dir ~/code/site
+$ pls outdated --json | jq '.packages[].manager'
+$ pls update --system -y                 # everything, OS updates included, no questions
+```
+
+Shortcuts are shared with the window (**Settings → Shortcuts for pls run**), and anything
+`pls` installs shows up in Pakyard. If another tool on your PATH is already called `pls`,
+Pakyard tells you and lets you pick a different name, like `please`.
+
 ## Features
 
 - **One Updates page** for everything: new app releases next to outdated Homebrew casks,
@@ -51,6 +119,8 @@ use**, system-wide or inside a project folder.
   Gemini CLI, opencode and VS Code to Pakyard's MCP server (`pakyard --mcp`) and adds a
   Pakyard skill, after showing the exact config edits. Agents can list what's out of date,
   track apps, search, install and update packages, and only change things when you ask.
+- **`pls` command line**: install, update, search and run things from any terminal, with
+  shortcuts (`pls run deploy`), dry runs, JSON output and shell completions.
 - **Track only**: follow an app's releases and get notified without Pakyard installing it.
 - **Updates itself** from GitHub releases (signed), or with `brew upgrade` for Homebrew installs.
 - **Private by design**: no account, no telemetry. Tokens stay on the device; without one,

@@ -1,12 +1,12 @@
 //! Downloading a release asset and installing it the way this OS expects.
 
-use crate::exec::{self, Cmd};
+use crate::exec::{self, Cmd, Out};
 use crate::sources::Asset;
 use anyhow::{anyhow, bail, Context, Result};
 use futures_util::StreamExt;
 use serde::Serialize;
 use std::path::{Path, PathBuf};
-use tauri::{AppHandle, Emitter, Manager};
+use tauri::{Emitter, Manager};
 use tokio::io::AsyncWriteExt;
 
 #[derive(Clone, Serialize)]
@@ -19,14 +19,18 @@ pub struct Progress {
 }
 
 pub async fn download(
-    app: &AppHandle,
+    out: Out<'_>,
     app_id: &str,
     http: &reqwest::Client,
     asset: &Asset,
     repo: &crate::sources::Repo,
     token: Option<&str>,
 ) -> Result<PathBuf> {
-    let dir = app.path().app_cache_dir()?.join("downloads");
+    let dir = match out {
+        Out::Window(app) => app.path().app_cache_dir()?,
+        Out::Terminal => dirs::cache_dir().ok_or_else(|| anyhow!("No cache folder"))?.join("com.iokig.pakyard"),
+    }
+    .join("downloads");
     tokio::fs::create_dir_all(&dir).await?;
     let safe: String = asset
         .name
@@ -61,12 +65,28 @@ pub async fn download(
         received += chunk.len() as u64;
         if last.elapsed().as_millis() > 120 {
             last = std::time::Instant::now();
-            let _ = app.emit("progress", Progress { app: app_id.into(), stage: "download", received, total });
+            progress(out, app_id, "download", received, total);
         }
     }
     file.flush().await?;
-    let _ = app.emit("progress", Progress { app: app_id.into(), stage: "install", received, total });
+    progress(out, app_id, "install", received, total);
     Ok(path)
+}
+
+fn progress(out: Out<'_>, app_id: &str, stage: &'static str, received: u64, total: u64) {
+    match out {
+        Out::Window(app) => {
+            let _ = app.emit("progress", Progress { app: app_id.into(), stage, received, total });
+        }
+        Out::Terminal if stage == "download" && total > 0 => {
+            use std::io::Write;
+            let mb = |b: u64| b as f64 / 1_048_576.0;
+            eprint!("\r  {:>3}%  {:.1} of {:.1} MB", received * 100 / total, mb(received), mb(total));
+            let _ = std::io::stderr().flush();
+        }
+        Out::Terminal if stage == "install" => eprintln!(),
+        Out::Terminal => {}
+    }
 }
 
 /// What an install did, so the app list can remember it.
@@ -78,7 +98,7 @@ pub struct Installed {
     pub handed_off: bool,
 }
 
-pub async fn install(app: &AppHandle, task: &str, file: &Path, display_name: &str) -> Result<Installed> {
+pub async fn install(out: Out<'_>, task: &str, file: &Path, display_name: &str) -> Result<Installed> {
     let name = file.file_name().and_then(|n| n.to_str()).unwrap_or("").to_ascii_lowercase();
     let _ = (task, display_name);
 
@@ -88,6 +108,7 @@ pub async fn install(app: &AppHandle, task: &str, file: &Path, display_name: &st
         if !name.ends_with(".apk") {
             bail!("Only APK files install on Android");
         }
+        let Out::Window(app) = out else { bail!("Installing needs the Pakyard app on Android") };
         let r = app.apk().install(&file.to_string_lossy()).map_err(|e| anyhow!("{e}"))?;
         return Ok(Installed { path: None, android_package: r.package_name, handed_off: true });
     }
@@ -95,21 +116,21 @@ pub async fn install(app: &AppHandle, task: &str, file: &Path, display_name: &st
     #[cfg(target_os = "macos")]
     {
         if name.ends_with(".dmg") {
-            return mac_dmg(app, task, file).await;
+            return mac_dmg(out, task, file).await;
         }
         if name.ends_with(".pkg") {
-            open_with_os(app, file)?;
+            open_with_os(out, file)?;
             return Ok(Installed { path: None, android_package: None, handed_off: true });
         }
         if name.ends_with(".zip") || name.ends_with(".tar.gz") || name.ends_with(".tgz") {
-            return mac_archive(app, task, file).await;
+            return mac_archive(out, task, file).await;
         }
     }
 
     #[cfg(windows)]
     {
         if name.ends_with(".msi") {
-            exec::stream(app, task, &Cmd::new("msiexec", &["/i", &file.to_string_lossy(), "/passive", "/norestart"])).await?;
+            exec::stream(out, task, &Cmd::new("msiexec", &["/i", &file.to_string_lossy(), "/passive", "/norestart"])).await?;
             return Ok(Installed { path: None, android_package: None, handed_off: false });
         }
         if name.ends_with(".exe") {
@@ -118,7 +139,7 @@ pub async fn install(app: &AppHandle, task: &str, file: &Path, display_name: &st
             return Ok(Installed { path: None, android_package: None, handed_off: true });
         }
         if name.ends_with(".msix") || name.ends_with(".msixbundle") || name.ends_with(".appx") {
-            open_with_os(app, file)?;
+            open_with_os(out, file)?;
             return Ok(Installed { path: None, android_package: None, handed_off: true });
         }
     }
@@ -136,7 +157,7 @@ pub async fn install(app: &AppHandle, task: &str, file: &Path, display_name: &st
             } else {
                 Cmd::new("dpkg", &["-i", &path]).elevated()
             };
-            exec::stream(app, task, &cmd).await?;
+            exec::stream(out, task, &cmd).await?;
             return Ok(Installed { path: None, android_package: None, handed_off: false });
         }
         if name.ends_with(".rpm") {
@@ -147,28 +168,39 @@ pub async fn install(app: &AppHandle, task: &str, file: &Path, display_name: &st
                 t => Cmd::new(t, &["install", "-y", &path]),
             }
             .elevated();
-            exec::stream(app, task, &cmd).await?;
+            exec::stream(out, task, &cmd).await?;
             return Ok(Installed { path: None, android_package: None, handed_off: false });
         }
         if name.ends_with(".flatpak") {
-            exec::stream(app, task, &Cmd::new("flatpak", &["install", "--user", "-y", "--noninteractive", &path])).await?;
+            exec::stream(out, task, &Cmd::new("flatpak", &["install", "--user", "-y", "--noninteractive", &path])).await?;
             return Ok(Installed { path: None, android_package: None, handed_off: false });
         }
     }
 
     // Anything else (a CLI tarball, a portable zip): show the user where it is.
-    reveal(app, file)?;
+    reveal(out, file)?;
     Ok(Installed { path: Some(file.to_string_lossy().into()), android_package: None, handed_off: true })
 }
 
-pub fn open_with_os(app: &AppHandle, file: &Path) -> Result<()> {
+pub fn open_with_os(out: Out<'_>, file: &Path) -> Result<()> {
     use tauri_plugin_opener::OpenerExt;
-    app.opener().open_path(file.to_string_lossy(), None::<&str>).map_err(|e| anyhow!("{e}"))
+    match out {
+        Out::Window(app) => app.opener().open_path(file.to_string_lossy(), None::<&str>),
+        Out::Terminal => tauri_plugin_opener::open_path(file, None::<&str>),
+    }
+    .map_err(|e| anyhow!("{e}"))
 }
 
-pub fn reveal(app: &AppHandle, file: &Path) -> Result<()> {
+pub fn reveal(out: Out<'_>, file: &Path) -> Result<()> {
     use tauri_plugin_opener::OpenerExt;
-    app.opener().reveal_item_in_dir(file).map_err(|e| anyhow!("{e}"))
+    match out {
+        Out::Window(app) => app.opener().reveal_item_in_dir(file),
+        Out::Terminal => {
+            eprintln!("Saved to {}", file.display());
+            tauri_plugin_opener::reveal_item_in_dir(file)
+        }
+    }
+    .map_err(|e| anyhow!("{e}"))
 }
 
 #[cfg(target_os = "macos")]
@@ -187,13 +219,13 @@ fn applications_dir() -> PathBuf {
 }
 
 #[cfg(target_os = "macos")]
-async fn copy_app_bundle(app: &AppHandle, task: &str, bundle: &Path) -> Result<Installed> {
+async fn copy_app_bundle(out: Out<'_>, task: &str, bundle: &Path) -> Result<Installed> {
     let dest_dir = applications_dir();
     let dest = dest_dir.join(bundle.file_name().ok_or_else(|| anyhow!("Odd app bundle name"))?);
     if dest.exists() {
         tokio::fs::remove_dir_all(&dest).await.with_context(|| format!("Couldn't replace {}", dest.display()))?;
     }
-    exec::stream(app, task, &Cmd::new("ditto", &[&bundle.to_string_lossy(), &dest.to_string_lossy()])).await?;
+    exec::stream(out, task, &Cmd::new("ditto", &[&bundle.to_string_lossy(), &dest.to_string_lossy()])).await?;
     // Downloaded with Pakyard, not a browser: drop the quarantine flag Gatekeeper would
     // otherwise question, the same as installing with Homebrew.
     let _ = exec::capture(&Cmd::new("xattr", &["-dr", "com.apple.quarantine", &dest.to_string_lossy()])).await;
@@ -220,17 +252,17 @@ fn find_app(dir: &Path, depth: usize) -> Option<PathBuf> {
 }
 
 #[cfg(target_os = "macos")]
-async fn mac_dmg(app: &AppHandle, task: &str, file: &Path) -> Result<Installed> {
+async fn mac_dmg(out: Out<'_>, task: &str, file: &Path) -> Result<Installed> {
     let mount = std::env::temp_dir().join(format!("pakyard-mount-{}", crate::store::new_id()));
     tokio::fs::create_dir_all(&mount).await?;
     let attach = Cmd::new(
         "hdiutil",
         &["attach", "-nobrowse", "-readonly", "-noautoopen", "-mountpoint", &mount.to_string_lossy(), &file.to_string_lossy()],
     );
-    exec::stream(app, task, &attach).await.context("Couldn't open the disk image")?;
+    exec::stream(out, task, &attach).await.context("Couldn't open the disk image")?;
     let result = async {
         if let Some(bundle) = find_app(&mount, 1) {
-            return copy_app_bundle(app, task, &bundle).await;
+            return copy_app_bundle(out, task, &bundle).await;
         }
         let pkg = std::fs::read_dir(&mount)?
             .flatten()
@@ -239,9 +271,9 @@ async fn mac_dmg(app: &AppHandle, task: &str, file: &Path) -> Result<Installed> 
         match pkg {
             Some(pkg) => {
                 // Copy the installer out so the image can be ejected while it runs.
-                let out = file.with_extension("pkg");
-                tokio::fs::copy(&pkg, &out).await?;
-                open_with_os(app, &out)?;
+                let copy = file.with_extension("pkg");
+                tokio::fs::copy(&pkg, &copy).await?;
+                open_with_os(out, &copy)?;
                 Ok(Installed { path: None, android_package: None, handed_off: true })
             }
             None => bail!("The disk image has no app or installer in it"),
@@ -254,21 +286,21 @@ async fn mac_dmg(app: &AppHandle, task: &str, file: &Path) -> Result<Installed> 
 }
 
 #[cfg(target_os = "macos")]
-async fn mac_archive(app: &AppHandle, task: &str, file: &Path) -> Result<Installed> {
-    let out = file.with_extension("unpacked");
-    let _ = tokio::fs::remove_dir_all(&out).await;
-    tokio::fs::create_dir_all(&out).await?;
+async fn mac_archive(out: Out<'_>, task: &str, file: &Path) -> Result<Installed> {
+    let dir = file.with_extension("unpacked");
+    let _ = tokio::fs::remove_dir_all(&dir).await;
+    tokio::fs::create_dir_all(&dir).await?;
     let cmd = if file.to_string_lossy().ends_with(".zip") {
-        Cmd::new("ditto", &["-x", "-k", &file.to_string_lossy(), &out.to_string_lossy()])
+        Cmd::new("ditto", &["-x", "-k", &file.to_string_lossy(), &dir.to_string_lossy()])
     } else {
-        Cmd::new("tar", &["-xzf", &file.to_string_lossy(), "-C", &out.to_string_lossy()])
+        Cmd::new("tar", &["-xzf", &file.to_string_lossy(), "-C", &dir.to_string_lossy()])
     };
-    exec::stream(app, task, &cmd).await?;
-    match find_app(&out, 2) {
-        Some(bundle) => copy_app_bundle(app, task, &bundle).await,
+    exec::stream(out, task, &cmd).await?;
+    match find_app(&dir, 2) {
+        Some(bundle) => copy_app_bundle(out, task, &bundle).await,
         None => {
-            reveal(app, &out)?;
-            Ok(Installed { path: Some(out.to_string_lossy().into()), android_package: None, handed_off: true })
+            reveal(out, &dir)?;
+            Ok(Installed { path: Some(dir.to_string_lossy().into()), android_package: None, handed_off: true })
         }
     }
 }

@@ -77,11 +77,30 @@ shell for `$PATH` once (4 s timeout) and adds the usual install locations.
   `pakyard` MCP entry and `skills/pakyard/SKILL.md`. Release builds refresh installed skills at
   launch.
 
+## Command line: pls (`src-tauri/src/cli.rs`, `shortcuts.rs`)
+
+- `pakyard pls <args>` (what the launcher runs) or the binary invoked as `pls` runs the CLI
+  without the window. Windows attaches to the parent console (the release exe is a GUI app).
+- Settings → Command line writes a launcher script (`pls`, or `pls.cmd` on Windows) into the
+  first writable PATH folder of /opt/homebrew/bin, /usr/local/bin, ~/.local/bin, ~/bin
+  (Windows: %LOCALAPPDATA%\Pakyard\bin, added to the user PATH). It refuses a name another
+  program already answers to. Release builds repoint the launcher at launch if Pakyard moved.
+- Package commands search managers in parallel, skipping ones that share a registry (pnpm
+  and Yarn with npm; uv, pipx and Poetry with pip). Exact matches only; several → numbered
+  prompt (or the first with `-y` / no TTY). Changes run with the terminal attached (sudo for
+  elevation on macOS/Linux, UAC on Windows); exit status decides success.
+- Release installs reuse `install.rs` through `exec::Out::Terminal`, then write `inbox.json`
+  (new app, installed version, or removal), which the window merges.
+- `pls run`: shortcut → tracked app's installed path → program on PATH → macOS app by name.
+  Shortcuts (`shortcuts.json`) are an app, a file/script, or a command line run with
+  `$SHELL -lc '<command> "$@"'` (Windows `cmd /C`), optionally in a fixed folder.
+
 ## Data
 
 `<app data>/pakyard.json`: tracked apps (repo, options, installed version, last release),
 project folders, settings. Export strips tokens and cached releases. Import accepts a
 Pakyard export, any JSON array of objects with `url`, or one link per line.
+`shortcuts.json` (pls run), `pls.json` (where the launcher is) and `inbox.json` sit beside it.
 
 ## Not yet
 

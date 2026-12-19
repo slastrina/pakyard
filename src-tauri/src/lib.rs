@@ -11,11 +11,15 @@
 mod agents;
 mod assets;
 #[cfg(desktop)]
+mod cli;
+#[cfg(desktop)]
 mod desktop;
 mod exec;
 mod install;
 mod managers;
 mod platform;
+#[cfg(desktop)]
+mod shortcuts;
 mod sources;
 mod store;
 mod updates;
@@ -359,8 +363,8 @@ async fn app_install(handle: AppHandle, state: St<'_>, id: String, asset: Option
     let tokens = state.tokens().await;
     let token = tokens.for_repo(&app.repo).map(String::from);
     let result = async {
-        let file = install::download(&handle, &id, &state.http, &chosen, &app.repo, token.as_deref()).await?;
-        install::install(&handle, &task, &file, &app.name).await
+        let file = install::download(exec::Out::Window(&handle), &id, &state.http, &chosen, &app.repo, token.as_deref()).await?;
+        install::install(exec::Out::Window(&handle), &task, &file, &app.name).await
     }
     .await;
     let _ = handle.emit("progress", install::Progress { app: id.clone(), stage: "done", received: 0, total: 0 });
@@ -406,7 +410,7 @@ async fn app_reveal(handle: AppHandle, state: St<'_>, id: String) -> Res<()> {
     let s = state.store.lock().await;
     let a = s.data.apps.iter().find(|a| a.id == id).ok_or("That app is gone")?;
     let path = a.installed_path.as_ref().ok_or("Pakyard doesn't know where this one went")?;
-    install::reveal(&handle, std::path::Path::new(path)).map_err(err)
+    install::reveal(exec::Out::Window(&handle), std::path::Path::new(path)).map_err(err)
 }
 
 // ── Package managers ────────────────────────────────────────────────────────────────
@@ -505,7 +509,7 @@ async fn pm_run(
         _ => package.as_ref().map(|p| p.id.clone()),
     };
     let _lock = Running::claim(&manager, s.dir.as_deref(), target).map_err(busy)?;
-    exec::stream(&handle, &task, &cmd).await.map_err(err)
+    exec::stream(exec::Out::Window(&handle), &task, &cmd).await.map_err(err)
 }
 
 /// Changes in flight, as (manager, project folder, package; None for everything). A second
@@ -904,6 +908,59 @@ fn spawn_background_checks(handle: AppHandle, state: Arc<AppState>) {
 }
 
 /// `pakyard --mcp` (desktop).
+// ── pls: the command line and its shortcuts ─────────────────────────────────────────
+
+#[cfg(desktop)]
+#[tauri::command]
+fn cli_status(name: Option<String>) -> cli::setup::Status {
+    cli::setup::status(name.as_deref().unwrap_or("pls"))
+}
+
+#[cfg(desktop)]
+#[tauri::command]
+fn cli_install(name: String) -> Res<cli::setup::Status> {
+    cli::setup::install(name.trim())
+}
+
+#[cfg(desktop)]
+#[tauri::command]
+fn cli_remove() -> Res<cli::setup::Status> {
+    cli::setup::remove()?;
+    Ok(cli::setup::status("pls"))
+}
+
+#[cfg(desktop)]
+#[tauri::command]
+fn shortcuts_list() -> Vec<shortcuts::Shortcut> {
+    shortcuts::load()
+}
+
+#[cfg(desktop)]
+#[tauri::command]
+fn shortcut_add(name: String, target: String, dir: Option<String>) -> Res<Vec<shortcuts::Shortcut>> {
+    let home = PathBuf::from(platform::home_dir().unwrap_or_default());
+    shortcuts::bind(name.trim(), &target, dir, &home).map_err(err)?;
+    Ok(shortcuts::load())
+}
+
+#[cfg(desktop)]
+#[tauri::command]
+fn shortcut_remove(name: String) -> Res<Vec<shortcuts::Shortcut>> {
+    shortcuts::unbind(&name).map_err(err)?;
+    Ok(shortcuts::load())
+}
+
+/// `pls …` (or `pakyard pls …`): the command line, without the window. Returns the exit code.
+pub fn pls(args: Vec<String>) -> i32 {
+    #[cfg(desktop)]
+    return cli::main(args);
+    #[allow(unreachable_code)]
+    {
+        let _ = args;
+        1
+    }
+}
+
 pub fn serve_mcp() {
     #[cfg(desktop)]
     agents::mcp::serve();
@@ -918,11 +975,25 @@ async fn merge_inbox(handle: &AppHandle, state: &AppState) {
         let _ = tokio::fs::remove_file(&path).await;
         let Ok(items) = serde_json::from_str::<Vec<agents::mcp::InboxApp>>(&text) else { return };
         let mut new_ids = vec![];
+        let mut changed = false;
         {
             let mut s = state.store.lock().await;
             for it in items {
                 let Ok(repo) = sources::parse(&it.url) else { continue };
-                if s.data.apps.iter().any(|a| a.repo == repo) {
+                if let Some(i) = s.data.apps.iter().position(|a| a.repo == repo) {
+                    // Already tracked: `pls` installed a version, or asked to stop tracking.
+                    if it.remove {
+                        s.data.apps.remove(i);
+                    } else if it.installed_version.is_some() {
+                        let a = &mut s.data.apps[i];
+                        a.installed_version = it.installed_version;
+                        a.installed_path = it.installed_path.or(a.installed_path.take());
+                        a.last_error = None;
+                    }
+                    changed = true;
+                    continue;
+                }
+                if it.remove {
                     continue;
                 }
                 let id = store::new_id();
@@ -936,14 +1007,17 @@ async fn merge_inbox(handle: &AppHandle, state: &AppState) {
                     options: AppOptions { track_only: it.track_only, ..Default::default() },
                     last_checked: None,
                     last_error: None,
-                    installed_path: None,
+                    installed_path: it.installed_path,
                     added_at: store::now(),
                 });
             }
             let _ = s.save();
         }
+        changed |= !new_ids.is_empty();
         if !new_ids.is_empty() {
             let _ = check_apps(handle, state, Some(new_ids)).await;
+        }
+        if changed {
             let _ = handle.emit("apps-changed", ());
         }
     }
@@ -994,6 +1068,7 @@ pub fn run() {
             #[cfg(desktop)]
             {
                 agents::refresh_skills();
+                cli::setup::refresh();
                 let settings = state.store.blocking_lock().data.settings.clone();
                 desktop::create_tray(app.handle(), &settings)?;
                 desktop::set_autostart(app.handle(), settings.launch_at_login);
@@ -1044,6 +1119,18 @@ pub fn run() {
             open_url,
             set_update_count,
             token_test,
+            #[cfg(desktop)]
+            cli_status,
+            #[cfg(desktop)]
+            cli_install,
+            #[cfg(desktop)]
+            cli_remove,
+            #[cfg(desktop)]
+            shortcuts_list,
+            #[cfg(desktop)]
+            shortcut_add,
+            #[cfg(desktop)]
+            shortcut_remove,
             #[cfg(desktop)]
             agents::agents_list,
             #[cfg(desktop)]
