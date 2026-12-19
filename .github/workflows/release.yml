@@ -158,6 +158,9 @@ jobs:
         with:
           distribution: temurin
           java-version: '17'
+          # Saves re-downloading Gradle and Kotlin from Maven Central every build (it rate-limits).
+          cache: gradle
+          cache-dependency-path: src-tauri/gen/android/**/*.gradle*
       # The runner image already has the Android SDK; add the NDK version the build uses.
       - name: NDK
         run: |
