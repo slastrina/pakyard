@@ -32,13 +32,13 @@ class UpdateWorker(context: Context, params: WorkerParameters) : Worker(context,
         if (!file.exists()) return Result.success()
         val watch = try { JSONObject(file.readText()) } catch (e: Exception) { return Result.success() }
         val apps = watch.optJSONArray("apps") ?: return Result.success()
-        val token = watch.optString("githubToken", "")
+        val tokens = watch.optJSONObject("tokens") ?: JSONObject()
         val announced = prefs.getStringSet("announced", emptySet())!!.toMutableSet()
         val fresh = mutableListOf<String>()
 
         for (i in 0 until apps.length()) {
             val app = apps.getJSONObject(i)
-            val latest = try { newest(app, token) } catch (e: Exception) { null } ?: continue
+            val latest = try { newest(app, tokens) } catch (e: Exception) { null } ?: continue
             var installed = app.optString("installed", "")
             val pkg = app.optString("androidPackage", "")
             if (pkg.isNotEmpty()) {
@@ -57,14 +57,19 @@ class UpdateWorker(context: Context, params: WorkerParameters) : Worker(context,
         return Result.success()
     }
 
-    private fun get(url: String, token: String?): String {
+    /** Tokens go only to the host they belong to, in that host's own header. */
+    private fun get(url: String, kind: String, token: String?): String {
         val c = URL(url).openConnection() as HttpURLConnection
         c.connectTimeout = 15000
         c.readTimeout = 20000
         c.setRequestProperty("User-Agent", "Pakyard-Android")
         c.setRequestProperty("Accept", "application/json")
-        if (!token.isNullOrEmpty() && url.startsWith("https://api.github.com/")) {
-            c.setRequestProperty("Authorization", "Bearer $token")
+        if (!token.isNullOrEmpty()) {
+            when (kind) {
+                "github" -> c.setRequestProperty("Authorization", "Bearer $token")
+                "gitlab" -> c.setRequestProperty("PRIVATE-TOKEN", token)
+                else -> c.setRequestProperty("Authorization", "token $token")
+            }
         }
         try {
             if (c.responseCode != 200) throw IllegalStateException("HTTP ${c.responseCode}")
@@ -74,15 +79,17 @@ class UpdateWorker(context: Context, params: WorkerParameters) : Worker(context,
         }
     }
 
-    private fun newest(app: JSONObject, token: String): String? {
+    private fun newest(app: JSONObject, tokens: JSONObject): String? {
         val repo = app.getJSONObject("repo")
         val host = repo.getString("host")
         val path = repo.getString("path")
+        val kind = repo.getString("kind")
+        val token = tokens.optString(if (kind == "github") "github.com" else host, "")
         val pre = app.optBoolean("prereleases", false)
-        val body = when (repo.getString("kind")) {
-            "github" -> get("https://api.github.com/repos/$path/releases?per_page=15", token)
-            "gitlab" -> get("https://$host/api/v4/projects/${URLEncoder.encode(path, "UTF-8")}/releases?per_page=15", null)
-            else -> get("https://$host/api/v1/repos/$path/releases?limit=15", null)
+        val body = when (kind) {
+            "github" -> get("https://api.github.com/repos/$path/releases?per_page=15", kind, token)
+            "gitlab" -> get("https://$host/api/v4/projects/${URLEncoder.encode(path, "UTF-8")}/releases?per_page=15", kind, token)
+            else -> get("https://$host/api/v1/repos/$path/releases?limit=15", kind, token)
         }
         val list = JSONArray(body)
         var best: String? = null

@@ -47,7 +47,7 @@ impl AppState {
     async fn tokens(&self) -> Tokens {
         let s = &self.store.lock().await.data.settings;
         let github = s.github_token.clone().filter(|t| !t.is_empty()).or_else(gh_cli_token);
-        Tokens { github, gitlab: s.gitlab_token.clone() }
+        Tokens { github, gitlab: s.gitlab_token.clone(), hosts: s.host_tokens.clone() }
     }
     async fn save(&self) -> Res<()> {
         self.store.lock().await.save().map_err(err)
@@ -330,6 +330,9 @@ async fn app_install(handle: AppHandle, state: St<'_>, id: String, asset: Option
         let s = state.store.lock().await;
         s.data.apps.iter().find(|a| a.id == id).cloned().ok_or("That app is gone")?
     };
+    if app.options.track_only {
+        return Err(format!("{} is track only: use Mark as updated once you've installed it", app.name));
+    }
     let release = app.latest.clone().ok_or("No release to install yet: check for updates first")?;
     let ranked = assets::rank(platform::current(), &release.assets, app.options.asset_filter.as_deref());
     let chosen = match &asset {
@@ -350,9 +353,10 @@ async fn app_install(handle: AppHandle, state: St<'_>, id: String, asset: Option
         "task",
         exec::TaskEvent { task: task.clone(), line: Some(format!("Downloading {}", chosen.name)), done: false, ok: true },
     );
-    let token = state.tokens().await.github;
+    let tokens = state.tokens().await;
+    let token = tokens.for_repo(&app.repo).map(String::from);
     let result = async {
-        let file = install::download(&handle, &id, &state.http, &chosen, token.as_deref()).await?;
+        let file = install::download(&handle, &id, &state.http, &chosen, &app.repo, token.as_deref()).await?;
         install::install(&handle, &task, &file, &app.name).await
     }
     .await;
@@ -653,6 +657,7 @@ async fn export_data(state: St<'_>) -> Res<String> {
     // Tokens stay on this device.
     data.settings.github_token = None;
     data.settings.gitlab_token = None;
+    data.settings.host_tokens.clear();
     for a in &mut data.apps {
         a.latest = None;
     }
@@ -726,6 +731,17 @@ async fn import_data(handle: AppHandle, state: St<'_>, text: String) -> Res<Impo
         let _ = check_apps(&handle, &state, Some(new_ids)).await;
     }
     Ok(ImportResult { added, skipped })
+}
+
+/// Settings → Test: does this token work, and how much rate limit is left?
+#[tauri::command]
+async fn token_test(state: St<'_>, kind: sources::SourceKind, host: String, token: Option<String>) -> Res<String> {
+    let token = match token.filter(|t| !t.trim().is_empty()) {
+        Some(t) => t.trim().to_string(),
+        None if kind == sources::SourceKind::Github => gh_cli_token().ok_or("No token here, and no GitHub CLI login to borrow")?,
+        None => return Err("Paste a token first".into()),
+    };
+    sources::test_token(&state.http, kind, host.trim(), &token).await.map_err(err)
 }
 
 #[tauri::command]
@@ -939,6 +955,7 @@ pub fn run() {
             export_to,
             open_url,
             set_update_count,
+            token_test,
             open_system_updates,
             second_screen,
             self_info,

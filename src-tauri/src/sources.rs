@@ -103,7 +103,22 @@ pub fn parse(input: &str) -> Result<Repo> {
 #[derive(Default, Clone)]
 pub struct Tokens {
     pub github: Option<String>,
+    /// gitlab.com only: a token is never sent to a different server.
     pub gitlab: Option<String>,
+    /// Self-hosted GitLab and Forgejo/Gitea hosts, by host name.
+    pub hosts: std::collections::BTreeMap<String, String>,
+}
+
+impl Tokens {
+    /// The token for this repository's host, if there is one.
+    pub fn for_repo(&self, repo: &Repo) -> Option<&str> {
+        let t = match (repo.kind, repo.host.as_str()) {
+            (SourceKind::Github, _) => self.github.as_deref(),
+            (SourceKind::Gitlab, "gitlab.com") => self.gitlab.as_deref().or(self.hosts.get("gitlab.com").map(|s| s.as_str())),
+            (_, host) => self.hosts.get(host).map(|s| s.as_str()),
+        };
+        t.filter(|t| !t.is_empty())
+    }
 }
 
 pub fn client() -> reqwest::Client {
@@ -116,9 +131,9 @@ pub fn client() -> reqwest::Client {
 
 pub async fn releases(http: &reqwest::Client, repo: &Repo, tokens: &Tokens) -> Result<Vec<Release>> {
     match repo.kind {
-        SourceKind::Github => github(http, repo, tokens.github.as_deref()).await,
-        SourceKind::Gitlab => gitlab(http, repo, tokens.gitlab.as_deref()).await,
-        SourceKind::Forgejo => forgejo(http, repo).await,
+        SourceKind::Github => github(http, repo, tokens.for_repo(repo)).await,
+        SourceKind::Gitlab => gitlab(http, repo, tokens.for_repo(repo)).await,
+        SourceKind::Forgejo => forgejo(http, repo, tokens.for_repo(repo)).await,
     }
 }
 
@@ -244,9 +259,12 @@ async fn gitlab(http: &reqwest::Client, repo: &Repo, token: Option<&str>) -> Res
         .collect())
 }
 
-async fn forgejo(http: &reqwest::Client, repo: &Repo) -> Result<Vec<Release>> {
+async fn forgejo(http: &reqwest::Client, repo: &Repo, token: Option<&str>) -> Result<Vec<Release>> {
     // Forgejo and Gitea answer GitHub-shaped JSON on /api/v1.
-    let req = http.get(format!("https://{}/api/v1/repos/{}/releases?limit=30", repo.host, repo.path));
+    let mut req = http.get(format!("https://{}/api/v1/repos/{}/releases?limit=30", repo.host, repo.path));
+    if let Some(t) = token {
+        req = req.header("Authorization", format!("token {t}"));
+    }
     let list: Vec<GhRelease> = get_json(req, &repo.host).await?;
     Ok(list
         .into_iter()
@@ -268,9 +286,56 @@ async fn forgejo(http: &reqwest::Client, repo: &Repo) -> Result<Vec<Release>> {
         .collect())
 }
 
+/// What a token can do right now, for Settings → Test.
+pub async fn test_token(http: &reqwest::Client, kind: SourceKind, host: &str, token: &str) -> Result<String> {
+    match kind {
+        SourceKind::Github => {
+            let v: serde_json::Value = get_json(
+                http.get("https://api.github.com/rate_limit").bearer_auth(token).header("Accept", "application/vnd.github+json"),
+                "GitHub",
+            )
+            .await?;
+            let core = &v["resources"]["core"];
+            let reset = core["reset"].as_u64().unwrap_or(0).saturating_sub(crate::store::now()) / 60;
+            if core["limit"].as_u64().unwrap_or(0) <= 60 {
+                bail!("GitHub didn't accept the token (still the anonymous limit of 60)");
+            }
+            Ok(format!(
+                "Works: {} of {} checks left this hour, resets in {} min",
+                core["remaining"], core["limit"], reset
+            ))
+        }
+        SourceKind::Gitlab => {
+            let v: serde_json::Value =
+                get_json(http.get(format!("https://{host}/api/v4/user")).header("PRIVATE-TOKEN", token), host).await?;
+            Ok(format!("Works: signed in to {host} as {}", v["username"].as_str().unwrap_or("?")))
+        }
+        SourceKind::Forgejo => {
+            let v: serde_json::Value = get_json(
+                http.get(format!("https://{host}/api/v1/user")).header("Authorization", format!("token {token}")),
+                host,
+            )
+            .await?;
+            Ok(format!("Works: signed in to {host} as {}", v["login"].as_str().unwrap_or("?")))
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn tokens_stay_on_their_host() {
+        let mut t = Tokens { github: Some("gh".into()), gitlab: Some("gl".into()), ..Default::default() };
+        t.hosts.insert("codeberg.org".into(), "cb".into());
+        let r = |u: &str| parse(u).unwrap();
+        assert_eq!(t.for_repo(&r("github.com/a/b")), Some("gh"));
+        assert_eq!(t.for_repo(&r("gitlab.com/a/b")), Some("gl"));
+        assert_eq!(t.for_repo(&r("https://gitlab.example.org/a/b")), None);
+        assert_eq!(t.for_repo(&r("codeberg.org/a/b")), Some("cb"));
+        assert_eq!(t.for_repo(&r("git.example.net/a/b")), None);
+    }
 
     #[test]
     fn parses_links() {

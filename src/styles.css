@@ -380,3 +380,6 @@ dialog::backdrop { background: rgba(10, 9, 5, 0.55); backdrop-filter: blur(2px);
   .title-block p { display: none; }
   .row { padding: 8px 12px; }
 }
+
+.token-row { display: flex; gap: 6px; align-items: center; margin-bottom: 6px; }
+.token-row .field { flex: 1; min-width: 0; }

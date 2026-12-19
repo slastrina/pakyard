@@ -13,6 +13,9 @@ pub struct AppOptions {
     pub asset_filter: Option<String>,
     /// Android package name, read from the APK on first install.
     pub android_package: Option<String>,
+    /// Watch releases and notify, but never download or install: for apps installed some
+    /// other way, CLI tools, or releases with nothing that installs here.
+    pub track_only: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -53,6 +56,8 @@ pub struct Workspace {
 pub struct Settings {
     pub github_token: Option<String>,
     pub gitlab_token: Option<String>,
+    /// Tokens for other hosts (self-hosted GitLab, Codeberg and other Forgejo/Gitea), by host.
+    pub host_tokens: std::collections::BTreeMap<String, String>,
     /// Hours between background update checks; 0 turns them off.
     pub check_every_hours: u32,
     pub notify: bool,
@@ -80,6 +85,7 @@ impl Default for Settings {
         Settings {
             github_token: None,
             gitlab_token: None,
+            host_tokens: Default::default(),
             check_every_hours: 6,
             notify: true,
             check_managers: true,
@@ -129,8 +135,16 @@ impl Store {
         std::fs::rename(tmp, &self.path)?;
         // The list Android's background check reads while Pakyard is closed.
         if cfg!(target_os = "android") {
+            let set = &self.data.settings;
+            let mut tokens = set.host_tokens.clone();
+            if let Some(t) = set.github_token.clone().filter(|t| !t.is_empty()) {
+                tokens.insert("github.com".into(), t);
+            }
+            if let Some(t) = set.gitlab_token.clone().filter(|t| !t.is_empty()) {
+                tokens.insert("gitlab.com".into(), t);
+            }
             let watch = serde_json::json!({
-                "githubToken": self.data.settings.github_token.clone().unwrap_or_default(),
+                "tokens": tokens,
                 "apps": self.data.apps.iter().map(|a| serde_json::json!({
                     "id": a.id, "name": a.name, "repo": a.repo,
                     "installed": a.installed_version.clone().unwrap_or_default(),

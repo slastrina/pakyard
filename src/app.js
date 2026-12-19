@@ -580,7 +580,7 @@ function renderUpdates() {
 /// package manager and project, then system updates last (they may ask for an admin password
 /// or want a restart). One at a time so package managers don't fight over their locks.
 async function updateEverything(apps, pending) {
-  const installable = state.snap.edition === "store" ? [] : apps.filter((a) => a.candidates.length);
+  const installable = state.snap.edition === "store" ? [] : apps.filter((a) => a.candidates.length && !a.options.trackOnly);
   const system = pending.filter((p) => p.m.system);
   const packages = pending.filter((p) => !p.m.system);
   const lines = [
@@ -649,12 +649,17 @@ function appRow(a) {
   let status = `${esc(a.repo.path)} · ${esc(hostLabel(a.repo))}${a.installedVersion ? "" : " · not installed"}`;
   if (a.lastError) status = `<span class="error-text">${esc(a.lastError)}</span>`;
   else if (!a.latest) status += " · no releases yet";
+  else if (a.options.trackOnly) status += ` · <span class="tag">track only</span>`;
   else if (!a.candidates.length) status += ` · <span class="error-text">no download for this device</span>`;
   let action;
   if (prog) {
     const pct = prog.total ? Math.round((prog.received / prog.total) * 100) : 0;
     action = `<div><div class="meta">${prog.stage === "download" ? `Downloading ${pct ? pct + "%" : ""}` : "Installing…"}</div>
       <div class="progress${prog.stage !== "download" || !pct ? " indeterminate" : ""}"><i style="width:${pct}%"></i></div></div>`;
+  } else if (a.options.trackOnly) {
+    action = a.latest && (!a.installedVersion || a.updateAvailable)
+      ? `<button class="btn small" data-app-mark="${esc(a.id)}" title="Record ${esc(a.latest.version)} as the version you have">Mark as updated</button>`
+      : "";
   } else if (a.candidates.length) {
     const store = state.snap.edition === "store";
     const label = store ? "Download" : !a.installedVersion ? "Install" : a.updateAvailable ? "Update" : "Reinstall";
@@ -675,6 +680,7 @@ function wireAppRows(root) {
   }
   for (const b of root.querySelectorAll("[data-app-install]")) b.onclick = () => installApp(b.dataset.appInstall);
   for (const b of root.querySelectorAll("[data-app-more]")) b.onclick = () => appDetails(b.dataset.appMore);
+  for (const b of root.querySelectorAll("[data-app-mark]")) b.onclick = () => markUpdated(b.dataset.appMark);
 }
 
 async function installApp(id, asset = null) {
@@ -708,6 +714,19 @@ async function installApp(id, asset = null) {
     toast(`${a.name}: ${e}`, true);
   }
   state.progress.delete(id);
+  renderNav();
+  rerender();
+}
+
+async function markUpdated(id) {
+  const a = state.snap.apps.find((x) => x.id === id);
+  if (!a?.latest) return;
+  try {
+    replaceApp(await invoke("app_edit", { edit: { id, installedVersion: a.latest.version } }));
+    toast(`${a.name} marked as ${a.latest.version}`);
+  } catch (e) {
+    toast(String(e), true);
+  }
   renderNav();
   rerender();
 }
@@ -751,7 +770,10 @@ function renderApps() {
         <label class="stack">Version you already have (optional)<input class="field" id="pv-installed" placeholder="leave blank if none"></label>
         <label class="stack">File filter (regular expression, optional)<input class="field" id="pv-filter" placeholder="e.g. arm64.*\\.dmg$" spellcheck="false"></label>
       </div>
-      <label class="check"><input type="checkbox" id="pv-pre"> Include pre-releases</label>
+      <div class="toolbar" style="margin:0;gap:18px">
+        <label class="check"><input type="checkbox" id="pv-pre"> Include pre-releases</label>
+        <label class="check"><input type="checkbox" id="pv-track" ${best ? "" : "checked"}> Track only: notify me, don't install</label>
+      </div>
       <div class="toolbar" style="margin:14px 0 0">
         <button class="btn primary" id="pv-add" ${p.alreadyTracked ? "disabled" : ""}>Track</button>
         <button class="btn" id="pv-add-install" ${p.alreadyTracked || !best ? "disabled" : ""}>Track and install</button>
@@ -812,7 +834,7 @@ function renderApps() {
             url: state.preview.url,
             name: $("#pv-name").value,
             installedVersion: $("#pv-installed").value || null,
-            options: { prereleases: $("#pv-pre").checked, assetFilter: $("#pv-filter").value || null, androidPackage: null },
+            options: { prereleases: $("#pv-pre").checked, assetFilter: $("#pv-filter").value || null, androidPackage: null, trackOnly: $("#pv-track").checked },
           },
         });
         replaceApp(app);
@@ -821,7 +843,7 @@ function renderApps() {
         renderNav();
         rerender();
         toast(`Tracking ${app.name}`);
-        if (andInstall) installApp(app.id);
+        if (andInstall && !app.options.trackOnly) installApp(app.id);
       } catch (err) {
         toast(String(err), true);
       }
@@ -843,6 +865,7 @@ async function appDetails(id) {
       <label>File filter (regular expression)<input class="field" id="d-filter" value="${esc(a.options.assetFilter || "")}" spellcheck="false"></label>
       ${isMobile() ? `<label>Android package<input class="field" id="d-pkg" value="${esc(a.options.androidPackage || "")}" placeholder="read from the APK on install"></label>` : ""}
       <label class="check"><input type="checkbox" id="d-pre" ${a.options.prereleases ? "checked" : ""}> Include pre-releases</label>
+      <label class="check"><input type="checkbox" id="d-track" ${a.options.trackOnly ? "checked" : ""}> Track only: notify me, don't install</label>
     </div>
     ${
       cands.length > 1
@@ -862,7 +885,7 @@ async function appDetails(id) {
       { label: "Stop tracking", value: "remove", kind: "ghost danger" },
       { label: "Open page", value: "open", kind: "ghost" },
       ...(a.installedPath && !isMobile() ? [{ label: "Show", value: "reveal", kind: "ghost" }] : []),
-      ...(cands.length ? [{ label: "Install selected", value: (d) => "install:" + ($('input[name="asset"]:checked', d)?.value || ""), kind: "" }] : []),
+      ...(cands.length && !a.options.trackOnly ? [{ label: "Install selected", value: (d) => "install:" + ($('input[name="asset"]:checked', d)?.value || ""), kind: "" }] : []),
       {
         label: "Save",
         kind: "primary",
@@ -873,6 +896,7 @@ async function appDetails(id) {
             prereleases: $("#d-pre", d).checked,
             assetFilter: $("#d-filter", d).value || null,
             androidPackage: $("#d-pkg", d)?.value || a.options.androidPackage || null,
+            trackOnly: $("#d-track", d).checked,
           },
         }),
       },
@@ -1092,9 +1116,16 @@ function renderSettings(soft) {
     </fieldset>
     <fieldset><legend>Access tokens</legend>
       <div class="set"><div>GitHub token<p>Optional. Raises GitHub's limit from 60 to 5,000 checks an hour and reaches private repositories. Without one, Pakyard uses your GitHub CLI (gh) login if you have one.</p></div>
-        <input class="field" type="password" id="s-gh" value="${esc(s.githubToken || "")}" placeholder="github_pat_…" autocomplete="off"></div>
-      <div class="set"><div>GitLab token<p>Optional, for private GitLab projects (read_api scope).</p></div>
-        <input class="field" type="password" id="s-gl" value="${esc(s.gitlabToken || "")}" placeholder="glpat-…" autocomplete="off"></div>
+        <div class="token-row"><input class="field" type="password" id="s-gh" value="${esc(s.githubToken || "")}" placeholder="github_pat_…" autocomplete="off"><button class="btn small" type="button" data-test="github|github.com|s-gh">Test</button></div></div>
+      <div class="set"><div>GitLab token<p>For gitlab.com (read_api scope). It's never sent to any other server.</p></div>
+        <div class="token-row"><input class="field" type="password" id="s-gl" value="${esc(s.gitlabToken || "")}" placeholder="glpat-…" autocomplete="off"><button class="btn small" type="button" data-test="gitlab|gitlab.com|s-gl">Test</button></div></div>
+      <div class="set"><div>Other hosts<p>Codeberg, other Forgejo or Gitea servers, and self-hosted GitLab: a token for each host, used only there.</p></div>
+        <div id="host-tokens">${Object.entries(s.hostTokens || {})
+          .map(
+            ([h, t], i) => `<div class="token-row" data-host-row><input class="field" data-host value="${esc(h)}" placeholder="codeberg.org" spellcheck="false" style="max-width:140px"><input class="field" type="password" data-token value="${esc(t)}" id="s-ht-${i}" autocomplete="off"><button class="btn small" type="button" data-test-host="s-ht-${i}">Test</button><button class="btn small ghost" type="button" data-del-host>✕</button></div>`
+          )
+          .join("")}<button class="btn small ghost" type="button" id="s-add-host">+ Add a host</button></div></div>
+      <p class="meta" id="token-result" style="margin:4px 0 0"></p>
     </fieldset>
     ${
       state.managers.length
@@ -1128,13 +1159,43 @@ function renderSettings(soft) {
     if ($("#s-selfcheck")) s.updateCheck = $("#s-selfcheck").checked;
     s.githubToken = $("#s-gh").value.trim() || null;
     s.gitlabToken = $("#s-gl").value.trim() || null;
+    s.hostTokens = Object.fromEntries(
+      [...f.querySelectorAll("[data-host-row]")]
+        .map((r) => [r.querySelector("[data-host]").value.trim().toLowerCase().replace(/^https?:\/\//, "").replace(/\/.*$/, ""), r.querySelector("[data-token]").value.trim()])
+        .filter(([h, t]) => h && t)
+    );
     s.theme = $("#s-theme").value;
     s.hiddenManagers = [...f.querySelectorAll("[data-mgr]")].filter((c) => !c.checked).map((c) => c.dataset.mgr);
     saveSettings();
     renderNav();
   };
   for (const el of f.querySelectorAll("select, input[type=checkbox]")) el.onchange = save;
-  for (const el of f.querySelectorAll("input[type=password]")) el.onchange = save;
+  for (const el of f.querySelectorAll("input[type=password], [data-host]")) el.onchange = save;
+  const result = $("#token-result");
+  const test = async (kind, host, inputId) => {
+    result.textContent = `Testing ${host}…`;
+    try {
+      result.textContent = await invoke("token_test", { kind, host, token: $("#" + inputId).value || null });
+    } catch (e) {
+      result.textContent = String(e);
+    }
+  };
+  for (const b of f.querySelectorAll("[data-test]")) {
+    const [kind, host, id] = b.dataset.test.split("|");
+    b.onclick = () => test(kind, host, id);
+  }
+  for (const b of f.querySelectorAll("[data-test-host]")) {
+    b.onclick = () => {
+      const host = b.closest("[data-host-row]").querySelector("[data-host]").value.trim();
+      if (!host) return (result.textContent = "Type the host first, like codeberg.org");
+      test(host.includes("gitlab") ? "gitlab" : "forgejo", host, b.dataset.testHost);
+    };
+  }
+  for (const b of f.querySelectorAll("[data-del-host]")) b.onclick = () => { b.closest("[data-host-row]").remove(); save(); };
+  $("#s-add-host").onclick = () => {
+    s.hostTokens = { ...(s.hostTokens || {}), "": "" };
+    renderSettings(false);
+  };
   $("#s-import").onclick = importFile;
   $("#s-kofi").onclick = () => invoke("open_url", { url: "https://ko-fi.com/slastrina" });
   $("#s-test-note").onclick = () => notifyTest();

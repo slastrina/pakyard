@@ -18,7 +18,14 @@ pub struct Progress {
     pub total: u64,
 }
 
-pub async fn download(app: &AppHandle, app_id: &str, http: &reqwest::Client, asset: &Asset, token: Option<&str>) -> Result<PathBuf> {
+pub async fn download(
+    app: &AppHandle,
+    app_id: &str,
+    http: &reqwest::Client,
+    asset: &Asset,
+    repo: &crate::sources::Repo,
+    token: Option<&str>,
+) -> Result<PathBuf> {
     let dir = app.path().app_cache_dir()?.join("downloads");
     tokio::fs::create_dir_all(&dir).await?;
     let safe: String = asset
@@ -29,10 +36,14 @@ pub async fn download(app: &AppHandle, app_id: &str, http: &reqwest::Client, ass
     let path = dir.join(safe);
 
     let mut req = http.get(&asset.url).timeout(std::time::Duration::from_secs(60 * 30));
-    // Tokens only go to the host that issued them.
+    // Tokens only go to the host that issued them (private release files).
     if let Some(t) = token.filter(|t| !t.is_empty()) {
-        if asset.url.starts_with("https://github.com/") || asset.url.starts_with("https://api.github.com/") {
-            req = req.bearer_auth(t);
+        let host = url::Url::parse(&asset.url).ok().and_then(|u| u.host_str().map(String::from)).unwrap_or_default();
+        match repo.kind {
+            crate::sources::SourceKind::Github if host == "github.com" || host == "api.github.com" => req = req.bearer_auth(t),
+            crate::sources::SourceKind::Gitlab if host == repo.host => req = req.header("PRIVATE-TOKEN", t),
+            crate::sources::SourceKind::Forgejo if host == repo.host => req = req.header("Authorization", format!("token {t}")),
+            _ => {}
         }
     }
     let resp = req.send().await.context("Couldn't start the download")?;
