@@ -3,7 +3,8 @@
   "identifier": "default",
   "description": "Pakyard's main window",
   "windows": [
-    "main"
+    "main",
+    "popover"
   ],
   "platforms": [
     "macOS",

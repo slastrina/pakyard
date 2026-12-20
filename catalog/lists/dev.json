@@ -1,0 +1,146 @@
+{
+  "schema": 1,
+  "id": "dev",
+  "name": "Developer tools",
+  "description": "Editors, terminals, containers and the tools around them.",
+  "icon": "code",
+  "apps": [
+    {
+      "id": "vscode",
+      "name": "Visual Studio Code",
+      "description": "Microsoft's code editor, with extensions for nearly every language.",
+      "homepage": "https://code.visualstudio.com",
+      "sources": {
+        "brew": "visual-studio-code",
+        "winget": "Microsoft.VisualStudioCode",
+        "flatpak": "com.visualstudio.code"
+      }
+    },
+    {
+      "id": "vscodium",
+      "name": "VSCodium",
+      "description": "VS Code built from the open-source code, without Microsoft's telemetry.",
+      "homepage": "https://vscodium.com",
+      "sources": {
+        "release": "VSCodium/vscodium",
+        "brew": "vscodium",
+        "winget": "VSCodium.VSCodium",
+        "flatpak": "com.vscodium.codium"
+      }
+    },
+    {
+      "id": "zed",
+      "name": "Zed",
+      "description": "A fast, collaborative code editor written in Rust.",
+      "homepage": "https://zed.dev",
+      "sources": {
+        "release": "zed-industries/zed",
+        "brew": "zed",
+        "winget": "ZedIndustries.Zed",
+        "flatpak": "dev.zed.Zed"
+      }
+    },
+    {
+      "id": "jetbrains-toolbox",
+      "name": "JetBrains Toolbox",
+      "description": "Install and update IntelliJ IDEA, PyCharm, WebStorm and the other JetBrains IDEs.",
+      "homepage": "https://www.jetbrains.com/toolbox-app/",
+      "sources": {
+        "brew": "jetbrains-toolbox",
+        "winget": "JetBrains.Toolbox"
+      }
+    },
+    {
+      "id": "android-studio",
+      "name": "Android Studio",
+      "description": "Google's IDE for building Android apps.",
+      "homepage": "https://developer.android.com/studio",
+      "sources": {
+        "brew": "android-studio",
+        "winget": "Google.AndroidStudio",
+        "flatpak": "com.google.AndroidStudio"
+      }
+    },
+    {
+      "id": "ghostty",
+      "name": "Ghostty",
+      "description": "A fast, native terminal emulator.",
+      "homepage": "https://ghostty.org",
+      "platforms": [
+        "macos",
+        "linux"
+      ],
+      "sources": {
+        "brew": "ghostty"
+      }
+    },
+    {
+      "id": "wezterm",
+      "name": "WezTerm",
+      "description": "A GPU-accelerated terminal and multiplexer, configured in Lua.",
+      "homepage": "https://wezterm.org",
+      "sources": {
+        "release": "wezterm/wezterm",
+        "brew": "wezterm",
+        "winget": "wez.wezterm",
+        "flatpak": "org.wezfurlong.wezterm"
+      }
+    },
+    {
+      "id": "docker-desktop",
+      "name": "Docker Desktop",
+      "description": "Build and run containers on your computer.",
+      "homepage": "https://www.docker.com/products/docker-desktop/",
+      "sources": {
+        "brew": "docker-desktop",
+        "winget": "Docker.DockerDesktop"
+      }
+    },
+    {
+      "id": "podman-desktop",
+      "name": "Podman Desktop",
+      "description": "Containers and Kubernetes without a daemon or a licence.",
+      "homepage": "https://podman-desktop.io",
+      "sources": {
+        "release": "podman-desktop/podman-desktop",
+        "brew": "podman-desktop",
+        "winget": "RedHat.Podman-Desktop",
+        "flatpak": "io.podman_desktop.PodmanDesktop"
+      }
+    },
+    {
+      "id": "bruno",
+      "name": "Bruno",
+      "description": "An open-source API client that keeps collections as plain files in your repo.",
+      "homepage": "https://www.usebruno.com",
+      "sources": {
+        "release": "usebruno/bruno",
+        "brew": "bruno",
+        "winget": "Bruno.Bruno",
+        "flatpak": "com.usebruno.Bruno"
+      }
+    },
+    {
+      "id": "dbeaver",
+      "name": "DBeaver Community",
+      "description": "A database tool for PostgreSQL, MySQL, SQLite and dozens more.",
+      "homepage": "https://dbeaver.io",
+      "sources": {
+        "release": "dbeaver/dbeaver",
+        "brew": "dbeaver-community",
+        "winget": "DBeaver.DBeaver.Community",
+        "flatpak": "io.dbeaver.DBeaverCommunity"
+      }
+    },
+    {
+      "id": "github-desktop",
+      "name": "GitHub Desktop",
+      "description": "Git with a friendly window: commit, branch and open pull requests.",
+      "homepage": "https://desktop.github.com",
+      "sources": {
+        "brew": "github",
+        "winget": "GitHub.GitHubDesktop"
+      }
+    }
+  ]
+}

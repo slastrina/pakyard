@@ -110,6 +110,25 @@ shell for `$PATH` once (4 s timeout) and adds the usual install locations.
   Shortcuts (`shortcuts.json`) are an app, a file/script, or a command line run with
   `$SHELL -lc '<command> "$@"'` (Windows `cmd /C`), optionally in a fixed folder.
 
+## Discover, the Launcher and the popover
+
+- `catalog/` holds the lists (`index.json` → `lists/*.json`, format in catalog/README.md);
+  `catalog/check.py --online` verifies every source, and CI runs it on pull requests.
+  `catalog.rs` fetches them (official from GitHub raw, plus owner/repo, https links or local
+  folders), caches each in `<data>/catalogs/` for a day, falls back to the copy bundled at build
+  time, drops unsafe entries, and resolves each app for this OS: platforms from its sources,
+  routes ranked native manager → release → others (a tap's cask after the release), with
+  `available` saying whether the manager is installed.
+- `catalog_status` works out what's installed: tracked releases, each referenced manager's
+  list, and (`launch.rs`) app bundles / Start menu shortcuts / .desktop entries by name.
+- Launcher items (settings.launcher) are a Discover app, a path, or a command (terminal or
+  background); `launcher_open` opens them for the window, the popover, the tray and `pls run`.
+- The popover (`popover.rs`, `src/popover.*`): a transparent always-on-top window under the
+  tray icon (vibrancy on macOS), sized to its content; left click toggles it, right click
+  shows the menu. Grid or list of launcher apps with `menu` on, when `tray_apps` is on.
+- Welcome (`showWelcome`): shown while settings.welcome < WELCOME, for new and upgrading users.
+- Missing package managers can be installed with one that exists (`BOOTSTRAP` in app.js).
+
 ## Data
 
 `<app data>/pakyard.json`: tracked apps (repo, options, installed version, last release),

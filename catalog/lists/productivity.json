@@ -1,0 +1,101 @@
+{
+  "schema": 1,
+  "id": "productivity",
+  "name": "Notes & productivity",
+  "description": "Notes, documents, email and research.",
+  "icon": "note",
+  "apps": [
+    {
+      "id": "obsidian",
+      "name": "Obsidian",
+      "description": "Notes in plain Markdown files, linked together.",
+      "homepage": "https://obsidian.md",
+      "sources": {
+        "release": "obsidianmd/obsidian-releases",
+        "brew": "obsidian",
+        "winget": "Obsidian.Obsidian",
+        "flatpak": "md.obsidian.Obsidian"
+      }
+    },
+    {
+      "id": "joplin",
+      "name": "Joplin",
+      "description": "Open-source notes and to-dos that sync wherever you like.",
+      "homepage": "https://joplinapp.org",
+      "sources": {
+        "release": "laurent22/joplin",
+        "brew": "joplin",
+        "winget": "Joplin.Joplin",
+        "flatpak": "net.cozic.joplin_desktop"
+      }
+    },
+    {
+      "id": "logseq",
+      "name": "Logseq",
+      "description": "An outliner for linked notes and journals, kept on your device.",
+      "homepage": "https://logseq.com",
+      "sources": {
+        "release": "logseq/logseq",
+        "brew": "logseq",
+        "winget": "Logseq.Logseq",
+        "flatpak": "com.logseq.Logseq"
+      }
+    },
+    {
+      "id": "appflowy",
+      "name": "AppFlowy",
+      "description": "An open-source workspace for docs, tasks and databases.",
+      "homepage": "https://appflowy.com",
+      "sources": {
+        "release": "AppFlowy-IO/AppFlowy",
+        "brew": "appflowy",
+        "flatpak": "io.appflowy.AppFlowy"
+      }
+    },
+    {
+      "id": "libreoffice",
+      "name": "LibreOffice",
+      "description": "Documents, spreadsheets and presentations.",
+      "homepage": "https://www.libreoffice.org",
+      "sources": {
+        "brew": "libreoffice",
+        "winget": "TheDocumentFoundation.LibreOffice",
+        "flatpak": "org.libreoffice.LibreOffice"
+      }
+    },
+    {
+      "id": "thunderbird",
+      "name": "Thunderbird",
+      "description": "Email, calendars and contacts.",
+      "homepage": "https://www.thunderbird.net",
+      "sources": {
+        "brew": "thunderbird",
+        "winget": "Mozilla.Thunderbird",
+        "flatpak": "org.mozilla.Thunderbird"
+      }
+    },
+    {
+      "id": "zotero",
+      "name": "Zotero",
+      "description": "Collect, organise and cite your research.",
+      "homepage": "https://www.zotero.org",
+      "sources": {
+        "brew": "zotero",
+        "winget": "DigitalScholar.Zotero",
+        "flatpak": "org.zotero.Zotero"
+      }
+    },
+    {
+      "id": "raycast",
+      "name": "Raycast",
+      "description": "A launcher for apps, commands and quick actions on the Mac.",
+      "homepage": "https://www.raycast.com",
+      "platforms": [
+        "macos"
+      ],
+      "sources": {
+        "brew": "raycast"
+      }
+    }
+  ]
+}

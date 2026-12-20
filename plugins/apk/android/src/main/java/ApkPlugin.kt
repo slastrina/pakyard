@@ -139,6 +139,37 @@ class ApkPlugin(private val activity: Activity) : Plugin(activity) {
     }
 
     @Command
+    fun canInstall(invoke: Invoke) {
+        val ok = Build.VERSION.SDK_INT < Build.VERSION_CODES.O || activity.packageManager.canRequestPackageInstalls()
+        val ret = JSObject()
+        ret.put("value", ok)
+        invoke.resolve(ret)
+    }
+
+    @Command
+    fun allowInstalls(invoke: Invoke) {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O && !activity.packageManager.canRequestPackageInstalls()) {
+            activity.startActivity(
+                Intent(Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES, Uri.parse("package:${activity.packageName}"))
+                    .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+            )
+        }
+        invoke.resolve()
+    }
+
+    @Command
+    fun launch(invoke: Invoke) {
+        val args = invoke.parseArgs(PackageArgs::class.java)
+        val intent = activity.packageManager.getLaunchIntentForPackage(args.packageName)
+        if (intent == null) {
+            invoke.reject("${args.packageName} isn't installed, or has nothing to open")
+            return
+        }
+        activity.startActivity(intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
+        invoke.resolve()
+    }
+
+    @Command
     fun archiveInfo(invoke: Invoke) {
         val args = invoke.parseArgs(PathArgs::class.java)
         val archive = activity.packageManager.getPackageArchiveInfo(args.path, 0)

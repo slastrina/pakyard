@@ -257,6 +257,7 @@ pub fn main(args: Vec<String>) -> i32 {
             "unbind" | "unalias" => unbind(&o),
             "shortcuts" | "binds" | "aliases" => shortcuts_list(&o),
             "managers" | "doctor" => managers_cmd(&o).await,
+            "discover" | "lists" | "browse" | "catalog" => discover(&o).await,
             "source" | "sources" | "repo" | "repos" | "repository" | "repositories" | "tap" | "taps" | "untap" | "bucket" | "buckets" | "remote" | "remotes" | "registry" | "registries" => {
                 source_cmd(&cmd, o).await
             }
@@ -334,6 +335,7 @@ fn help() {
         (c("pls source add <name> [url]"), "add one: user/repo, ppa:user/name, copr:user/project, flathub, @scope <url>…"),
         (c("pls source remove <name>"), "remove one"),
         (c("pls tap <user/repo> · pls untap"), "Homebrew taps (also: pls bucket for Scoop, pls remote for Flatpak)"),
+        (c("pls discover [list | words]"), "iokig's apps and the curated lists; pls install <app> installs one"),
         (c("pls managers"), "which package managers pls can use here"),
         (c("pls version · pls changelog [all | version]"), "this Pakyard, whether a newer one is out, and the release notes"),
         (c("pls open"), "open the Pakyard window"),
@@ -661,6 +663,9 @@ async fn install_one(o: &Opts, data: &Data, thing: &str) -> i32 {
         }
         if let Some(a) = find_app(data, thing) {
             return install_release(o, data, &a.repo.web_url()).await;
+        }
+        if let Some(code) = install_from_lists(o, data, thing).await {
+            return code;
         }
     }
     let ms = match pick_managers(o, data, false) {
@@ -1298,6 +1303,16 @@ fn shortcuts_list(o: &Opts) -> i32 {
 
 /// `pls run <name> [args…]`: a shortcut, then an app Pakyard installed, then any app or
 /// program by that name.
+/// Where an app called `name` is: the launcher's record first, then a search of the disk.
+fn launcher_path(name: &str) -> Option<PathBuf> {
+    let data = mcp::load();
+    let it = data.settings.launcher.iter().find(|it| it.name.eq_ignore_ascii_case(name) || it.names.iter().any(|n| n.eq_ignore_ascii_case(name)));
+    if let Some(p) = it.and_then(|it| it.path.clone()).map(PathBuf::from).filter(|p| p.exists()) {
+        return Some(p);
+    }
+    crate::launch::locate(&[name])
+}
+
 fn run(args: &[String]) -> i32 {
     let Some(name) = args.first() else {
         return shortcuts_list(&Opts::default());
@@ -1314,6 +1329,18 @@ fn run(args: &[String]) -> i32 {
         let kind = if p.ends_with(".app") { "app" } else { "file" };
         Some(Shortcut { name: name.clone(), target: p, kind: kind.into(), dir: None })
     });
+    // A command from the launcher (Add any app → a command).
+    if sc.is_none() {
+        let data = mcp::load();
+        if let Some(it) = data.settings.launcher.iter().find(|it| it.command.is_some() && it.name.eq_ignore_ascii_case(name)) {
+            let line = it.command.clone().unwrap_or_default();
+            let line = if extra.is_empty() { line } else { format!("{line} {}", extra.iter().map(|a| format!("'{}'", a.replace('\'', r"'\''"))).collect::<Vec<_>>().join(" ")) };
+            return match crate::launch::run_command(&line, it.dir.as_deref(), it.terminal, &it.name) {
+                Ok(()) => 0,
+                Err(e) => fail(e),
+            };
+        }
+    }
     let mut cmd = match sc {
         Some(sc) => shortcuts::command(&sc, extra),
         None => {
@@ -1331,6 +1358,12 @@ fn run(args: &[String]) -> i32 {
                     c.arg("--args").args(extra);
                 }
                 c
+            } else if let Some(p) = launcher_path(name) {
+                // An app in the launcher, or any installed app by name (Start menu, .desktop).
+                return match crate::launch::open(&p) {
+                    Ok(()) => 0,
+                    Err(e) => fail(e),
+                };
             } else {
                 return fail(format!("No shortcut, app or program called {name}. Make one with pls bind {name} <app | script | command>"));
             }
@@ -1374,6 +1407,140 @@ async fn managers_cmd(o: &Opts) -> i32 {
             .collect::<Vec<_>>(),
     );
     0
+}
+
+// ── Discover ────────────────────────────────────────────────────────────────────────
+
+async fn lists(data: &Data) -> Vec<crate::catalog::Catalog> {
+    crate::catalog::load(&sources::client(), data.settings.catalogs_official, &data.settings.catalogs, false).await
+}
+
+fn os_word(p: &str) -> &str {
+    match p {
+        "macos" => "macOS",
+        "windows" => "Windows",
+        "linux" => "Linux",
+        "android" => "Android",
+        "ios" => "iPhone",
+        x => x,
+    }
+}
+
+/// `pls discover`: the lists; `pls discover <list>`: its apps; `pls discover <words>`: a
+/// search of every list. Apps for other systems only with --all.
+async fn discover(o: &Opts) -> i32 {
+    let data = mcp::load();
+    let all_os = o.rest.iter().any(|a| a == "all") || o.yes;
+    let words: Vec<&String> = o.rest.iter().filter(|a| *a != "all").collect();
+    let cats = lists(&data).await;
+    if cats.is_empty() {
+        return fail("No app lists are turned on: see Settings → Discover in Pakyard");
+    }
+    let q = words.iter().map(|s| s.as_str()).collect::<Vec<_>>().join(" ").to_lowercase();
+    let list = cats.iter().flat_map(|c| c.lists.iter()).find(|l| !q.is_empty() && (l.id == q || l.name.to_lowercase() == q));
+    if o.json {
+        let v = match (q.is_empty(), list) {
+            (true, _) => serde_json::to_value(&cats).unwrap_or_default(),
+            (_, Some(l)) => serde_json::to_value(l).unwrap_or_default(),
+            _ => serde_json::to_value(cats.iter().flat_map(|c| c.lists.iter().flat_map(|l| l.apps.iter())).filter(|a| a.name.to_lowercase().contains(&q) || a.description.to_lowercase().contains(&q)).collect::<Vec<_>>()).unwrap_or_default(),
+        };
+        println!("{}", serde_json::to_string_pretty(&v).unwrap_or_default());
+        return 0;
+    }
+    if q.is_empty() {
+        for c in &cats {
+            println!("{} {}", bold(&c.name), dim(&if c.official { "Pakyard's lists".to_string() } else { c.url.clone() }));
+            if let Some(e) = &c.error {
+                say(format!("  {} {}", yellow("!"), dim(e)));
+            }
+            table(
+                &c.lists
+                    .iter()
+                    .map(|l| {
+                        let here = l.apps.iter().filter(|a| a.supported).count();
+                        vec![accent(&l.id), l.name.clone(), dim(&format!("{here} for this system{}", if here < l.apps.len() { format!(", {} in all", l.apps.len()) } else { String::new() }))]
+                    })
+                    .collect::<Vec<_>>(),
+            );
+        }
+        say(dim("See one with pls discover <list>, search with pls discover <words>, install with pls install <app>."));
+        return 0;
+    }
+    let apps: Vec<&crate::catalog::App> = match list {
+        Some(l) => l.apps.iter().collect(),
+        None => {
+            let mut seen = std::collections::HashSet::new();
+            cats.iter()
+                .flat_map(|c| c.lists.iter().flat_map(|l| l.apps.iter()))
+                .filter(|a| a.name.to_lowercase().contains(&q) || a.id.contains(&q) || a.description.to_lowercase().contains(&q))
+                .filter(|a| seen.insert(a.id.clone()))
+                .collect()
+        }
+    };
+    if let Some(l) = list {
+        println!("{}  {}", bold(&l.name), dim(&l.description));
+    }
+    let hidden = apps.iter().filter(|a| !a.supported).count();
+    let rows: Vec<Vec<String>> = apps
+        .iter()
+        .filter(|a| all_os || a.supported)
+        .map(|a| {
+            let how = a.routes.iter().find(|r| r.available && r.action == "install").or_else(|| a.routes.first());
+            vec![
+                if a.supported { accent(&a.id) } else { dim(&a.id) },
+                short(&a.description, 58),
+                dim(&match how {
+                    Some(r) if a.supported => r.label.clone(),
+                    _ => a.platforms.iter().map(|p| os_word(p)).collect::<Vec<_>>().join(", "),
+                }),
+            ]
+        })
+        .collect();
+    if rows.is_empty() {
+        say(format!("Nothing{} matches {}.", if all_os { "" } else { " for this system" }, bold(&q)));
+        return 1;
+    }
+    table(&rows);
+    if hidden > 0 && !all_os {
+        say(dim(&format!("{hidden} more for other systems: add all.")));
+    }
+    say(dim("Install one with pls install <app>."));
+    0
+}
+
+/// `pls install <name>` for an app in the lists: the best way to get it here, as Discover
+/// would. None when no list has it, so the package managers are searched instead.
+async fn install_from_lists(o: &Opts, data: &Data, thing: &str) -> Option<i32> {
+    let cats = lists(data).await;
+    let t = thing.to_lowercase();
+    let a = cats.iter().flat_map(|c| c.lists.iter().flat_map(|l| l.apps.iter())).find(|a| a.supported && (a.id == t || a.name.to_lowercase() == t))?;
+    let routes: Vec<&crate::catalog::Route> = a.routes.iter().filter(|r| r.available).collect();
+    let r = match routes.iter().find(|r| r.action == "install") {
+        Some(r) => *r,
+        None => {
+            let link = routes.first()?;
+            say(format!("{} {} comes from {}: {}", accent("›"), bold(&a.name), link.label, accent(link.url.as_deref().unwrap_or(""))));
+            if !o.dry_run && std::io::stdin().is_terminal() && ask("Open it?", true) {
+                let _ = tauri_plugin_opener::open_url(link.url.clone().unwrap_or_default(), None::<&str>);
+            }
+            return Some(0);
+        }
+    };
+    say(dim(&format!("{} is in Discover: installing with {}", a.name, r.label)));
+    if r.kind == "release" {
+        return Some(install_release(o, data, &format!("https://github.com/{}", r.id)).await);
+    }
+    let m = crate::catalog::manager_of(&r.kind).and_then(managers::get)?;
+    let pkg = Package {
+        kind: match r.kind.as_str() {
+            "brew" => Some("cask".into()),
+            "formula" => Some("formula".into()),
+            _ => None,
+        },
+        ..Package::new(r.id.clone(), None)
+    };
+    let ok = run_change(o, &format!("Installing {} with {}", a.name, r.label), m.install(&scope(o), &pkg)).await;
+    Some(if ok { 0 } else { 1 })
 }
 
 // ── Pakyard itself ──────────────────────────────────────────────────────────────────
@@ -1798,7 +1965,7 @@ fn open_window() -> i32 {
 }
 
 fn completions(o: &Opts) -> i32 {
-    const CMDS: &str = "install uninstall update outdated search list info track untrack run bind unbind shortcuts sources source tap untap managers open completions help version changelog thanks";
+    const CMDS: &str = "install uninstall update outdated search list info track untrack run bind unbind shortcuts sources source tap untap discover managers open completions help version changelog thanks";
     const MGRS: &str = "brew mas winget choco scoop apt dnf pacman flatpak snap npm pnpm yarn pip pipx poetry uv cargo gem softwareupdate windowsupdate msstore fwupd";
     let opts = format!("--with --dir --system --pre --dry-run --yes --json --cask --formula --dev {}", MGRS.split(' ').map(|m| format!("--{m}")).collect::<Vec<_>>().join(" "));
     let shell = o.rest.first().map(String::as_str).unwrap_or("");

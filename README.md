@@ -21,6 +21,37 @@ use**, system-wide or inside a project folder.
 | **Languages, globally** | npm, pnpm, pip, pipx, uv tools, Cargo, RubyGems |
 | **Languages, per project** | npm, pnpm, Yarn, pip (virtualenvs), Poetry, uv |
 
+## Discover, the Launcher and the menu bar
+
+<p align="center"><img src="docs/media/discover-dark.webp" width="900" alt="Pakyard's Discover page on the AI tools list: Claude, Claude Code, ChatGPT, Codex, Google Antigravity, Gemini CLI, Cursor, Kiro and Devin Desktop, each with the systems it runs on, whether it's installed and an Install or Open button"></p>
+
+**Discover** is a shelf of apps worth having, in lists: iokig's own apps, then curated
+**AI tools**, **developer tools**, **video**, **photo & design**, **audio & music**, **notes &
+productivity**, **utilities**, **browsers & chat**, **games & emulators** and **virtual machines
+& emulators**. Each app installs the best way for your system: a Homebrew cask on a Mac,
+winget on Windows, Flathub on Linux, its signed GitHub release, the Mac App Store, Google Play,
+or npm, pip and Cargo for command-line tools. Pakyard keeps it updated from then on. Apps for
+other systems are one switch away, greyed out.
+
+- **Anyone can add an app or a list** with a pull request: the lists are plain JSON in
+  [`catalog/`](catalog/README.md), checked by CI, and Pakyard fetches them once a day.
+- **Your own lists**: Settings → Discover takes another repository (`owner/repo`), a link to an
+  index.json, or a folder on your computer, in the same format. Good for a team's toolkit.
+- **A package manager you don't have yet?** Pakyard installs it for you with one you do:
+  `mas` and `pipx` through Homebrew, pnpm through npm, uv through pipx, and so on.
+
+<p align="center"><img src="docs/media/popover-dark.webp" width="300" alt="The menu bar popover: 151 updates waiting with Homebrew, RubyGems, pip and npm counts, a Review updates button, and a grid of app icons: Rattleboard, Tokenrunway, Slotload, Caffeinate Menubar, Visual Studio Code, Obsidian, Firefox, OBS Studio, Blender, Discord, Steam and Docker Desktop"> &nbsp; <img src="docs/media/launcher-dark.webp" width="560" alt="Pakyard's Launcher page: twelve apps with their icons, each with a Menu bar switch, and installed apps that could join below"></p>
+
+The **Launcher** keeps the apps you use, and commands you run often (`npm run deploy` in
+your project, in a terminal or quietly in the background). Click the menu bar or tray icon
+for a panel with what's waiting, **Review updates**, and the launcher apps you've chosen, as
+icons or a list. Type to find one; Enter opens it. Apps only show up there if you switch them
+on, one by one.
+
+**First run** (and once after upgrading) asks how you want Pakyard: light or dark, Discover on
+or off, apps in the menu bar, running at login, how often to check, notifications, and on
+Android, permission to install apps.
+
 ## `pls`: ask your computer nicely
 
 Pakyard comes with a command line. Turn it on in **Settings → Command line**, then ask:
@@ -57,6 +88,7 @@ installs it the native way, and Pakyard tracks it from then on.
 | `pls source add <name> [url]` | Add one: `user/repo`, `ppa:user/name`, `copr:user/project`, `flathub`, `@scope <url>`… |
 | `pls source remove <name>` | Remove one |
 | `pls tap <user/repo>` / `pls untap` | Homebrew taps (`pls bucket` for Scoop, `pls remote` for Flatpak) |
+| `pls discover [list \| words]` | Browse and search the Discover lists; `pls install <app>` installs one the best way |
 | `pls managers` | Which package managers pls can use here, and their versions |
 | `pls version` | This Pakyard's version, and whether a newer one is out |
 | `pls changelog [all \| version]` | Release notes: what's newer than yours, and your version's |
@@ -142,6 +174,10 @@ Pakyard tells you and lets you pick a different name, like `please`.
 - **Sources**: each manager's page has a tab for its Homebrew taps, APT repositories and
   PPAs, dnf repos and Copr projects, Flatpak remotes, Scoop buckets, winget and Chocolatey
   sources, npm registries, pip indexes and RubyGems sources: add and remove them there.
+- **Discover**: iokig's apps and curated lists (AI, developer, video, photo, audio, games,
+  virtual machines…) that install the best way for each system. Add your own lists.
+- **Launcher and menu bar panel**: your apps and commands, one click away; ⌘Q keeps Pakyard in
+  the menu bar.
 - **System updates** next to everything else: macOS Software Update, Windows Update,
   Microsoft Store apps and Linux firmware (fwupd).
 - **Menu bar / system tray** icon with the update count, **start at login**, background

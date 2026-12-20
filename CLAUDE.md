@@ -11,6 +11,8 @@ in `plugins/apk`. Read SPEC.md first.
   add a glyph colour in `src/app.js` (`GLYPHS`), and a parser test with real output.
 - `pls` CLI: `src-tauri/src/cli.rs` (commands), `shortcuts.rs` (`pls run`), entry in `main.rs`.
   Try it with `ln -s src-tauri/target/debug/pakyard /tmp/pls && /tmp/pls help`.
+- Discover lists: `catalog/` (README there); run `python3 catalog/check.py --online` after
+  editing, and add new list files to `BUNDLED` in `catalog.rs`.
 - Never name other apps in the same space in code or docs.
 - Releases: tag `vX.Y.Z` (bump `package.json`, `src-tauri/Cargo.toml`, `tauri.conf.json`).
   The Homebrew cask lives in slastrina/homebrew-tap and syncs from the release DMG.

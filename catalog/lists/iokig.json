@@ -1,0 +1,150 @@
+{
+  "schema": 1,
+  "id": "iokig",
+  "name": "From iokig",
+  "description": "Apps and games from iokig, the people who make Pakyard.",
+  "icon": "iokig",
+  "apps": [
+    {
+      "id": "pakyard",
+      "name": "Pakyard",
+      "description": "Every app and package on your computer kept up to date, and these lists. You're using it.",
+      "homepage": "https://iokig.com/pakyard",
+      "platforms": [
+        "macos",
+        "windows",
+        "linux",
+        "android"
+      ],
+      "sources": {
+        "release": "slastrina/pakyard",
+        "brew": "slastrina/tap/pakyard"
+      },
+      "launcher": false
+    },
+    {
+      "id": "rattleboard",
+      "name": "Rattleboard",
+      "description": "A split-flap message board in your menu bar or tray: clocks, countdowns, weather, news, and messages from your AI agents.",
+      "homepage": "https://iokig.com/rattleboard",
+      "sources": {
+        "release": "slastrina/rattleboard",
+        "brew": "slastrina/tap/rattleboard",
+        "appstore": "https://apps.apple.com/app/rattleboard/id6824192040",
+        "play": "com.iokig.rattleboard"
+      }
+    },
+    {
+      "id": "tokenrunway",
+      "name": "Tokenrunway",
+      "description": "How much AI runway is left: every AI subscription and API account's allowance, resets and forecasts in the menu bar.",
+      "homepage": "https://iokig.com/tokenrunway",
+      "sources": {
+        "release": "slastrina/tokenrunway",
+        "brew": "slastrina/tap/tokenrunway"
+      }
+    },
+    {
+      "id": "slotload",
+      "name": "Slotload",
+      "description": "Plug in a drive, card or disc and watch it go into a drive on screen, with its label and sounds.",
+      "homepage": "https://iokig.com/slotload",
+      "sources": {
+        "release": "slastrina/slotload",
+        "brew": "slastrina/tap/slotload"
+      }
+    },
+    {
+      "id": "third-eye",
+      "name": "Third Eye",
+      "description": "A local AI that can see your screen and use your Mac, and asks before anything risky.",
+      "homepage": "https://iokig.com/third-eye",
+      "platforms": [
+        "macos"
+      ],
+      "sources": {
+        "release": "slastrina/third-eye",
+        "brew": "slastrina/tap/third-eye"
+      }
+    },
+    {
+      "id": "caffeinate-menubar",
+      "name": "Caffeinate Menubar",
+      "description": "Keep your Mac awake from the menu bar: timed sessions, flags, or while an app runs.",
+      "homepage": "https://iokig.com/caffeinate",
+      "platforms": [
+        "macos"
+      ],
+      "sources": {
+        "release": "slastrina/caffeinate-menubar",
+        "brew": "slastrina/tap/caffeinatemenubar"
+      }
+    },
+    {
+      "id": "vector",
+      "name": "Vector",
+      "description": "A neon arcade puzzle about placing rings before they cross the line.",
+      "homepage": "https://iokig.com/vector",
+      "sources": {
+        "appstore": "https://apps.apple.com/app/vector-neon-arcade/id6775103409",
+        "play": "com.iokig.vector"
+      }
+    },
+    {
+      "id": "numbermatch",
+      "name": "Number Match: Sweet Tens",
+      "description": "Clear candy tiles that match or add to ten, with a fresh daily board for everyone.",
+      "homepage": "https://iokig.com/numbermatch",
+      "sources": {
+        "appstore": "https://apps.apple.com/us/app/number-match-sweet-tens/id6783326581",
+        "play": "com.iokig.numbermatch"
+      }
+    },
+    {
+      "id": "newswipe",
+      "name": "newswipe",
+      "description": "Your news and podcasts as a swipe deck: pick your sources, swipe to save, read or listen.",
+      "homepage": "https://iokig.com/newswipe",
+      "sources": {
+        "appstore": "https://apps.apple.com/app/newswipe-news-and-podcasts/id6780131198",
+        "play": "com.iokig.newswipe"
+      }
+    },
+    {
+      "id": "header-injector",
+      "name": "Header Injector",
+      "description": "A Chrome extension that adds, changes or removes HTTP headers on the sites you choose.",
+      "homepage": "https://iokig.com/header-injector",
+      "sources": {
+        "chrome": "lmenpgenoahfecdigodcalifmnmdlffo"
+      }
+    },
+    {
+      "id": "page-snap",
+      "name": "Page Snap",
+      "description": "Full-page, viewport, element and multi-device screenshots from Chrome.",
+      "homepage": "https://iokig.com/page-snap",
+      "sources": {
+        "chrome": "nhpiphipkjcalamibabmngaghfcjhbch"
+      }
+    },
+    {
+      "id": "text-highlighter",
+      "name": "Text Highlighter",
+      "description": "Highlight words and patterns in any JetBrains IDE, with colours you choose.",
+      "homepage": "https://iokig.com/text-highlighter",
+      "sources": {
+        "web": "https://plugins.jetbrains.com/plugin/28840-text-highlighter"
+      }
+    },
+    {
+      "id": "umd-usb-bridge",
+      "name": "UMD-USB Bridge",
+      "description": "Play the UMDs you own in PPSSPP, streamed from the disc in your PSP over USB.",
+      "homepage": "https://iokig.com/umd-usb-bridge",
+      "sources": {
+        "web": "https://iokig.com/umd-usb-bridge"
+      }
+    }
+  ]
+}

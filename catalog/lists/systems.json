@@ -1,0 +1,185 @@
+{
+  "schema": 1,
+  "id": "systems",
+  "name": "Virtual machines & emulators",
+  "description": "Run other operating systems: virtual machines, Windows apps on Mac and Linux, iOS-style Android, and classic Mac and PC emulators.",
+  "icon": "computer",
+  "apps": [
+    {
+      "id": "utm",
+      "name": "UTM",
+      "description": "Virtual machines on the Mac: Windows, Linux and more, fast on Apple Silicon.",
+      "homepage": "https://mac.getutm.app",
+      "platforms": [
+        "macos"
+      ],
+      "sources": {
+        "release": "utmapp/UTM",
+        "brew": "utm"
+      }
+    },
+    {
+      "id": "vmware",
+      "name": "VMware Fusion & Workstation",
+      "description": "VMware's desktop hypervisors, free for personal use: Fusion on Mac, Workstation on Windows and Linux.",
+      "homepage": "https://www.vmware.com/products/desktop-hypervisor/workstation-and-fusion",
+      "platforms": [
+        "macos",
+        "windows",
+        "linux"
+      ],
+      "sources": {
+        "web": "https://www.vmware.com/products/desktop-hypervisor/workstation-and-fusion"
+      }
+    },
+    {
+      "id": "parallels",
+      "name": "Parallels Desktop",
+      "description": "Run Windows and Linux beside your Mac apps.",
+      "homepage": "https://www.parallels.com",
+      "platforms": [
+        "macos"
+      ],
+      "sources": {
+        "brew": "parallels"
+      }
+    },
+    {
+      "id": "virtualbox",
+      "name": "VirtualBox",
+      "description": "Oracle's free, cross-platform virtual machines.",
+      "homepage": "https://www.virtualbox.org",
+      "sources": {
+        "brew": "virtualbox",
+        "winget": "Oracle.VirtualBox"
+      }
+    },
+    {
+      "id": "gnome-boxes",
+      "name": "GNOME Boxes",
+      "description": "Simple virtual machines for the Linux desktop.",
+      "homepage": "https://apps.gnome.org/Boxes/",
+      "sources": {
+        "flatpak": "org.gnome.Boxes"
+      }
+    },
+    {
+      "id": "virt-manager",
+      "name": "Virtual Machine Manager",
+      "description": "Manage KVM and QEMU virtual machines with libvirt.",
+      "homepage": "https://virt-manager.org",
+      "sources": {
+        "flatpak": "org.virt_manager.virt-manager"
+      }
+    },
+    {
+      "id": "qemu",
+      "name": "QEMU",
+      "description": "The machine emulator and virtualiser underneath many of these.",
+      "homepage": "https://www.qemu.org",
+      "sources": {
+        "formula": "qemu",
+        "winget": "SoftwareFreedomConservancy.QEMU"
+      }
+    },
+    {
+      "id": "crossover",
+      "name": "CrossOver",
+      "description": "Run Windows apps and games on Mac and Linux without a Windows licence.",
+      "homepage": "https://www.codeweavers.com/crossover",
+      "sources": {
+        "brew": "crossover"
+      }
+    },
+    {
+      "id": "bottles",
+      "name": "Bottles",
+      "description": "Run Windows software on Linux in tidy, separate environments.",
+      "homepage": "https://usebottles.com",
+      "sources": {
+        "flatpak": "com.usebottles.bottles"
+      }
+    },
+    {
+      "id": "xcode",
+      "name": "Xcode",
+      "description": "Apple's developer tools, with the iOS, iPadOS, watchOS and visionOS simulators.",
+      "homepage": "https://developer.apple.com/xcode/",
+      "platforms": [
+        "macos"
+      ],
+      "sources": {
+        "mas": "497799835"
+      }
+    },
+    {
+      "id": "idroid",
+      "name": "iDroid",
+      "description": "Open an app and you're in iOS: an iPhone-style experience on Android.",
+      "homepage": "https://idroid.run",
+      "platforms": [
+        "android"
+      ],
+      "sources": {
+        "release": "tiann/iDroid"
+      }
+    },
+    {
+      "id": "ptolemy",
+      "name": "Ptolemy",
+      "description": "A PowerPC Mac emulator for Apple Silicon: Mac OS 9 and early Mac OS X, with 3D on the GPU.",
+      "homepage": "https://github.com/dadanobel/ptolemy",
+      "platforms": [
+        "macos"
+      ],
+      "sources": {
+        "release": "dadanobel/ptolemy"
+      }
+    },
+    {
+      "id": "mini-vmac",
+      "name": "Mini vMac",
+      "description": "An early Macintosh (Mac Plus to Mac II) emulator.",
+      "homepage": "https://www.gryphel.com/c/minivmac/",
+      "platforms": [
+        "macos"
+      ],
+      "sources": {
+        "brew": "mini-vmac"
+      }
+    },
+    {
+      "id": "infinite-mac",
+      "name": "Infinite Mac",
+      "description": "Classic Mac OS, from System 1 to Mac OS X, running in your browser.",
+      "homepage": "https://infinitemac.org",
+      "sources": {
+        "web": "https://infinitemac.org"
+      }
+    },
+    {
+      "id": "86box",
+      "name": "86Box",
+      "description": "An emulator for vintage IBM PC compatibles, from the 8088 to the Pentium II.",
+      "homepage": "https://86box.net",
+      "sources": {
+        "release": "86Box/86Box",
+        "brew": "86box",
+        "winget": "86Box.86Box",
+        "flatpak": "net._86box._86Box"
+      }
+    },
+    {
+      "id": "dosbox-staging",
+      "name": "DOSBox Staging",
+      "description": "A modern DOSBox for running DOS games and software.",
+      "homepage": "https://www.dosbox-staging.org",
+      "sources": {
+        "release": "dosbox-staging/dosbox-staging",
+        "formula": "dosbox-staging",
+        "winget": "DOSBoxStaging.DOSBoxStaging",
+        "flatpak": "io.github.dosbox-staging"
+      }
+    }
+  ]
+}

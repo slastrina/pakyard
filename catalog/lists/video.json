@@ -1,0 +1,121 @@
+{
+  "schema": 1,
+  "id": "video",
+  "name": "Video",
+  "description": "Record, edit, convert and watch.",
+  "icon": "video",
+  "apps": [
+    {
+      "id": "obs",
+      "name": "OBS Studio",
+      "description": "Record and live-stream your screen, camera and audio.",
+      "homepage": "https://obsproject.com",
+      "sources": {
+        "release": "obsproject/obs-studio",
+        "brew": "obs",
+        "winget": "OBSProject.OBSStudio",
+        "flatpak": "com.obsproject.Studio"
+      }
+    },
+    {
+      "id": "davinci-resolve",
+      "name": "DaVinci Resolve",
+      "description": "Professional editing, colour, effects and audio, free.",
+      "homepage": "https://www.blackmagicdesign.com/products/davinciresolve",
+      "sources": {
+        "web": "https://www.blackmagicdesign.com/products/davinciresolve"
+      }
+    },
+    {
+      "id": "artcraft",
+      "name": "ArtCraft",
+      "description": "An open-source crafting engine for artists, designers and filmmakers: images, video and 3D scenes with AI, under your control.",
+      "homepage": "https://github.com/storytold/artcraft",
+      "sources": {
+        "release": "storytold/artcraft",
+        "brew": "artcraft"
+      }
+    },
+    {
+      "id": "kdenlive",
+      "name": "Kdenlive",
+      "description": "A full-featured open-source video editor.",
+      "homepage": "https://kdenlive.org",
+      "sources": {
+        "brew": "kdenlive",
+        "winget": "KDE.Kdenlive",
+        "flatpak": "org.kde.kdenlive"
+      }
+    },
+    {
+      "id": "shotcut",
+      "name": "Shotcut",
+      "description": "A free, cross-platform video editor.",
+      "homepage": "https://shotcut.org",
+      "sources": {
+        "release": "mltframework/shotcut",
+        "brew": "shotcut",
+        "winget": "Meltytech.Shotcut",
+        "flatpak": "org.shotcut.Shotcut"
+      }
+    },
+    {
+      "id": "openshot",
+      "name": "OpenShot",
+      "description": "A simple video editor for quick cuts and titles.",
+      "homepage": "https://www.openshot.org",
+      "sources": {
+        "brew": "openshot-video-editor",
+        "winget": "OpenShot.OpenShot",
+        "flatpak": "org.openshot.OpenShot"
+      }
+    },
+    {
+      "id": "losslesscut",
+      "name": "LosslessCut",
+      "description": "Trim and join video and audio without re-encoding.",
+      "homepage": "https://github.com/mifi/lossless-cut",
+      "sources": {
+        "release": "mifi/lossless-cut",
+        "brew": "losslesscut",
+        "flatpak": "no.mifi.losslesscut"
+      }
+    },
+    {
+      "id": "handbrake",
+      "name": "HandBrake",
+      "description": "Convert video to the formats your devices play.",
+      "homepage": "https://handbrake.fr",
+      "sources": {
+        "release": "HandBrake/HandBrake",
+        "brew": "handbrake-app",
+        "winget": "HandBrake.HandBrake",
+        "flatpak": "fr.handbrake.ghb"
+      }
+    },
+    {
+      "id": "vlc",
+      "name": "VLC",
+      "description": "Plays nearly every video and audio file, and streams.",
+      "homepage": "https://www.videolan.org/vlc/",
+      "sources": {
+        "brew": "vlc",
+        "winget": "VideoLAN.VLC",
+        "flatpak": "org.videolan.VLC"
+      }
+    },
+    {
+      "id": "iina",
+      "name": "IINA",
+      "description": "A modern video player for macOS.",
+      "homepage": "https://iina.io",
+      "platforms": [
+        "macos"
+      ],
+      "sources": {
+        "release": "iina/iina",
+        "brew": "iina"
+      }
+    }
+  ]
+}

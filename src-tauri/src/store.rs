@@ -78,6 +78,42 @@ pub struct Settings {
     pub launch_at_login: bool,
     /// Show the menu bar / tray icon, and keep running there when the window closes.
     pub tray: bool,
+    /// Discover shows Pakyard's own app lists (iokig's apps and the curated lists).
+    pub catalogs_official: bool,
+    /// More app lists: owner/repo, an https:// link to an index.json, or a folder here.
+    pub catalogs: Vec<String>,
+    /// Discover also shows apps for other systems, greyed out.
+    pub discover_all: bool,
+    /// The launcher: apps to open from Pakyard, and from the menu bar when `menu` is on.
+    pub launcher: Vec<LaunchItem>,
+    /// The menu bar / tray menu lists launcher apps (each one still opts in).
+    pub tray_apps: bool,
+    /// How the popover shows them: "grid" (icons) or "list" (rows that scroll).
+    pub tray_layout: String,
+    /// The welcome screens seen, by version: shown again when they gain something new.
+    pub welcome: u32,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase", default)]
+pub struct LaunchItem {
+    /// A Discover app ("<catalog>/<list>/<app>") or a tracked app ("app:<id>").
+    pub key: String,
+    pub name: String,
+    /// Where it was last found, to open it quickly.
+    pub path: Option<String>,
+    /// Other names to look for it by.
+    pub names: Vec<String>,
+    /// Android: the package to open.
+    pub package: Option<String>,
+    /// Listed in the menu bar / tray menu.
+    pub menu: bool,
+    /// A command line to run instead of an app.
+    pub command: Option<String>,
+    /// The folder a command runs in.
+    pub dir: Option<String>,
+    /// Run the command in a terminal window (otherwise quietly in the background).
+    pub terminal: bool,
 }
 
 impl Default for Settings {
@@ -99,6 +135,13 @@ impl Default for Settings {
             update_url: String::new(),
             launch_at_login: false,
             tray: true,
+            catalogs_official: true,
+            catalogs: vec![],
+            discover_all: false,
+            launcher: vec![],
+            tray_apps: false,
+            tray_layout: "grid".into(),
+            welcome: 0,
         }
     }
 }

@@ -1,0 +1,115 @@
+{
+  "schema": 1,
+  "id": "games",
+  "name": "Games & emulators",
+  "description": "Launchers for your game libraries, and emulators for the consoles you own.",
+  "icon": "game",
+  "apps": [
+    {
+      "id": "steam",
+      "name": "Steam",
+      "description": "Valve's game store and launcher.",
+      "homepage": "https://store.steampowered.com",
+      "sources": {
+        "brew": "steam",
+        "winget": "Valve.Steam",
+        "flatpak": "com.valvesoftware.Steam"
+      }
+    },
+    {
+      "id": "heroic",
+      "name": "Heroic Games Launcher",
+      "description": "Play your Epic, GOG and Amazon games.",
+      "homepage": "https://heroicgameslauncher.com",
+      "sources": {
+        "release": "Heroic-Games-Launcher/HeroicGamesLauncher",
+        "brew": "heroic",
+        "winget": "HeroicGamesLauncher.HeroicGamesLauncher",
+        "flatpak": "com.heroicgameslauncher.hgl"
+      }
+    },
+    {
+      "id": "prismlauncher",
+      "name": "Prism Launcher",
+      "description": "Manage many Minecraft instances and mods.",
+      "homepage": "https://prismlauncher.org",
+      "sources": {
+        "release": "PrismLauncher/PrismLauncher",
+        "brew": "prismlauncher",
+        "winget": "PrismLauncher.PrismLauncher",
+        "flatpak": "org.prismlauncher.PrismLauncher"
+      }
+    },
+    {
+      "id": "retroarch",
+      "name": "RetroArch",
+      "description": "A front end for many emulators, with one set of controls.",
+      "homepage": "https://www.retroarch.com",
+      "sources": {
+        "brew": "retroarch",
+        "winget": "Libretro.RetroArch",
+        "flatpak": "org.libretro.RetroArch"
+      }
+    },
+    {
+      "id": "ppsspp",
+      "name": "PPSSPP",
+      "description": "A PSP emulator.",
+      "homepage": "https://www.ppsspp.org",
+      "platforms": [
+        "macos",
+        "windows",
+        "linux",
+        "android"
+      ],
+      "sources": {
+        "brew": "ppsspp-emulator",
+        "winget": "PPSSPPTeam.PPSSPP",
+        "flatpak": "org.ppsspp.PPSSPP",
+        "play": "org.ppsspp.ppsspp"
+      }
+    },
+    {
+      "id": "dolphin",
+      "name": "Dolphin",
+      "description": "A GameCube and Wii emulator.",
+      "homepage": "https://dolphin-emu.org",
+      "platforms": [
+        "macos",
+        "windows",
+        "linux",
+        "android"
+      ],
+      "sources": {
+        "brew": "dolphin",
+        "winget": "DolphinEmulator.Dolphin",
+        "flatpak": "org.DolphinEmu.dolphin-emu",
+        "play": "org.dolphinemu.dolphinemu"
+      }
+    },
+    {
+      "id": "pcsx2",
+      "name": "PCSX2",
+      "description": "A PlayStation 2 emulator.",
+      "homepage": "https://pcsx2.net",
+      "sources": {
+        "release": "PCSX2/pcsx2",
+        "brew": "pcsx2",
+        "winget": "PCSX2Team.PCSX2",
+        "flatpak": "net.pcsx2.PCSX2"
+      }
+    },
+    {
+      "id": "lutris",
+      "name": "Lutris",
+      "description": "Install and run games on Linux from every store.",
+      "homepage": "https://lutris.net",
+      "platforms": [
+        "linux"
+      ],
+      "sources": {
+        "flatpak": "net.lutris.Lutris"
+      }
+    }
+  ]
+}

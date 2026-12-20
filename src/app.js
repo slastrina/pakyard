@@ -292,6 +292,8 @@ function same(a, b) {
   return a.kind === b.kind && (a.id || null) === (b.id || null) && (a.ws || null) === (b.ws || null);
 }
 
+const discoverOn = () => state.snap.settings.catalogsOfficial || state.snap.settings.catalogs.length > 0;
+
 function renderNav() {
   if (!state.snap) return;
   const v = state.view;
@@ -300,9 +302,11 @@ function renderNav() {
   let total = appUpdates;
   for (const m of visibleManagers()) total += cached(m.id, null, "outdated")?.data?.length || 0;
 
-  if (total !== state.lastCount) {
-    state.lastCount = total;
-    invoke("set_update_count", { count: total }).catch(() => {});
+  const parts = [["apps", appUpdates], ...visibleManagers().map((m) => [m.id, cached(m.id, null, "outdated")?.data?.length || 0])].filter(([, n]) => n > 0);
+  const sig = `${total}|${JSON.stringify(parts)}`;
+  if (sig !== state.lastCount) {
+    state.lastCount = sig;
+    invoke("set_update_count", { count: total, parts }).catch(() => {});
   }
   feedSecondScreen(apps);
   const icon = (path) => `<svg viewBox="0 0 20 20" aria-hidden="true">${path}</svg>`;
@@ -320,6 +324,24 @@ function renderNav() {
       icon: icon('<path d="M3.5 6.5 10 3l6.5 3.5v7L10 17l-6.5-3.5v-7Zm0 0L10 10m0 0 6.5-3.5M10 10v7" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linejoin="round"/>'),
       badge: appUpdates ? `<span class="badge">${appUpdates}</span>` : apps.length ? `<span class="badge quiet">${apps.length}</span>` : "",
       active: v.kind === "apps",
+    })}
+    ${
+      discoverOn()
+        ? navItem({
+            view: { kind: "discover" },
+            label: "Discover",
+            icon: icon('<path d="M10 2.8a7.2 7.2 0 1 0 0 14.4 7.2 7.2 0 0 0 0-14.4Zm2.9 4.3-1.6 4.2-4.2 1.6 1.6-4.2 4.2-1.6Z" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linejoin="round"/>'),
+            badge: "",
+            active: v.kind === "discover",
+          })
+        : ""
+    }
+    ${navItem({
+      view: { kind: "launcher" },
+      label: "Launcher",
+      icon: icon('<rect x="3" y="3" width="5.5" height="5.5" rx="1.6" fill="none" stroke="currentColor" stroke-width="1.4"/><rect x="11.5" y="3" width="5.5" height="5.5" rx="1.6" fill="none" stroke="currentColor" stroke-width="1.4"/><rect x="3" y="11.5" width="5.5" height="5.5" rx="1.6" fill="none" stroke="currentColor" stroke-width="1.4"/><rect x="11.5" y="11.5" width="5.5" height="5.5" rx="1.6" fill="none" stroke="currentColor" stroke-width="1.4"/>'),
+      badge: state.snap.settings.launcher.length ? `<span class="badge quiet">${state.snap.settings.launcher.length}</span>` : "",
+      active: v.kind === "launcher",
     })}
   </div>`;
 
@@ -488,6 +510,8 @@ function render(soft = false) {
   else if (v.kind === "manager") renderManager();
   else if (v.kind === "missing") renderMissing();
   else if (v.kind === "settings") renderSettings(soft);
+  else if (v.kind === "discover") renderDiscover();
+  else if (v.kind === "launcher") renderLauncher();
   for (const [id, val] of typed) {
     const el = document.getElementById(id);
     if (!el) continue;
@@ -1120,13 +1144,58 @@ function invalidateSources(id, dir) {
   rerender();
 }
 
+// Package managers Pakyard can install for you, with one you already have:
+// [the manager to use, its package, Homebrew kind].
+const BOOTSTRAP = {
+  mas: [["brew", "mas", "formula"]],
+  pipx: [["brew", "pipx", "formula"], ["apt", "pipx"], ["dnf", "pipx"], ["scoop", "pipx"], ["pip", "pipx"]],
+  uv: [["brew", "uv", "formula"], ["winget", "astral-sh.uv"], ["scoop", "uv"], ["pipx", "uv"], ["pip", "uv"]],
+  poetry: [["pipx", "poetry"], ["brew", "poetry", "formula"]],
+  pnpm: [["brew", "pnpm", "formula"], ["winget", "pnpm.pnpm"], ["npm", "pnpm"]],
+  yarn: [["brew", "yarn", "formula"], ["npm", "yarn"]],
+  npm: [["brew", "node", "formula"], ["winget", "OpenJS.NodeJS.LTS"], ["dnf", "nodejs"], ["apt", "npm"]],
+  pip: [["brew", "python", "formula"], ["winget", "Python.Python.3.13"], ["apt", "python3-pip"], ["dnf", "python3-pip"]],
+  cargo: [["brew", "rustup", "formula"], ["winget", "Rustlang.Rustup"]],
+  gem: [["brew", "ruby", "formula"], ["winget", "RubyInstallerTeam.Ruby.3.4"]],
+  flatpak: [["apt", "flatpak"], ["dnf", "flatpak"], ["pacman", "flatpak"]],
+  snap: [["apt", "snapd"], ["dnf", "snapd"]],
+  fwupd: [["apt", "fwupd"], ["dnf", "fwupd"]],
+  scoop: [],
+};
+
+/// The way to install manager `id` here, if Pakyard has one: { via, pkg }.
+function bootstrapFor(id) {
+  for (const [via, pid, kind] of BOOTSTRAP[id] || []) {
+    const m = mgrMeta(via);
+    if (m?.available) return { via: m, pkg: { id: pid, name: pid, version: null, latest: null, description: null, kind: kind || null } };
+  }
+  return null;
+}
+
+async function installManager(id) {
+  const target = mgrMeta(id);
+  const b = bootstrapFor(id);
+  if (!b) return invoke("open_url", { url: target.homepage });
+  await runTask({ manager: b.via.id, dir: null, action: "install", pkg: b.pkg, title: `Installing ${target.name} with ${b.via.name}` });
+  state.managers = await invoke("managers_detect");
+  renderNav();
+  if (mgrMeta(id)?.available) {
+    toast(`${target.name} is ready`);
+    go({ kind: "manager", id, tab: "installed" });
+  } else render();
+  refreshHave();
+}
+
 function renderMissing() {
   const m = mgrMeta(state.view.id);
+  const b = bootstrapFor(m.id);
   header(`${glyph(m.id)} ${esc(m.name)}`, "Not installed on this computer");
   $("#content").innerHTML = `<div class="empty"><h3>${esc(m.name)} isn't installed</h3>
-    <p>${esc(m.blurb)}. Pakyard looks for <code>${esc(m.program)}</code> on your PATH; install it and it shows up here.</p>
-    <button class="btn primary" id="get">Get ${esc(m.name)}</button>
+    <p>${esc(m.blurb)}. ${b ? `Pakyard can install it for you with ${esc(b.via.name)} (<code>${esc(b.pkg.id)}</code>), or you` : "Pakyard looks for <code>" + esc(m.program) + "</code> on your PATH;"} ${b ? "can get it yourself." : "install it and it shows up here."}</p>
+    ${b ? `<button class="btn primary" id="boot" ${busy(b.via.id, null, b.pkg.id) ? "disabled" : ""}>${busy(b.via.id, null, b.pkg.id) ? spinner : `Install with ${esc(b.via.name)}`}</button>` : ""}
+    <button class="btn ${b ? "" : "primary"}" id="get">${b ? "Website" : `Get ${esc(m.name)}`}</button>
     <button class="btn ghost" id="hide">Hide from the list</button></div>`;
+  $("#boot")?.addEventListener("click", () => installManager(m.id));
   $("#get").onclick = () => invoke("open_url", { url: m.homepage });
   $("#hide").onclick = async () => {
     state.snap.settings.hiddenManagers.push(m.id);
@@ -1222,6 +1291,19 @@ function renderSettings(soft) {
         <label class="check"><input type="checkbox" id="s-tray" ${s.tray ? "checked" : ""}> Show the icon</label></div>
     </fieldset>`
     }
+    <fieldset><legend>Discover and the launcher</legend>
+      <div class="set"><div>Pakyard's app lists<p>iokig's apps and the curated lists (developer tools, video, photo and more) from <a href="#" data-href="https://github.com/slastrina/pakyard/tree/main/catalog">Pakyard's repository</a>, refreshed daily. Anyone can suggest an app with a pull request.</p></div>
+        <label class="check"><input type="checkbox" id="s-cat" ${s.catalogsOfficial ? "checked" : ""}> Show them</label></div>
+      <div class="set"><div>Your own lists<p>A repository (owner/repo with a <code>catalog/index.json</code>), an https:// link to an index.json or a list, or a folder on this ${isMobile() ? "device" : "computer"}. Same format as Pakyard's.</p></div>
+        <div class="cat-list">${s.catalogs.map((c, i) => `<div class="token-row"><code class="grow selectable">${esc(c)}</code><button class="btn small ghost" type="button" data-del-cat="${i}">✕</button></div>`).join("")}
+          <div class="toolbar" style="margin:0"><button class="btn small" id="s-add-cat">+ Add a list</button><button class="btn small ghost" id="s-refresh-cat">Refresh now</button></div></div></div>
+      ${
+        isMobile()
+          ? ""
+          : `<div class="set"><div>Apps in the ${state.snap.platform.os === "macos" ? "menu bar" : "system tray"}<p>The icon's panel lists the launcher apps you switch on. Each app has its own switch in the Launcher.</p></div>
+        <label class="check"><input type="checkbox" id="s-trayapps" ${s.trayApps ? "checked" : ""}> Show them</label></div>`
+      }
+    </fieldset>
     <fieldset><legend>About</legend>
       <div class="set"><div><a href="#" id="self-version" title="Release notes">Pakyard ${esc(state.snap.version)}</a><p id="self-status">${selfStatus()}</p></div>
         <div class="toolbar" style="margin:0">${
@@ -1229,6 +1311,8 @@ function renderSettings(soft) {
             ? ""
             : `<label class="check"><input type="checkbox" id="s-selfcheck" ${s.updateCheck ? "checked" : ""}> Check daily</label><button class="btn small" id="s-selfnow">Check now</button>`
         }</div></div>
+      <div class="set"><div>Welcome<p>The first-run choices: look, apps, background and updates.</p></div>
+        <div><button class="btn small" id="s-welcome">Show it again</button></div></div>
       <div class="set"><div>Support Pakyard<p>Pakyard is free. If it saves you time, a coffee keeps it going.</p></div>
         <div><button class="btn kofi" id="s-kofi">♥ Support on Ko-fi</button></div></div>
     </fieldset>
@@ -1299,6 +1383,12 @@ function renderSettings(soft) {
         .filter(([h, t]) => h && t)
     );
     s.theme = $("#s-theme").value;
+    if ($("#s-cat")) {
+      const was = s.catalogsOfficial;
+      s.catalogsOfficial = $("#s-cat").checked;
+      if (was !== s.catalogsOfficial) setTimeout(() => loadCatalog(), 50);
+    }
+    if ($("#s-trayapps")) s.trayApps = $("#s-trayapps").checked;
     s.hiddenManagers = [...f.querySelectorAll("[data-mgr]")].filter((c) => !c.checked).map((c) => c.dataset.mgr);
     saveSettings();
     renderNav();
@@ -1331,6 +1421,11 @@ function renderSettings(soft) {
     renderSettings(false);
   };
   $("#s-import").onclick = importFile;
+  $("#s-welcome").onclick = () => showWelcome(true);
+  $("#s-add-cat").onclick = async () => { await addCatalog(); renderSettings(false); };
+  $("#s-refresh-cat").onclick = () => { loadCatalog(true); toast("Refreshing the app lists"); };
+  for (const b of f.querySelectorAll("[data-del-cat]")) b.onclick = async () => { s.catalogs.splice(Number(b.dataset.delCat), 1); await saveSettings(); loadCatalog(); renderSettings(false); };
+  for (const a of f.querySelectorAll("a[data-href]")) a.onclick = (e) => { e.preventDefault(); invoke("open_url", { url: a.dataset.href }); };
   $("#s-kofi").onclick = () => invoke("open_url", { url: "https://ko-fi.com/slastrina" });
   $("#s-test-note").onclick = () => notifyTest();
   const now = $("#s-selfnow");
@@ -1673,7 +1768,7 @@ async function start() {
   document.documentElement.dataset.os = state.snap.platform.os;
   try {
     const last = JSON.parse(localStorage.getItem("pakyard.view") || "null");
-    if (last && ["updates", "apps", "settings"].includes(last.kind)) state.view = last;
+    if (last && ["updates", "apps", "settings", "discover", "launcher"].includes(last.kind)) state.view = last;
   } catch {}
   applyTheme();
   matchMedia("(prefers-color-scheme: light)").addEventListener("change", applyTheme);
@@ -1705,6 +1800,9 @@ async function start() {
   });
   await listen("navigate", ({ payload }) => {
     if (payload === "settings") go({ kind: "settings" });
+    else if (payload === "updates") go({ kind: "updates" });
+    else if (payload === "launcher") go({ kind: "launcher" });
+    else if (payload === "discover") go({ kind: "discover" });
     else if (payload === "check") {
       go({ kind: "updates" });
       refreshEverything();
@@ -1731,6 +1829,10 @@ async function start() {
     renderNav();
     rerender();
   });
+  await listen("catalog-changed", () => {
+    if (state.catalog) loadCatalog();
+  });
+  if (welcomeDue()) showWelcome();
 
   if (!isMobile()) {
     state.managers = await invoke("managers_detect");
@@ -1741,6 +1843,623 @@ async function start() {
     const worker = async () => { while (queue.length) await queue.shift()(); };
     await Promise.all([worker(), worker(), worker()]);
   }
+}
+
+
+// ── Discover ────────────────────────────────────────────────────────────────────────
+// App lists (iokig's own, the curated ones, and any the user adds), with the best way to
+// get each app here, what's installed already, and the launcher.
+const OS_NAMES = { macos: "macOS", windows: "Windows", linux: "Linux", android: "Android", ios: "iPhone" };
+const MGR_OF = (kind) => (kind === "brew" || kind === "formula" ? "brew" : ["release", "play", "appstore", "chrome", "web"].includes(kind) ? null : kind);
+state.catalog = null; // { status, data, error }
+state.have = {}; // app key → { via, version, path, appId, package }
+state.discover = { list: null, q: "" };
+const iconCache = new Map();
+
+async function loadCatalog(force = false) {
+  if (state.catalog?.status === "loading") return;
+  state.catalog = { status: "loading", data: state.catalog?.data || [] };
+  rerender();
+  try {
+    state.catalog = { status: "ok", data: await invoke("catalog_get", { force }) };
+  } catch (e) {
+    state.catalog = { status: "error", data: state.catalog.data, error: String(e) };
+  }
+  rerender();
+  refreshHave();
+}
+
+let haveBusy = false;
+async function refreshHave() {
+  if (haveBusy) return;
+  haveBusy = true;
+  try {
+    state.have = await invoke("catalog_status");
+    // Keep launcher paths fresh: an app that moved is found again here.
+    let moved = false;
+    for (const it of state.snap.settings.launcher) {
+      const h = state.have[it.key];
+      if (h?.path && h.path !== it.path) {
+        it.path = h.path;
+        moved = true;
+      }
+    }
+    if (moved) saveSettings();
+  } catch {}
+  haveBusy = false;
+  rerender();
+}
+
+function allApps() {
+  const out = [];
+  for (const c of state.catalog?.data || []) for (const l of c.lists) for (const a of l.apps) out.push({ ...a, list: l, catalog: c });
+  return out;
+}
+
+function appTile(a, path, size = 44) {
+  const p = path || state.have[a.key]?.path;
+  if (p && iconCache.get(p)) return `<img class="tile" src="${iconCache.get(p)}" alt="" style="width:${size}px;height:${size}px">`;
+  if (p && !iconCache.has(p)) {
+    iconCache.set(p, null);
+    invoke("app_icon", { path: p }).then((ic) => {
+      if (ic) {
+        iconCache.set(p, ic);
+        rerender();
+      }
+    });
+  }
+  if (a.icon) return `<img class="tile" src="${esc(a.icon)}" alt="" style="width:${size}px;height:${size}px" onerror="this.replaceWith(document.createElement('span'))">`;
+  let h = 0;
+  for (const ch of a.name) h = (h * 31 + ch.charCodeAt(0)) >>> 0;
+  const hue = [24, 200, 140, 280, 340, 50, 170, 310, 100, 230][h % 10];
+  const letters = a.name.replace(/[^A-Za-z0-9 ]/g, "").split(/\s+/).filter(Boolean).slice(0, 2).map((w) => w[0]).join("").toUpperCase() || "?";
+  return `<span class="tile mono" style="--h:${hue};width:${size}px;height:${size}px;font-size:${Math.round(size / 3)}px">${esc(letters)}</span>`;
+}
+
+function osChips(a) {
+  const here = state.snap.platform.os;
+  return a.platforms.map((p) => `<span class="os${p === here ? " here" : ""}">${esc(OS_NAMES[p] || p)}</span>`).join("");
+}
+
+function routeVerb(r) {
+  if (r.action === "link") return { play: "Get it on Google Play", appstore: "View in the App Store", chrome: "Add to Chrome", web: "Learn more", release: "Open the release" }[r.kind] || "Open";
+  return `Install with ${r.label}`;
+}
+
+function primaryFor(a) {
+  const h = state.have[a.key];
+  if (!a.supported) return { label: "Not for " + OS_NAMES[state.snap.platform.os], disabled: true };
+  if ((h?.path || h?.package) && a.launcher) return { label: "Open", act: "open" };
+  if (h?.via) return { label: "Installed", disabled: true };
+  const r = a.routes.find((r) => r.available && r.action === "install") || a.routes.find((r) => r.action === "link");
+  if (!r) {
+    const need = a.routes.find((r) => r.action === "install");
+    return need ? { label: `Needs ${need.label}`, act: "details" } : { label: "Details", act: "details" };
+  }
+  return r.action === "install" ? { label: "Install", act: "install", route: r, hint: r.label } : { label: routeVerb(r).replace(/ (on|in|to) .*/, ""), act: "link", route: r };
+}
+
+function renderDiscover() {
+  const s = state.snap.settings;
+  if (!state.catalog) loadCatalog();
+  const cats = state.catalog?.data || [];
+  const lists = cats.flatMap((c) => c.lists.map((l) => ({ ...l, catalog: c, ref: `${c.key}/${l.id}` })));
+  if (!state.discover.list && lists.length) state.discover.list = lists[0].ref;
+  const q = state.discover.q.trim().toLowerCase();
+  const current = lists.find((l) => l.ref === state.discover.list) || lists[0];
+  header("Discover", "Apps from iokig, and lists anyone can add to", [
+    { label: "Refresh lists", icon: ICON_REFRESH, title: "Fetch the newest lists", onClick: () => loadCatalog(true) },
+  ]);
+  let pool = q ? allApps().filter((a) => `${a.name} ${a.description} ${a.id}`.toLowerCase().includes(q)) : (current?.apps || []).map((a) => ({ ...a, list: current, catalog: current.catalog }));
+  // One card per app when searching every list.
+  if (q) {
+    const seen = new Set();
+    pool = pool.filter((a) => !seen.has(a.id) && seen.add(a.id));
+  }
+  const hidden = pool.filter((a) => !a.supported).length;
+  if (!s.discoverAll) pool = pool.filter((a) => a.supported);
+  pool.sort((a, b) => Number(b.supported) - Number(a.supported));
+  const errs = cats.filter((c) => c.error);
+  let html = `<div class="toolbar discover-bar">
+      <input class="field" id="dq" placeholder="Search every list" value="${esc(state.discover.q)}" autocomplete="off" spellcheck="false">
+      <label class="check"><input type="checkbox" id="d-all" ${s.discoverAll ? "checked" : ""}> Show apps for other systems</label>
+    </div>
+    <div class="list-chips">${lists
+      .map((l) => `<button class="lchip${!q && l.ref === current?.ref ? " active" : ""}" data-list="${esc(l.ref)}">${esc(l.name)}${l.catalog.official ? "" : ` <small>${esc(l.catalog.name)}</small>`}</button>`)
+      .join("")}<button class="lchip add" id="d-addlist" title="Add a list from a repository, a link or a folder">+ Add a list</button></div>`;
+  if (!cats.length && state.catalog?.status === "loading") html += `<div class="loading">${spinner} Getting the lists…</div>`;
+  else if (!cats.length) html += `<div class="empty"><h3>No app lists turned on</h3><p>Turn Pakyard's lists back on, or add your own, in Settings.</p><button class="btn" data-nav-settings>Settings</button></div>`;
+  else {
+    if (current && !q) html += `<p class="meta list-about">${esc(current.description)}${current.catalog.official ? ` · <a href="#" data-href="https://github.com/slastrina/pakyard/tree/main/catalog">Suggest an app</a>` : ""}</p>`;
+    html += `<div class="cards">${pool.map(card).join("")}</div>`;
+    if (!pool.length) html += `<div class="empty"><p>${q ? `Nothing matches “${esc(q)}”.` : "Nothing in this list runs here."}</p></div>`;
+    if (!s.discoverAll && hidden) html += `<p class="meta" style="margin-top:12px">${hidden} more for other systems: <a href="#" id="d-show-all">show them</a>.</p>`;
+  }
+  for (const c of errs) html += `<p class="meta warn-line">${esc(c.name)}: ${esc(c.error)}${c.fetchedAt ? " (showing the last copy)" : ""}</p>`;
+  const el = $("#content");
+  el.innerHTML = html;
+  const dq = $("#dq", el);
+  dq.oninput = (e) => {
+    state.discover.q = e.target.value;
+    rerender();
+  };
+  $("#d-all", el).onchange = (e) => {
+    s.discoverAll = e.target.checked;
+    saveSettings();
+    rerender();
+  };
+  const sa = $("#d-show-all", el);
+  if (sa) sa.onclick = (e) => { e.preventDefault(); s.discoverAll = true; saveSettings(); rerender(); };
+  for (const b of el.querySelectorAll("[data-list]")) b.onclick = () => { state.discover.list = b.dataset.list; state.discover.q = ""; render(); };
+  $("#d-addlist", el).onclick = addCatalog;
+  el.querySelector("[data-nav-settings]")?.addEventListener("click", () => go({ kind: "settings" }));
+  wireCards(el, pool);
+}
+
+function card(a) {
+  const h = state.have[a.key];
+  const p = primaryFor(a);
+  const pinned = state.snap.settings.launcher.some((x) => x.key === a.key);
+  const status = h?.via
+    ? `<span class="have">● ${h.via === "release" ? "Installed" : `Installed with ${esc(a.routes.find((r) => r.kind === h.via)?.label || h.via)}`}${h.version ? ` · ${esc(String(h.version).split(",")[0])}` : ""}</span>`
+    : h?.path
+      ? `<span class="have">● On this ${isMobile() ? "device" : "computer"}</span>`
+      : a.supported && p.hint
+        ? `<span class="via">via ${esc(p.hint)}</span>`
+        : "";
+  const busyNow = p.route && MGR_OF(p.route.kind) && busy(MGR_OF(p.route.kind), null, p.route.id);
+  return `<div class="dcard${a.supported ? "" : " other"}" data-key="${esc(a.key)}">
+    <div class="dtop">${appTile(a)}<div class="dname"><b>${esc(a.name)}</b><div class="oses">${osChips(a)}</div></div>
+      ${a.launcher && (h?.path || h?.package) ? `<button class="pin${pinned ? " on" : ""}" data-pin title="${pinned ? "In your launcher" : "Add to your launcher"}" aria-label="Launcher">★</button>` : ""}</div>
+    <p class="ddesc">${esc(a.description)}</p>
+    <div class="dfoot">${status}<span class="grow"></span>
+      <button class="btn small ghost" data-details>Details</button>
+      <button class="btn small${p.act === "open" || p.act === "install" ? " primary" : ""}" data-primary ${p.disabled || busyNow ? "disabled" : ""}>${busyNow ? spinner : esc(p.label)}</button></div>
+  </div>`;
+}
+
+function wireCards(root, pool) {
+  for (const c of root.querySelectorAll(".dcard")) {
+    const a = pool.find((x) => x.key === c.dataset.key);
+    if (!a) continue;
+    c.querySelector("[data-details]").onclick = () => appDetailsDiscover(a);
+    c.querySelector("[data-primary]").onclick = () => doPrimary(a);
+    const pin = c.querySelector("[data-pin]");
+    if (pin) pin.onclick = () => togglePin(a);
+  }
+  for (const l of root.querySelectorAll("[data-href]")) l.onclick = (e) => { e.preventDefault(); invoke("open_url", { url: l.dataset.href }); };
+}
+
+async function doPrimary(a) {
+  const p = primaryFor(a);
+  if (p.act === "open") return openDiscover(a);
+  if (p.act === "install") return installRoute(a, p.route);
+  if (p.act === "link") return invoke("open_url", { url: p.route.url });
+  return appDetailsDiscover(a);
+}
+
+async function openDiscover(a) {
+  const h = state.have[a.key] || {};
+  try {
+    await invoke("app_open", { path: h.path || null, names: [a.name, a.id], package: h.package || null });
+  } catch (e) {
+    toast(String(e), true);
+  }
+}
+
+async function installRoute(a, r) {
+  if (r.action === "link") return invoke("open_url", { url: r.url });
+  if (r.kind === "release") {
+    let tracked = state.snap.apps.find((x) => x.repo?.host === "github.com" && x.repo.path.toLowerCase() === r.id.toLowerCase());
+    if (!tracked) {
+      try {
+        tracked = await invoke("app_add", { app: { url: `https://github.com/${r.id}`, name: a.name, installedVersion: null, options: { prereleases: false, assetFilter: null, androidPackage: null, trackOnly: false } } });
+        state.snap.apps.push(tracked);
+        renderNav();
+      } catch (e) {
+        return toast(String(e), true);
+      }
+    }
+    await installApp(tracked.id);
+    return refreshHave();
+  }
+  const manager = MGR_OF(r.kind);
+  const pkg = { id: r.id, name: a.name, version: null, latest: null, description: null, kind: r.kind === "brew" ? "cask" : r.kind === "formula" ? "formula" : null };
+  await runTask({ manager, dir: null, action: "install", pkg, title: `Installing ${a.name} (${r.label})` });
+  refreshHave();
+}
+
+async function appDetailsDiscover(a) {
+  const here = state.snap.platform.os;
+  const h = state.have[a.key];
+  const pinned = state.snap.settings.launcher.find((x) => x.key === a.key);
+  const rows = a.routes
+    .map((r, i) => {
+      const mgr = MGR_OF(r.kind) ? mgrMeta(MGR_OF(r.kind)) : null;
+      const right = !r.available
+        ? `<span class="meta">${esc(mgr?.name || r.label)} isn't installed</span>${mgr && bootstrapFor(mgr.id) ? ` <button class="btn small ghost" data-boot="${esc(mgr.id)}">Install ${esc(mgr.name)}</button>` : mgr?.homepage ? ` <button class="btn small ghost" data-get="${esc(mgr.homepage)}">Get it</button>` : ""}`
+        : `<button class="btn small${i === 0 ? " primary" : ""}" data-route="${i}">${esc(r.action === "install" ? "Install" : routeVerb(r))}</button>`;
+      return `<div class="route"><div><b>${esc(r.label)}</b><small>${esc(r.kind === "web" || r.kind === "appstore" ? r.url.replace(/^https:\/\//, "") : r.id)}</small></div>${right}</div>`;
+    })
+    .join("");
+  const elsewhere = a.all.filter((r) => !r.platforms.includes(here) && r.kind !== "web");
+  const body = `<div class="ddetail">
+      <div class="dtop">${appTile(a, null, 56)}<div class="dname"><b>${esc(a.name)}</b><div class="oses">${osChips(a)}</div></div></div>
+      <p>${esc(a.description)}</p>
+      ${h?.via ? `<p class="have">● Installed${h.via !== "release" ? ` with ${esc(a.routes.find((r) => r.kind === h.via)?.label || h.via)}` : " from its releases"}${h.version ? ` · ${esc(h.version)}` : ""}${h.path ? ` · <span class="selectable">${esc(h.path)}</span>` : ""}</p>` : ""}
+      ${rows ? `<h4>Get it on ${esc(OS_NAMES[here])}</h4><div class="routes">${rows}</div>` : `<p class="meta">Not available for ${esc(OS_NAMES[here])}.</p>`}
+      ${elsewhere.length ? `<h4>On other systems</h4><div class="routes">${elsewhere.map((r) => `<div class="route"><div><b>${esc(r.label)}</b><small>${esc(r.platforms.map((p) => OS_NAMES[p] || p).join(", "))}</small></div>${r.url ? `<button class="btn small ghost" data-url="${esc(r.url)}">Open</button>` : ""}</div>`).join("")}</div>` : ""}
+      ${a.launcher && (h?.path || h?.package) ? `<h4>Launcher</h4><label class="check"><input type="checkbox" id="dd-pin" ${pinned ? "checked" : ""}> In your launcher</label>
+        ${isMobile() ? "" : `<label class="check"><input type="checkbox" id="dd-menu" ${pinned?.menu ? "checked" : ""} ${pinned ? "" : "disabled"}> Show in the menu bar</label>`}` : ""}
+    </div>`;
+  const v = modal({
+    title: a.name,
+    sub: `${esc(a.list.name)}${a.catalog.official ? "" : ` · ${esc(a.catalog.name)}`}`,
+    body,
+    actions: [
+      ...(a.homepage ? [{ label: "Website", value: "home", kind: "ghost" }] : []),
+      ...(h?.path || h?.package ? [{ label: "Open", value: "open", kind: "" }] : []),
+      { label: "Close", value: "close", kind: "primary" },
+    ],
+  });
+  const dlg = $("#modal");
+  for (const b of dlg.querySelectorAll("[data-route]")) b.onclick = () => { dlg.close(); installRoute(a, a.routes[Number(b.dataset.route)]); };
+  for (const b of dlg.querySelectorAll("[data-get]")) b.onclick = () => invoke("open_url", { url: b.dataset.get });
+  for (const b of dlg.querySelectorAll("[data-boot]")) b.onclick = () => { dlg.close(); installManager(b.dataset.boot); };
+  for (const b of dlg.querySelectorAll("[data-url]")) b.onclick = () => invoke("open_url", { url: b.dataset.url });
+  const pin = $("#dd-pin", dlg);
+  if (pin) pin.onchange = async () => { await togglePin(a, pin.checked); const m = $("#dd-menu", dlg); if (m) { m.disabled = !pin.checked; m.checked = false; } };
+  const menu = $("#dd-menu", dlg);
+  if (menu) menu.onchange = () => setMenu(a.key, menu.checked);
+  const r = await v;
+  if (r === "home") invoke("open_url", { url: a.homepage });
+  if (r === "open") openDiscover(a);
+}
+
+async function togglePin(a, on) {
+  const L = state.snap.settings.launcher;
+  const i = L.findIndex((x) => x.key === a.key);
+  if (on === undefined) on = i < 0;
+  if (on && i < 0) {
+    const h = state.have[a.key] || {};
+    L.push({ key: a.key, name: a.name, path: h.path || null, names: [a.id], package: h.package || null, menu: false });
+    toast(`${a.name} is in your launcher`);
+  } else if (!on && i >= 0) L.splice(i, 1);
+  await saveSettings();
+  renderNav();
+  rerender();
+}
+
+async function setMenu(key, on) {
+  const it = state.snap.settings.launcher.find((x) => x.key === key);
+  if (!it) return;
+  it.menu = on;
+  if (on && !state.snap.settings.trayApps) {
+    state.snap.settings.trayApps = true;
+    toast("Your menu bar apps are on: turn them off in Settings");
+  }
+  await saveSettings();
+  rerender();
+}
+
+async function addCatalog() {
+  const v = await modal({
+    title: "Add an app list",
+    sub: "A GitHub repository with a <code>catalog/index.json</code> (owner/repo), an https:// link to an index.json or a single list, or a folder on this computer.",
+    body: `<div class="form-grid"><label>Where is it?<input class="field" id="cat-in" placeholder="someone/app-lists" spellcheck="false" autocomplete="off"></label><p class="meta" id="cat-msg"></p></div>`,
+    actions: [
+      ...(isMobile() ? [] : [{ label: "Folder…", value: "folder", kind: "ghost" }]),
+      { label: "Cancel", value: "cancel", kind: "ghost" },
+      { label: "Add", kind: "primary", value: (d) => $("#cat-in", d).value.trim() },
+    ],
+  });
+  let input = v;
+  if (v === "folder") {
+    input = await dialog.open({ directory: true, multiple: false, title: "Choose the folder with index.json" }).catch(() => null);
+  }
+  if (!input || input === "cancel") return;
+  try {
+    const r = await invoke("catalog_probe", { input });
+    const s = state.snap.settings;
+    if (!s.catalogs.includes(input)) s.catalogs.push(input);
+    await saveSettings();
+    toast(`Added ${r.name}: ${r.apps} apps`);
+    loadCatalog(true);
+  } catch (e) {
+    toast(String(e), true);
+  }
+}
+
+// ── Launcher ────────────────────────────────────────────────────────────────────────
+function renderLauncher() {
+  const s = state.snap.settings;
+  if (!state.catalog) loadCatalog();
+  const menuName = state.snap.platform.os === "macos" ? "menu bar" : "system tray";
+  header("Launcher", isMobile() ? "Your apps, one tap away" : `Your apps, one click away here and in the ${menuName}`, [
+    { label: "Discover apps", kind: "ghost", onClick: () => go({ kind: "discover" }) },
+    ...(isMobile() ? [] : [{ label: "Add any app…", onClick: addAnyApp }]),
+  ]);
+  const items = s.launcher;
+  let html = isMobile()
+    ? ""
+    : `<div class="notice launch-note"><label class="check"><input type="checkbox" id="l-tray" ${s.trayApps ? "checked" : ""}> Show apps in the ${menuName} popover</label><span class="meta">Then choose which with each app's switch.</span></div>`;
+  if (!items.length) {
+    html += `<div class="empty"><h3>Nothing here yet</h3><p>Add apps you've installed from Discover (★), or any app on this ${isMobile() ? "device" : "computer"}.</p><button class="btn primary" id="l-go">Discover apps</button></div>`;
+  } else {
+    html += `<div class="launch-grid">${items
+      .map(
+        (it, i) => `<div class="lcard" data-i="${i}">
+        <button class="lopen" data-open title="${esc(it.command ? `Run: ${it.command}` : `Open ${it.name}`)}">${it.command ? `<span class="tile mono cmd" style="width:56px;height:56px">&gt;_</span>` : appTile({ name: it.name }, it.path, 56)}<span>${esc(it.name)}</span></button>
+        <div class="lctl">${isMobile() ? "" : `<label class="switch" title="Show in the ${menuName}"><input type="checkbox" data-menu ${it.menu ? "checked" : ""} ${s.trayApps ? "" : "disabled"}><i></i><span>${menuName === "menu bar" ? "Menu bar" : "Tray"}</span></label>`}
+          <button class="btn small ghost" data-move="-1" ${i ? "" : "disabled"} title="Move earlier">←</button><button class="btn small ghost" data-move="1" ${i < items.length - 1 ? "" : "disabled"} title="Move later">→</button>
+          <button class="btn small ghost danger" data-remove title="Remove from the launcher">✕</button></div>
+      </div>`
+      )
+      .join("")}</div>`;
+  }
+  // Installed apps from Discover and releases that could join.
+  const suggestions = [];
+  for (const a of allApps()) {
+    const h = state.have[a.key];
+    if (a.launcher && (h?.path || h?.package) && !items.some((x) => x.key === a.key) && !suggestions.some((x) => x.id === a.id)) suggestions.push(a);
+  }
+  if (suggestions.length) {
+    html += `<h3 class="sub-head">Installed, not in your launcher</h3><div class="suggest">${suggestions
+      .slice(0, 24)
+      .map((a) => `<button class="sugg" data-add="${esc(a.key)}">${appTile(a, null, 28)}<span>${esc(a.name)}</span><b>+</b></button>`)
+      .join("")}</div>`;
+  }
+  const el = $("#content");
+  el.innerHTML = html;
+  $("#l-go", el)?.addEventListener("click", () => go({ kind: "discover" }));
+  const lt = $("#l-tray", el);
+  if (lt) lt.onchange = async () => { s.trayApps = lt.checked; await saveSettings(); rerender(); };
+  for (const c of el.querySelectorAll(".lcard")) {
+    const i = Number(c.dataset.i);
+    const it = items[i];
+    c.querySelector("[data-open]").onclick = async () => {
+      try {
+        await invoke("launcher_open", { key: it.key });
+      } catch (e) {
+        toast(String(e), true);
+      }
+    };
+    const m = c.querySelector("[data-menu]");
+    if (m) m.onchange = () => setMenu(it.key, m.checked);
+    for (const b of c.querySelectorAll("[data-move]")) b.onclick = async () => {
+      const j = i + Number(b.dataset.move);
+      [items[i], items[j]] = [items[j], items[i]];
+      await saveSettings();
+      rerender();
+    };
+    c.querySelector("[data-remove]").onclick = async () => { items.splice(i, 1); await saveSettings(); renderNav(); rerender(); };
+  }
+  for (const b of el.querySelectorAll("[data-add]")) b.onclick = () => { const a = allApps().find((x) => x.key === b.dataset.add); if (a) togglePin(a, true); };
+  if (!Object.keys(state.have).length) refreshHave();
+}
+
+async function addAnyApp() {
+  const os = state.snap.platform.os;
+  const pickApps = async () => {
+    let paths;
+    try {
+      paths = await dialog.open({
+        multiple: true,
+        directory: false,
+        title: "Choose apps",
+        defaultPath: os === "macos" ? "/Applications" : undefined,
+        filters: os === "windows" ? [{ name: "Apps", extensions: ["exe", "lnk", "bat", "cmd"] }] : os === "linux" ? [{ name: "Apps", extensions: ["desktop", "AppImage", "*"] }] : [{ name: "Apps", extensions: ["app"] }],
+      });
+    } catch (e) {
+      return toast(String(e), true);
+    }
+    const list = Array.isArray(paths) ? paths : paths ? [paths] : [];
+    for (const path of list) {
+      if (state.snap.settings.launcher.some((x) => x.path === path)) continue;
+      const name = path.split(/[\\/]/).pop().replace(/\.(app|exe|lnk|desktop|AppImage|bat|cmd)$/i, "");
+      state.snap.settings.launcher.push({ key: `path:${path}`, name, path, names: [], package: null, menu: false, command: null, dir: null, terminal: false });
+    }
+    if (list.length) {
+      await saveSettings();
+      toast(list.length === 1 ? "Added to your launcher" : `Added ${list.length} apps to your launcher`);
+      renderNav();
+      rerender();
+    }
+  };
+  const shown = modal({
+    title: "Add to your launcher",
+    sub: "Apps on this computer, or a command you run often.",
+    body: `<div class="add-pick">
+        <button class="add-card" id="add-apps" type="button"><span class="add-ic">${appTile({ name: "App" }, null, 34).replace(/>A</, ">+<")}</span><span><b>Apps</b><small>Choose one or more from ${os === "macos" ? "Applications" : os === "windows" ? "the Start menu or Program Files" : "your apps"}.</small></span></button>
+      </div>
+      <h4 class="add-or">or a command</h4>
+      <div class="form-grid">
+        <label>Name<input class="field" id="cmd-name" placeholder="Deploy site" autocomplete="off"></label>
+        <label>Command<input class="field mono-in" id="cmd-line" placeholder="npm run build && npx wrangler deploy" spellcheck="false" autocomplete="off"></label>
+        <label>Folder (optional)<span class="token-row"><input class="field" id="cmd-dir" placeholder="~/code/site" spellcheck="false" autocomplete="off"><button class="btn small" type="button" id="cmd-browse">Choose…</button></span></label>
+        <label class="check"><input type="checkbox" id="cmd-term" checked> Open in a terminal window, so its output stays</label>
+      </div>`,
+    actions: [
+      { label: "Cancel", value: "cancel", kind: "ghost" },
+      { label: "Add command", kind: "primary", value: (d) => ({ name: $("#cmd-name", d).value.trim(), line: $("#cmd-line", d).value.trim(), dir: $("#cmd-dir", d).value.trim(), terminal: $("#cmd-term", d).checked }) },
+    ],
+  });
+  const dlg = $("#modal");
+  $("#add-apps", dlg).onclick = () => { dlg.close(); pickApps(); };
+  $("#cmd-browse", dlg).onclick = async () => {
+    const d = await dialog.open({ directory: true, multiple: false, title: "The folder it runs in" }).catch(() => null);
+    if (d) $("#cmd-dir", dlg).value = d;
+  };
+  const v = await shown;
+  if (!v || v === "cancel") return;
+  if (!v.line) return toast("Type the command to run", true);
+  const name = v.name || v.line.split(/\s+/).slice(0, 2).join(" ");
+  state.snap.settings.launcher.push({ key: `cmd:${Date.now().toString(36)}`, name, path: null, names: [], package: null, menu: false, command: v.line, dir: v.dir || null, terminal: v.terminal });
+  await saveSettings();
+  toast(`${name} is in your launcher`);
+  renderNav();
+  rerender();
+}
+
+// ── Welcome ─────────────────────────────────────────────────────────────────────────
+// Shown on first launch, and once to existing users when it gains something new, so new
+// features (like the menu bar apps) are their choice rather than a surprise.
+const WELCOME = 1;
+
+function welcomeDue() {
+  return (state.snap.settings.welcome || 0) < WELCOME;
+}
+
+async function showWelcome(again = false) {
+  const s = state.snap.settings;
+  const os = state.snap.platform.os;
+  const mobile = isMobile();
+  const store = state.snap.edition === "store";
+  const existing = !again && (state.snap.apps.length > 0 || state.snap.workspaces.length > 0 || s.updateLastCheck > 0);
+  const menuName = os === "macos" ? "menu bar" : "system tray";
+  const draft = { ...s };
+  const origTheme = s.theme;
+  let canInstall = true;
+  if (os === "android") canInstall = await invoke("install_permission", { ask: false }).catch(() => true);
+  let wantPls = false;
+  // Already set up (or another tool owns the name): no need to ask.
+  const cli = mobile || store ? null : await invoke("cli_status", { name: null }).catch(() => null);
+  const askPls = !!cli && !cli.path && !cli.conflict && cli.available !== false;
+  const steps = [
+    {
+      id: "hello",
+      html: () => `<div class="wl-hero"><img src="mark.svg" alt="" width="56" height="56"><h1>${existing ? "Pakyard has something new" : "Welcome to Pakyard"}</h1>
+        <p>${existing
+          ? `<b>Discover</b> lists iokig's apps and curated collections (developer tools, video, photo and more) and installs each the best way for this ${mobile ? "device" : "computer"}. A <b>Launcher</b> keeps the apps you use${mobile ? "" : `, and the ${menuName} icon can open them too`}. Take a moment to choose how you want it; your current settings are already filled in.`
+          : `Pakyard keeps every app and package on this ${mobile ? "device" : "computer"} up to date: apps from GitHub, GitLab and Codeberg releases${mobile ? "" : ", Homebrew, winget, apt, npm, pip and the rest, and system updates"}. A few choices first; you can change any of them in Settings.`}</p></div>`,
+    },
+    {
+      id: "look",
+      html: () => `<h2>How should it look?</h2><div class="wl-themes">${["system", "light", "dark"]
+        .map((t) => `<button class="wl-theme${draft.theme === t ? " on" : ""}" data-theme-pick="${t}"><span class="sw ${t}"></span>${t === "system" ? "Match the system" : t[0].toUpperCase() + t.slice(1)}</button>`)
+        .join("")}</div>`,
+    },
+    {
+      id: "apps",
+      html: () => `<h2>Apps and the launcher</h2>
+        <label class="wl-opt"><input type="checkbox" id="w-cat" ${draft.catalogsOfficial ? "checked" : ""}><span><b>Show Discover</b><small>iokig's apps and the curated lists from Pakyard's repository. They refresh once a day; nothing about you is sent.</small></span></label>
+        ${mobile ? "" : `<label class="wl-opt"><input type="checkbox" id="w-trayapps" ${draft.trayApps ? "checked" : ""}><span><b>Apps in the ${menuName}</b><small>The ${menuName} icon opens a panel with your updates${draft.trayApps ? "" : ""} and, with this on, the launcher apps you choose. Off by default: you pick each app.</small></span></label>`}`,
+    },
+    ...(mobile
+      ? []
+      : [
+          {
+            id: "desk",
+            html: () => `<h2>Running in the background</h2>
+              <label class="wl-opt"><input type="checkbox" id="w-tray" ${draft.tray ? "checked" : ""}><span><b>${os === "macos" ? "Menu bar" : "Tray"} icon</b><small>Shows what's waiting. Closing the window${os === "macos" ? " or pressing ⌘Q" : ""} keeps Pakyard there; quit from the icon.</small></span></label>
+              ${store ? "" : `<label class="wl-opt"><input type="checkbox" id="w-login" ${draft.launchAtLogin ? "checked" : ""}><span><b>Start at login</b><small>Quietly, in the ${menuName}, so checks keep running.</small></span></label>`}`,
+          },
+        ]),
+    {
+      id: "updates",
+      html: () => `<h2>Updates</h2>
+        <label class="wl-opt"><span><b>Check for new releases</b><small>Tracked apps are checked in the background.</small></span><select class="field" id="w-every">${[[0, "Never"], [1, "Every hour"], [6, "Every 6 hours"], [12, "Every 12 hours"], [24, "Daily"]]
+          .map(([v, l]) => `<option value="${v}" ${draft.checkEveryHours === v ? "selected" : ""}>${l}</option>`)
+          .join("")}</select></label>
+        ${mobile || store ? "" : `<label class="wl-opt"><input type="checkbox" id="w-mgr" ${draft.checkManagers ? "checked" : ""}><span><b>Package managers and system updates too</b><small>Homebrew, winget, apt, npm and the rest, in the same checks.</small></span></label>`}
+        <label class="wl-opt"><input type="checkbox" id="w-notify" ${draft.notify ? "checked" : ""}><span><b>Notify me</b><small>A notification when something new is ready.</small></span></label>
+        ${store ? "" : `<label class="wl-opt"><input type="checkbox" id="w-self" ${draft.updateCheck ? "checked" : ""}><span><b>Tell me about new versions of Pakyard</b><small>Checks GitHub once a day.</small></span></label>`}
+        ${mobile ? `<label class="wl-opt"><input type="checkbox" id="w-bg" ${draft.backgroundAndroid ? "checked" : ""}><span><b>Keep checking while Pakyard is closed</b><small>Android runs the check every few hours.</small></span></label>` : ""}`,
+    },
+    ...(os === "android"
+      ? [
+          {
+            id: "android",
+            html: () => `<h2>Installing apps</h2><p class="wl-p">Android asks before an app can install others. Allow Pakyard once and its Install buttons work from then on.</p>
+              <div class="wl-perm ${canInstall ? "ok" : ""}">${canInstall ? "✓ Pakyard can install apps" : `<button class="btn primary" id="w-allow">Allow installing apps</button>`}</div>`,
+          },
+        ]
+      : []),
+    ...(!askPls
+      ? []
+      : [
+          {
+            id: "pls",
+            html: () => `<h2>One more: the <code>pls</code> command</h2><p class="wl-p">Ask your computer nicely from any terminal: <code>pls install ripgrep</code>, <code>pls update</code>, <code>pls run notes</code>.</p>
+              <label class="wl-opt"><input type="checkbox" id="w-pls" ${wantPls ? "checked" : ""}><span><b>Add the pls command</b><small>Pakyard puts a small launcher on your PATH. Remove it any time in Settings → Command line.</small></span></label>`,
+          },
+        ]),
+  ];
+  let i = 0;
+  const box = document.createElement("div");
+  box.className = "welcome";
+  document.body.appendChild(box);
+  const collect = () => {
+    const v = (id) => box.querySelector("#" + id);
+    if (v("w-cat")) draft.catalogsOfficial = v("w-cat").checked;
+    if (v("w-trayapps")) draft.trayApps = v("w-trayapps").checked;
+    if (v("w-tray")) draft.tray = v("w-tray").checked;
+    if (v("w-login")) draft.launchAtLogin = v("w-login").checked;
+    if (v("w-every")) draft.checkEveryHours = Number(v("w-every").value);
+    if (v("w-mgr")) draft.checkManagers = v("w-mgr").checked;
+    if (v("w-notify")) draft.notify = v("w-notify").checked;
+    if (v("w-self")) draft.updateCheck = v("w-self").checked;
+    if (v("w-bg")) draft.backgroundAndroid = v("w-bg").checked;
+    if (v("w-pls")) wantPls = v("w-pls").checked;
+  };
+  return new Promise((resolve) => {
+    const finish = async () => {
+      collect();
+      Object.assign(state.snap.settings, draft, { welcome: WELCOME });
+      await saveSettings();
+      if (draft.notify && T.notification) T.notification.isPermissionGranted().then((ok) => ok || T.notification.requestPermission()).catch(() => {});
+      if (wantPls) invoke("cli_install", { name: "pls" }).then(() => toast("pls is ready: open a new terminal and try pls help")).catch((e) => toast(String(e), true));
+      if (!state.catalog || draft.catalogsOfficial !== s.catalogsOfficial) loadCatalog(true);
+      box.classList.add("out");
+      setTimeout(() => box.remove(), 220);
+      renderNav();
+      render();
+      resolve();
+    };
+    const draw = () => {
+      const st = steps[i];
+      box.innerHTML = `<div class="wl-card">
+        <div class="wl-body">${st.html()}</div>
+        <div class="wl-foot"><div class="wl-dots">${steps.map((_, j) => `<i class="${j === i ? "on" : j < i ? "done" : ""}"></i>`).join("")}</div>
+          ${i > 0 ? `<button class="btn ghost" id="w-back">Back</button>` : `<button class="btn ghost" id="w-skip">${existing ? "Keep my settings" : "Skip"}</button>`}
+          <button class="btn primary" id="w-next">${i === steps.length - 1 ? "Done" : i === 0 ? "Let's go" : "Next"}</button></div></div>`;
+      for (const b of box.querySelectorAll("[data-theme-pick]")) b.onclick = () => {
+        draft.theme = b.dataset.themePick;
+        state.snap.settings.theme = draft.theme;
+        applyTheme();
+        draw();
+      };
+      box.querySelector("#w-allow")?.addEventListener("click", async () => {
+        canInstall = await invoke("install_permission", { ask: true }).catch(() => false);
+        // Android returns before the user decides: check again when Pakyard is back in front.
+        const again = async () => {
+          if (document.visibilityState !== "visible") return;
+          canInstall = await invoke("install_permission", { ask: false }).catch(() => canInstall);
+          document.removeEventListener("visibilitychange", again);
+          if (steps[i].id === "android") draw();
+        };
+        document.addEventListener("visibilitychange", again);
+      });
+      box.querySelector("#w-back")?.addEventListener("click", () => { collect(); i--; draw(); });
+      box.querySelector("#w-skip")?.addEventListener("click", async () => {
+        state.snap.settings.welcome = WELCOME;
+        state.snap.settings.theme = origTheme;
+        applyTheme();
+        await saveSettings();
+        box.remove();
+        resolve();
+      });
+      box.querySelector("#w-next").onclick = () => {
+        collect();
+        if (i === steps.length - 1) finish();
+        else {
+          i++;
+          draw();
+        }
+      };
+    };
+    draw();
+  });
 }
 
 start().catch((e) => {

@@ -75,8 +75,8 @@ fn menu(app: &AppHandle, s: &Settings) -> tauri::Result<Menu<tauri::Wry>> {
         "status",
         match n {
             0 => "Everything is up to date".to_string(),
-            1 => "1 update waiting".to_string(),
-            n => format!("{n} updates waiting"),
+            1 => "Review 1 update…".to_string(),
+            n => format!("Review {n} updates…"),
         },
         n > 0,
         None::<&str>,
@@ -94,21 +94,38 @@ fn menu(app: &AppHandle, s: &Settings) -> tauri::Result<Menu<tauri::Wry>> {
     let kofi = MenuItem::with_id(app, "kofi", "Support Pakyard on Ko-fi", true, None::<&str>)?;
     let settings = MenuItem::with_id(app, "settings", "Settings…", true, None::<&str>)?;
     let quit = MenuItem::with_id(app, "quit", "Quit Pakyard", true, None::<&str>)?;
-    Menu::with_items(
-        app,
-        &[
-            &status,
-            &PredefinedMenuItem::separator(app)?,
-            &open,
-            &check,
-            &settings,
-            &PredefinedMenuItem::separator(app)?,
-            &self_update,
-            &kofi,
-            &PredefinedMenuItem::separator(app)?,
-            &quit,
-        ],
-    )
+    // Apps from the launcher that asked to be here, with Open Pakyard above them.
+    let mut apps: Vec<MenuItem<tauri::Wry>> = vec![];
+    if s.tray_apps {
+        for (i, it) in s.launcher.iter().enumerate().filter(|(_, it)| it.menu).take(20) {
+            apps.push(MenuItem::with_id(app, format!("launch:{i}"), &it.name, true, None::<&str>)?);
+        }
+    }
+    let (s1, s2, s3, s4) = (
+        PredefinedMenuItem::separator(app)?,
+        PredefinedMenuItem::separator(app)?,
+        PredefinedMenuItem::separator(app)?,
+        PredefinedMenuItem::separator(app)?,
+    );
+    let mut items: Vec<&dyn tauri::menu::IsMenuItem<tauri::Wry>> = vec![&status, &open];
+    if !apps.is_empty() {
+        items.push(&s1);
+        items.extend(apps.iter().map(|a| a as &dyn tauri::menu::IsMenuItem<tauri::Wry>));
+    }
+    items.extend([&s2 as &dyn tauri::menu::IsMenuItem<tauri::Wry>, &check, &settings, &s3, &self_update, &kofi, &s4, &quit]);
+    Menu::with_items(app, &items)
+}
+
+/// Opens a launcher app from the tray menu; one that's gone shows the launcher instead.
+fn launch_item(app: &AppHandle, i: usize) {
+    let app = app.clone();
+    tauri::async_runtime::spawn(async move {
+        let Some(key) = crate::read_settings(&app, |s| s.launcher.get(i).map(|x| x.key.clone())).await else { return };
+        if crate::open_launcher_item(&app, &key).await.is_err() {
+            show_main(&app);
+            let _ = app.emit("navigate", "launcher");
+        }
+    });
 }
 
 fn tray_icon_image() -> tauri::image::Image<'static> {
@@ -130,9 +147,15 @@ pub fn create_tray(app: &AppHandle, s: &Settings) -> tauri::Result<TrayIcon> {
     let tray = builder
         .tooltip("Pakyard")
         .menu(&menu(app, s)?)
-        .show_menu_on_left_click(cfg!(target_os = "macos"))
+        // Left click opens the popover; the menu is on right click.
+        .show_menu_on_left_click(cfg!(feature = "store"))
         .on_menu_event(|app, e| match e.id().as_ref() {
-            "open" | "status" => show_main(app),
+            "open" => show_main(app),
+            "status" => {
+                show_main(app);
+                let _ = app.emit("navigate", "updates");
+            }
+            id if id.starts_with("launch:") => launch_item(app, id["launch:".len()..].parse().unwrap_or(usize::MAX)),
             "settings" => {
                 show_main(app);
                 let _ = app.emit("navigate", "settings");
@@ -153,10 +176,15 @@ pub fn create_tray(app: &AppHandle, s: &Settings) -> tauri::Result<TrayIcon> {
             _ => {}
         })
         .on_tray_icon_event(|tray, e| {
-            // Windows and Linux: a left click opens the window; the menu is on right click.
-            if !cfg!(target_os = "macos") {
-                if let TrayIconEvent::Click { button: MouseButton::Left, button_state: MouseButtonState::Up, .. } = e {
+            match &e {
+                TrayIconEvent::Click { rect, .. } | TrayIconEvent::Enter { rect, .. } | TrayIconEvent::Move { rect, .. } => crate::popover::remember(*rect),
+                _ => {}
+            }
+            if let TrayIconEvent::Click { rect, button: MouseButton::Left, button_state: MouseButtonState::Up, .. } = e {
+                if cfg!(feature = "store") {
                     show_main(tray.app_handle());
+                } else {
+                    crate::popover::toggle(tray.app_handle(), Some(rect));
                 }
             }
         })

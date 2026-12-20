@@ -52,6 +52,18 @@ mod android {
             self.0.run_mobile_plugin::<serde_json::Value>("openSystemUpdates", serde_json::json!({}))?;
             Ok(())
         }
+        pub fn can_install(&self) -> Result<bool> {
+            let v: serde_json::Value = self.0.run_mobile_plugin("canInstall", serde_json::json!({}))?;
+            Ok(v["value"].as_bool().unwrap_or(false))
+        }
+        pub fn allow_installs(&self) -> Result<()> {
+            self.0.run_mobile_plugin::<serde_json::Value>("allowInstalls", serde_json::json!({}))?;
+            Ok(())
+        }
+        pub fn launch(&self, package_name: &str) -> Result<()> {
+            self.0.run_mobile_plugin::<serde_json::Value>("launch", serde_json::json!({ "packageName": package_name }))?;
+            Ok(())
+        }
     }
 }
 
@@ -79,6 +91,15 @@ mod android {
             Ok(false)
         }
         pub fn hide_secondary(&self) -> Result<()> {
+            Ok(())
+        }
+        pub fn can_install(&self) -> Result<bool> {
+            Ok(true)
+        }
+        pub fn allow_installs(&self) -> Result<()> {
+            Ok(())
+        }
+        pub fn launch(&self, _package_name: &str) -> Result<()> {
             Ok(())
         }
         pub fn open_system_updates(&self) -> Result<()> {

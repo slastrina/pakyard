@@ -10,12 +10,17 @@
 #[cfg(desktop)]
 mod agents;
 mod assets;
+mod catalog;
 #[cfg(desktop)]
 mod cli;
 #[cfg(desktop)]
 mod desktop;
 mod exec;
 mod install;
+#[cfg(desktop)]
+mod launch;
+#[cfg(desktop)]
+mod popover;
 mod managers;
 mod platform;
 #[cfg(desktop)]
@@ -692,11 +697,94 @@ pub(crate) async fn refresh_tray(app: &AppHandle) {
 
 /// The window's count of everything waiting (apps and every package manager), for the tray.
 #[tauri::command]
-async fn set_update_count(app: AppHandle, count: usize) {
+async fn set_update_count(app: AppHandle, count: usize, parts: Option<Vec<(String, usize)>>) {
     #[cfg(desktop)]
-    desktop::UPDATE_COUNT.store(count, std::sync::atomic::Ordering::Relaxed);
-    let _ = count;
+    {
+        desktop::UPDATE_COUNT.store(count, std::sync::atomic::Ordering::Relaxed);
+        *popover::PARTS.lock().unwrap_or_else(|e| e.into_inner()) = parts.clone().unwrap_or_default();
+        let _ = app.emit_to("popover", "popover-show", ());
+    }
+    let _ = (count, parts);
     refresh_tray(&app).await;
+}
+
+/// Everything the popover shows.
+#[tauri::command]
+async fn popover_state(state: St<'_>) -> Res<serde_json::Value> {
+    #[cfg(desktop)]
+    {
+        let s = state.store.lock().await.data.settings.clone();
+        let apps: Vec<_> = if s.tray_apps {
+            s.launcher.iter().enumerate().filter(|(_, it)| it.menu).map(|(i, it)| serde_json::json!({ "index": i, "key": it.key, "name": it.name, "path": it.path, "names": it.names, "command": it.command.is_some() })).collect()
+        } else {
+            vec![]
+        };
+        let newer = updates::is_newer(&s.update_latest, updates::CURRENT);
+        return Ok(serde_json::json!({
+            "count": desktop::UPDATE_COUNT.load(std::sync::atomic::Ordering::Relaxed),
+            "parts": *popover::PARTS.lock().unwrap_or_else(|e| e.into_inner()),
+            "apps": apps,
+            "trayApps": s.tray_apps,
+            "layout": if s.tray_layout == "list" { "list" } else { "grid" },
+            "launcher": s.launcher.len(),
+            "theme": s.theme,
+            "version": updates::CURRENT,
+            "newer": newer.then_some(s.update_latest.clone()),
+        }));
+    }
+    #[allow(unreachable_code)]
+    {
+        let _ = state;
+        Err("No popover here".into())
+    }
+}
+
+/// A popover button: "updates", "open", "discover", "launcher", "settings" or "check".
+#[tauri::command]
+async fn popover_do(app: AppHandle, action: String) {
+    #[cfg(desktop)]
+    {
+        popover::hide(&app);
+        desktop::show_main(&app);
+        if action != "open" {
+            let _ = app.emit_to("main", "navigate", action.clone());
+        }
+    }
+    let _ = (app, action);
+}
+
+/// An installed app's icon, as a data URL (macOS and Linux).
+#[tauri::command]
+async fn app_icon(path: String) -> Option<String> {
+    #[cfg(desktop)]
+    return tokio::task::spawn_blocking(move || popover::icon(&path)).await.ok().flatten();
+    #[allow(unreachable_code)]
+    {
+        let _ = path;
+        None
+    }
+}
+
+/// The popover's Grid / List switch.
+#[tauri::command]
+async fn popover_layout(app: AppHandle, layout: String) {
+    let l = if layout == "list" { "list" } else { "grid" };
+    with_settings(&app, |s| s.tray_layout = l.into()).await;
+    let _ = app.emit_to("main", "apps-changed", ());
+}
+
+#[tauri::command]
+async fn popover_fit(app: AppHandle, height: f64) {
+    #[cfg(desktop)]
+    popover::fit(&app, height);
+    let _ = (app, height);
+}
+
+#[tauri::command]
+async fn popover_hide(app: AppHandle) {
+    #[cfg(desktop)]
+    popover::hide(&app);
+    let _ = app;
 }
 
 #[derive(Serialize)]
@@ -1052,6 +1140,232 @@ async fn merge_inbox(handle: &AppHandle, state: &AppState) {
     let _ = (handle, state);
 }
 
+// ── Discover and the launcher ────────────────────────────────────────────────────────
+
+/// Every app list that's turned on, resolved for this system; `force` fetches them again.
+#[tauri::command]
+async fn catalog_get(state: St<'_>, force: bool) -> Res<Vec<catalog::Catalog>> {
+    let (official, custom) = {
+        let s = state.store.lock().await;
+        (s.data.settings.catalogs_official, s.data.settings.catalogs.clone())
+    };
+    Ok(catalog::load(&state.http, official, &custom, force).await)
+}
+
+/// Checks a list someone wants to add: its name and how many apps it has.
+#[tauri::command]
+async fn catalog_probe(state: St<'_>, input: String) -> Res<serde_json::Value> {
+    let (name, apps) = catalog::probe(&state.http, &input).await?;
+    Ok(serde_json::json!({ "name": name, "apps": apps }))
+}
+
+#[derive(Serialize, Default)]
+#[serde(rename_all = "camelCase")]
+struct Have {
+    /// How it's installed: a source kind ("brew", "release", …), or None when it was only
+    /// found on disk.
+    via: Option<String>,
+    version: Option<String>,
+    path: Option<String>,
+    /// The tracked app, for a release.
+    app_id: Option<String>,
+    /// Android: its package, to open it.
+    package: Option<String>,
+}
+
+/// What's installed among the Discover apps, by app key: through which source, and where.
+#[tauri::command]
+async fn catalog_status(handle: AppHandle, state: St<'_>) -> Res<std::collections::HashMap<String, Have>> {
+    let (official, custom, tracked) = {
+        let s = state.store.lock().await;
+        (s.data.settings.catalogs_official, s.data.settings.catalogs.clone(), s.data.apps.clone())
+    };
+    let cats = catalog::load(&state.http, official, &custom, false).await;
+    let apps: Vec<&catalog::App> = cats.iter().flat_map(|c| c.lists.iter().flat_map(|l| l.apps.iter())).collect();
+    let mut wanted: Vec<&'static str> = vec![];
+    for a in &apps {
+        for r in a.routes.iter().filter(|r| r.available && r.action == "install") {
+            if let Some(m) = catalog::manager_of(&r.kind) {
+                if !wanted.contains(&m) {
+                    wanted.push(m);
+                }
+            }
+        }
+    }
+    let lists = futures_util::future::join_all(wanted.iter().map(|m| async move {
+        let list = match managers::get(m) {
+            Some(mm) => mm.list(&Scope::default()).await.unwrap_or_default(),
+            None => vec![],
+        };
+        (*m, list)
+    }))
+    .await;
+    #[cfg(desktop)]
+    let found = {
+        let names: Vec<(String, Vec<String>)> = apps.iter().filter(|a| a.supported && a.launcher).map(|a| (a.key.clone(), vec![a.name.clone(), a.id.clone()])).collect();
+        tokio::task::spawn_blocking(move || launch::locate_all(&names)).await.unwrap_or_default()
+    };
+    let mut out = std::collections::HashMap::new();
+    for a in apps {
+        let mut h = Have::default();
+        for r in &a.routes {
+            if r.kind == "release" {
+                if let Some(t) = tracked.iter().find(|t| t.repo.host == "github.com" && t.repo.path.eq_ignore_ascii_case(&r.id)) {
+                    h.app_id = Some(t.id.clone());
+                    if t.installed_version.is_some() {
+                        h.via = Some("release".into());
+                        h.version = t.installed_version.clone();
+                        h.path = t.installed_path.clone();
+                        h.package = t.options.android_package.clone();
+                        break;
+                    }
+                }
+            } else if r.kind == "play" {
+                #[cfg(target_os = "android")]
+                {
+                    use tauri_plugin_apk::ApkExt;
+                    if let Ok(info) = handle.apk().package_info(&r.id) {
+                        if info.installed {
+                            h.via = Some("play".into());
+                            h.version = info.version_name.clone();
+                            h.package = Some(r.id.clone());
+                            break;
+                        }
+                    }
+                }
+            } else if let Some(m) = catalog::manager_of(&r.kind) {
+                let want = r.id.rsplit('/').next().unwrap_or(&r.id).to_ascii_lowercase();
+                if let Some((_, l)) = lists.iter().find(|(x, _)| *x == m) {
+                    if let Some(p) = l.iter().find(|p| p.id.eq_ignore_ascii_case(&want) || p.id.eq_ignore_ascii_case(&r.id)) {
+                        h.via = Some(r.kind.clone());
+                        h.version = p.version.clone();
+                        break;
+                    }
+                }
+            }
+        }
+        #[cfg(desktop)]
+        if h.path.is_none() {
+            h.path = found.get(&a.key).cloned();
+        }
+        if h.via.is_some() || h.path.is_some() || h.app_id.is_some() {
+            out.insert(a.key.clone(), h);
+        }
+    }
+    let _ = handle;
+    Ok(out)
+}
+
+/// Opens an installed app: from `path` when it's still there, otherwise wherever one of
+/// `names` is found. Android opens `package`. Returns where it was opened from.
+#[tauri::command]
+async fn app_open(handle: AppHandle, path: Option<String>, names: Vec<String>, package: Option<String>) -> Res<Option<String>> {
+    #[cfg(target_os = "android")]
+    {
+        use tauri_plugin_apk::ApkExt;
+        let pkg = package.ok_or("Pakyard doesn't know this app's package")?;
+        handle.apk().launch(&pkg).map_err(err)?;
+        let _ = (path, names);
+        return Ok(None);
+    }
+    #[cfg(desktop)]
+    {
+        let _ = (&handle, &package);
+        let p = path.map(PathBuf::from).filter(|p| p.exists()).or_else(|| {
+            let n: Vec<&str> = names.iter().map(String::as_str).collect();
+            launch::locate(&n)
+        });
+        let p = p.ok_or_else(|| format!("Couldn't find {} on this computer", names.first().map(String::as_str).unwrap_or("it")))?;
+        launch::open(&p)?;
+        return Ok(Some(p.to_string_lossy().into_owned()));
+    }
+    #[allow(unreachable_code)]
+    {
+        let _ = (handle, path, names, package);
+        Err("Opening apps isn't supported here".into())
+    }
+}
+
+/// Opens a launcher item (an app, or a command), remembering where an app was found.
+pub(crate) async fn open_launcher_item(app: &AppHandle, key: &str) -> Result<(), String> {
+    let it = read_settings(app, |s| s.launcher.iter().find(|x| x.key == key).cloned()).await.ok_or("That app isn't in the launcher any more")?;
+    #[cfg(desktop)]
+    {
+        if let Some(line) = it.command.as_deref().filter(|c| !c.trim().is_empty()) {
+            return launch::run_command(line, it.dir.as_deref(), it.terminal, &it.name);
+        }
+        let found = it.path.as_deref().map(PathBuf::from).filter(|p| p.exists()).or_else(|| {
+            let mut names: Vec<&str> = vec![it.name.as_str()];
+            names.extend(it.names.iter().map(String::as_str));
+            launch::locate(&names)
+        });
+        let p = found.ok_or_else(|| format!("Couldn't find {} on this computer", it.name))?;
+        launch::open(&p)?;
+        let p = p.to_string_lossy().into_owned();
+        if it.path.as_deref() != Some(p.as_str()) {
+            with_settings(app, |s| {
+                if let Some(x) = s.launcher.iter_mut().find(|x| x.key == it.key) {
+                    x.path = Some(p);
+                }
+            })
+            .await;
+        }
+        return Ok(());
+    }
+    #[cfg(target_os = "android")]
+    {
+        use tauri_plugin_apk::ApkExt;
+        let pkg = it.package.ok_or("Pakyard doesn't know this app's package")?;
+        return app.apk().launch(&pkg).map_err(err);
+    }
+    #[allow(unreachable_code)]
+    {
+        let _ = it;
+        Err("Opening apps isn't supported here".into())
+    }
+}
+
+#[tauri::command]
+async fn launcher_open(app: AppHandle, key: String) -> Res<()> {
+    open_launcher_item(&app, &key).await
+}
+
+/// Android: whether Pakyard may install apps, and the settings screen that allows it.
+#[tauri::command]
+async fn install_permission(handle: AppHandle, ask: bool) -> Res<bool> {
+    #[cfg(target_os = "android")]
+    {
+        use tauri_plugin_apk::ApkExt;
+        if ask {
+            handle.apk().allow_installs().map_err(err)?;
+        }
+        return handle.apk().can_install().map_err(err);
+    }
+    #[allow(unreachable_code)]
+    {
+        let _ = (handle, ask);
+        Ok(true)
+    }
+}
+
+/// Fetches app lists that are a day old, then tells the window.
+fn spawn_catalog_refresh(handle: AppHandle, state: Arc<AppState>) {
+    tauri::async_runtime::spawn(async move {
+        tokio::time::sleep(std::time::Duration::from_secs(20)).await;
+        loop {
+            let (official, custom) = {
+                let s = state.store.lock().await;
+                (s.data.settings.catalogs_official, s.data.settings.catalogs.clone())
+            };
+            if (official || !custom.is_empty()) && catalog::stale(official, &custom) {
+                catalog::load(&state.http, official, &custom, false).await;
+                let _ = handle.emit("catalog-changed", ());
+            }
+            tokio::time::sleep(std::time::Duration::from_secs(3600)).await;
+        }
+    });
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     let mut builder = tauri::Builder::default();
@@ -1085,9 +1399,11 @@ pub fn run() {
                 let _ = platform::search_path();
             });
             let dir = app.path().app_data_dir()?;
+            catalog::set_dir(dir.clone());
             let state = Arc::new(AppState { store: Mutex::new(Store::load(dir)), http: sources::client() });
             app.manage(state.clone());
             spawn_background_checks(app.handle().clone(), state.clone());
+            spawn_catalog_refresh(app.handle().clone(), state.clone());
             tauri::async_runtime::spawn(updates::run(app.handle().clone()));
             {
                 let (h, st) = (app.handle().clone(), state.clone());
@@ -1099,6 +1415,8 @@ pub fn run() {
                 cli::setup::refresh();
                 let settings = state.store.blocking_lock().data.settings.clone();
                 desktop::create_tray(app.handle(), &settings)?;
+                #[cfg(not(feature = "store"))]
+                popover::create(app.handle())?;
                 #[cfg(target_os = "macos")]
                 desktop::app_menu(app.handle())?;
                 desktop::set_autostart(app.handle(), settings.launch_at_login);
@@ -1109,6 +1427,13 @@ pub fn run() {
             Ok(())
         })
         .on_window_event(|window, event| {
+            #[cfg(desktop)]
+            if window.label() == "popover" {
+                if let tauri::WindowEvent::Focused(false) = event {
+                    popover::blurred(window.app_handle());
+                }
+                return;
+            }
             // With the tray on, closing the window leaves Pakyard running in the menu bar.
             #[cfg(desktop)]
             if let tauri::WindowEvent::CloseRequested { api, .. } = event {
@@ -1135,6 +1460,18 @@ pub fn run() {
             pm_search,
             pm_run,
             pm_sources,
+            catalog_get,
+            popover_state,
+            popover_do,
+            popover_hide,
+            popover_fit,
+            launcher_open,
+            popover_layout,
+            app_icon,
+            catalog_probe,
+            catalog_status,
+            app_open,
+            install_permission,
             workspace_add,
             workspace_remove,
             project_check,

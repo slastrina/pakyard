@@ -1,0 +1,126 @@
+{
+  "schema": 1,
+  "id": "utilities",
+  "name": "Utilities",
+  "description": "Small tools that make a computer nicer to use.",
+  "icon": "tool",
+  "apps": [
+    {
+      "id": "localsend",
+      "name": "LocalSend",
+      "description": "Send files to nearby devices over your own network, no account.",
+      "homepage": "https://localsend.org",
+      "platforms": [
+        "macos",
+        "windows",
+        "linux",
+        "android"
+      ],
+      "sources": {
+        "release": "localsend/localsend",
+        "brew": "localsend",
+        "winget": "LocalSend.LocalSend",
+        "flatpak": "org.localsend.localsend_app",
+        "play": "org.localsend.localsend_app"
+      }
+    },
+    {
+      "id": "keepassxc",
+      "name": "KeePassXC",
+      "description": "A password manager that keeps your passwords in a file you own.",
+      "homepage": "https://keepassxc.org",
+      "sources": {
+        "release": "keepassxreboot/keepassxc",
+        "brew": "keepassxc",
+        "winget": "KeePassXCTeam.KeePassXC",
+        "flatpak": "org.keepassxc.KeePassXC"
+      }
+    },
+    {
+      "id": "bitwarden",
+      "name": "Bitwarden",
+      "description": "An open-source password manager that syncs.",
+      "homepage": "https://bitwarden.com",
+      "sources": {
+        "brew": "bitwarden",
+        "winget": "Bitwarden.Bitwarden",
+        "flatpak": "com.bitwarden.desktop",
+        "play": "com.x8bit.bitwarden"
+      }
+    },
+    {
+      "id": "flameshot",
+      "name": "Flameshot",
+      "description": "Screenshots with arrows, blur and text, fast.",
+      "homepage": "https://flameshot.org",
+      "sources": {
+        "release": "flameshot-org/flameshot",
+        "brew": "flameshot",
+        "winget": "Flameshot.Flameshot",
+        "flatpak": "org.flameshot.Flameshot"
+      }
+    },
+    {
+      "id": "balena-etcher",
+      "name": "balenaEtcher",
+      "description": "Flash OS images to SD cards and USB drives safely.",
+      "homepage": "https://etcher.balena.io",
+      "sources": {
+        "release": "balena-io/etcher",
+        "brew": "etcher",
+        "winget": "Balena.Etcher"
+      }
+    },
+    {
+      "id": "rectangle",
+      "name": "Rectangle",
+      "description": "Move and resize windows with keyboard shortcuts.",
+      "homepage": "https://rectangleapp.com",
+      "platforms": [
+        "macos"
+      ],
+      "sources": {
+        "release": "rxhanson/Rectangle",
+        "brew": "rectangle"
+      }
+    },
+    {
+      "id": "stats",
+      "name": "Stats",
+      "description": "CPU, memory, network and battery in the menu bar.",
+      "homepage": "https://github.com/exelban/stats",
+      "platforms": [
+        "macos"
+      ],
+      "sources": {
+        "release": "exelban/stats",
+        "brew": "stats"
+      }
+    },
+    {
+      "id": "powertoys",
+      "name": "PowerToys",
+      "description": "Microsoft's power-user tools for Windows: FancyZones, PowerRename and more.",
+      "homepage": "https://learn.microsoft.com/windows/powertoys/",
+      "platforms": [
+        "windows"
+      ],
+      "sources": {
+        "release": "microsoft/PowerToys",
+        "winget": "Microsoft.PowerToys"
+      }
+    },
+    {
+      "id": "7zip",
+      "name": "7-Zip",
+      "description": "Open and make zip, 7z, rar and other archives.",
+      "homepage": "https://www.7-zip.org",
+      "platforms": [
+        "windows"
+      ],
+      "sources": {
+        "winget": "7zip.7zip"
+      }
+    }
+  ]
+}

@@ -1,0 +1,87 @@
+{
+  "schema": 1,
+  "id": "internet",
+  "name": "Browsers & chat",
+  "description": "Browse, message and download.",
+  "icon": "globe",
+  "apps": [
+    {
+      "id": "firefox",
+      "name": "Firefox",
+      "description": "Mozilla's independent web browser.",
+      "homepage": "https://www.mozilla.org/firefox/",
+      "sources": {
+        "brew": "firefox",
+        "winget": "Mozilla.Firefox",
+        "flatpak": "org.mozilla.firefox"
+      }
+    },
+    {
+      "id": "brave",
+      "name": "Brave",
+      "description": "A Chromium browser that blocks ads and trackers.",
+      "homepage": "https://brave.com",
+      "sources": {
+        "brew": "brave-browser",
+        "winget": "Brave.Brave",
+        "flatpak": "com.brave.Browser"
+      }
+    },
+    {
+      "id": "zen",
+      "name": "Zen Browser",
+      "description": "A calm Firefox-based browser with vertical tabs.",
+      "homepage": "https://zen-browser.app",
+      "sources": {
+        "release": "zen-browser/desktop",
+        "brew": "zen",
+        "winget": "Zen-Team.Zen-Browser",
+        "flatpak": "app.zen_browser.zen"
+      }
+    },
+    {
+      "id": "signal",
+      "name": "Signal",
+      "description": "Private messaging, end to end encrypted.",
+      "homepage": "https://signal.org",
+      "sources": {
+        "brew": "signal",
+        "winget": "OpenWhisperSystems.Signal",
+        "flatpak": "org.signal.Signal"
+      }
+    },
+    {
+      "id": "element",
+      "name": "Element",
+      "description": "Secure chat on the Matrix network.",
+      "homepage": "https://element.io",
+      "sources": {
+        "brew": "element",
+        "winget": "Element.Element",
+        "flatpak": "im.riot.Riot"
+      }
+    },
+    {
+      "id": "discord",
+      "name": "Discord",
+      "description": "Voice, video and text chat for communities.",
+      "homepage": "https://discord.com",
+      "sources": {
+        "brew": "discord",
+        "winget": "Discord.Discord",
+        "flatpak": "com.discordapp.Discord"
+      }
+    },
+    {
+      "id": "qbittorrent",
+      "name": "qBittorrent",
+      "description": "An ad-free BitTorrent client.",
+      "homepage": "https://www.qbittorrent.org",
+      "sources": {
+        "brew": "qbittorrent",
+        "winget": "qBittorrent.qBittorrent",
+        "flatpak": "org.qbittorrent.qBittorrent"
+      }
+    }
+  ]
+}

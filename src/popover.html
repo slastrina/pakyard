@@ -1,0 +1,46 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Pakyard</title>
+  <link rel="stylesheet" href="popover.css">
+  <script type="module" src="popover.js"></script>
+</head>
+<body>
+  <div class="panel" id="panel">
+    <header>
+      <img src="mark.svg" alt="" width="22" height="22">
+      <span class="word">pak<b>yard</b></span>
+      <button class="iokig" id="iokig" title="More small, useful apps from iokig">by <b>iokig</b></button>
+      <button class="icon-btn" id="settings" title="Settings" aria-label="Settings">
+        <svg viewBox="0 0 20 20" aria-hidden="true"><path d="M10 6.5a3.5 3.5 0 1 0 0 7 3.5 3.5 0 0 0 0-7Zm7.4 4.6-1.6-.3a6 6 0 0 1-.6 1.5l.9 1.3-1.6 1.6-1.3-.9a6 6 0 0 1-1.5.6l-.3 1.6H9.1l-.3-1.6a6 6 0 0 1-1.5-.6l-1.3.9-1.6-1.6.9-1.3a6 6 0 0 1-.6-1.5l-1.6-.3V8.9l1.6-.3c.1-.5.3-1 .6-1.5l-.9-1.3 1.6-1.6 1.3.9c.5-.3 1-.5 1.5-.6l.3-1.6h2.3l.3 1.6c.5.1 1 .3 1.5.6l1.3-.9 1.6 1.6-.9 1.3c.3.5.5 1 .6 1.5l1.6.3v2.2Z" fill="none" stroke="currentColor" stroke-width="1.3"/></svg>
+      </button>
+    </header>
+
+    <section class="updates" id="updates"></section>
+
+    <section class="apps" id="apps-section">
+      <div class="apps-head">
+        <h2>Your apps</h2>
+        <div class="seg" id="layout" role="group" aria-label="Show apps as">
+          <button data-layout="grid" title="Icons" aria-label="Icons"><svg viewBox="0 0 16 16" aria-hidden="true"><rect x="2" y="2" width="5" height="5" rx="1.3"/><rect x="9" y="2" width="5" height="5" rx="1.3"/><rect x="2" y="9" width="5" height="5" rx="1.3"/><rect x="9" y="9" width="5" height="5" rx="1.3"/></svg></button>
+          <button data-layout="list" title="List" aria-label="List"><svg viewBox="0 0 16 16" aria-hidden="true"><rect x="2" y="2.5" width="3" height="3" rx=".8"/><rect x="2" y="6.5" width="3" height="3" rx=".8"/><rect x="2" y="10.5" width="3" height="3" rx=".8"/><rect x="6.5" y="3.25" width="7.5" height="1.5" rx=".75"/><rect x="6.5" y="7.25" width="7.5" height="1.5" rx=".75"/><rect x="6.5" y="11.25" width="7.5" height="1.5" rx=".75"/></svg></button>
+        </div>
+        <button class="link" id="edit">Edit</button>
+      </div>
+      <label class="search" id="search-wrap">
+        <svg viewBox="0 0 20 20" aria-hidden="true"><circle cx="9" cy="9" r="5.5" fill="none" stroke="currentColor" stroke-width="1.5"/><path d="m13.2 13.2 3.3 3.3" stroke="currentColor" stroke-width="1.5" stroke-linecap="round"/></svg>
+        <input id="search" placeholder="Open an app…" autocomplete="off" spellcheck="false">
+      </label>
+      <div class="grid" id="grid"></div>
+    </section>
+
+    <footer>
+      <button class="foot-btn" id="open">Open Pakyard</button>
+      <button class="foot-btn" id="discover">Discover apps</button>
+      <span class="ver" id="ver"></span>
+    </footer>
+  </div>
+</body>
+</html>

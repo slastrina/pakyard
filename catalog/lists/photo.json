@@ -1,0 +1,119 @@
+{
+  "schema": 1,
+  "id": "photo",
+  "name": "Photo & design",
+  "description": "Edit photos, draw, design and model in 3D.",
+  "icon": "photo",
+  "apps": [
+    {
+      "id": "gimp",
+      "name": "GIMP",
+      "description": "A free image editor for retouching, compositing and painting.",
+      "homepage": "https://www.gimp.org",
+      "sources": {
+        "brew": "gimp",
+        "winget": "GIMP.GIMP.3",
+        "flatpak": "org.gimp.GIMP"
+      }
+    },
+    {
+      "id": "krita",
+      "name": "Krita",
+      "description": "Digital painting for illustrators and concept artists.",
+      "homepage": "https://krita.org",
+      "sources": {
+        "brew": "krita",
+        "winget": "KDE.Krita",
+        "flatpak": "org.kde.krita"
+      }
+    },
+    {
+      "id": "inkscape",
+      "name": "Inkscape",
+      "description": "Vector graphics: logos, illustrations and diagrams.",
+      "homepage": "https://inkscape.org",
+      "sources": {
+        "brew": "inkscape",
+        "winget": "Inkscape.Inkscape",
+        "flatpak": "org.inkscape.Inkscape"
+      }
+    },
+    {
+      "id": "darktable",
+      "name": "darktable",
+      "description": "A raw photo workflow and darkroom.",
+      "homepage": "https://www.darktable.org",
+      "sources": {
+        "release": "darktable-org/darktable",
+        "brew": "darktable",
+        "winget": "darktable.darktable",
+        "flatpak": "org.darktable.Darktable"
+      }
+    },
+    {
+      "id": "rawtherapee",
+      "name": "RawTherapee",
+      "description": "Raw photo processing with fine control.",
+      "homepage": "https://www.rawtherapee.com",
+      "sources": {
+        "brew": "rawtherapee",
+        "winget": "RawTherapee.RawTherapee",
+        "flatpak": "com.rawtherapee.RawTherapee"
+      }
+    },
+    {
+      "id": "digikam",
+      "name": "digiKam",
+      "description": "Organise, tag and edit a large photo library.",
+      "homepage": "https://www.digikam.org",
+      "sources": {
+        "brew": "digikam",
+        "winget": "KDE.digiKam",
+        "flatpak": "org.kde.digikam"
+      }
+    },
+    {
+      "id": "upscayl",
+      "name": "Upscayl",
+      "description": "Upscale images with AI, on your own computer.",
+      "homepage": "https://upscayl.org",
+      "sources": {
+        "release": "upscayl/upscayl",
+        "brew": "upscayl",
+        "winget": "Upscayl.Upscayl",
+        "flatpak": "org.upscayl.Upscayl"
+      }
+    },
+    {
+      "id": "artcraft",
+      "name": "ArtCraft",
+      "description": "An open-source crafting engine for artists, designers and filmmakers: images, video and 3D scenes with AI, under your control.",
+      "homepage": "https://github.com/storytold/artcraft",
+      "sources": {
+        "release": "storytold/artcraft",
+        "brew": "artcraft"
+      }
+    },
+    {
+      "id": "blender",
+      "name": "Blender",
+      "description": "3D modelling, animation, rendering and video.",
+      "homepage": "https://www.blender.org",
+      "sources": {
+        "brew": "blender",
+        "winget": "BlenderFoundation.Blender",
+        "flatpak": "org.blender.Blender"
+      }
+    },
+    {
+      "id": "figma",
+      "name": "Figma",
+      "description": "Interface design and prototyping, together.",
+      "homepage": "https://www.figma.com",
+      "sources": {
+        "brew": "figma",
+        "winget": "Figma.Figma"
+      }
+    }
+  ]
+}

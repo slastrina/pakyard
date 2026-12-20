@@ -1,0 +1,25 @@
+name: Catalog
+
+# Checks the Discover lists: their shape, and that every source they name exists.
+on:
+  pull_request:
+    paths: ["catalog/**"]
+  push:
+    branches: [main]
+    paths: ["catalog/**"]
+
+permissions:
+  contents: read
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Check the lists
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: python3 catalog/check.py --online

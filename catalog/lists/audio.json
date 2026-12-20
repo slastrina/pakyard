@@ -1,0 +1,84 @@
+{
+  "schema": 1,
+  "id": "audio",
+  "name": "Audio & music",
+  "description": "Record, edit, compose and listen.",
+  "icon": "audio",
+  "apps": [
+    {
+      "id": "audacity",
+      "name": "Audacity",
+      "description": "Record and edit audio.",
+      "homepage": "https://www.audacityteam.org",
+      "sources": {
+        "release": "audacity/audacity",
+        "brew": "audacity",
+        "winget": "Audacity.Audacity",
+        "flatpak": "org.audacityteam.Audacity"
+      }
+    },
+    {
+      "id": "musescore",
+      "name": "MuseScore",
+      "description": "Write and play sheet music.",
+      "homepage": "https://musescore.org",
+      "sources": {
+        "brew": "musescore",
+        "winget": "Musescore.Musescore",
+        "flatpak": "org.musescore.MuseScore"
+      }
+    },
+    {
+      "id": "lmms",
+      "name": "LMMS",
+      "description": "Make music: a free digital audio workstation.",
+      "homepage": "https://lmms.io",
+      "sources": {
+        "brew": "lmms",
+        "winget": "LMMS.LMMS",
+        "flatpak": "io.lmms.LMMS"
+      }
+    },
+    {
+      "id": "reaper",
+      "name": "REAPER",
+      "description": "A fast, affordable DAW with a generous trial.",
+      "homepage": "https://www.reaper.fm",
+      "sources": {
+        "brew": "reaper",
+        "winget": "Cockos.REAPER"
+      }
+    },
+    {
+      "id": "surge-xt",
+      "name": "Surge XT",
+      "description": "A free hybrid synthesizer, standalone or as a plugin.",
+      "homepage": "https://surge-synthesizer.github.io",
+      "sources": {
+        "brew": "surge-xt",
+        "winget": "SurgeSynth.SurgeXT"
+      }
+    },
+    {
+      "id": "spotify",
+      "name": "Spotify",
+      "description": "Music and podcasts.",
+      "homepage": "https://www.spotify.com",
+      "sources": {
+        "brew": "spotify",
+        "winget": "Spotify.Spotify",
+        "flatpak": "com.spotify.Client"
+      }
+    },
+    {
+      "id": "strawberry",
+      "name": "Strawberry",
+      "description": "A music player and library organiser for your own files.",
+      "homepage": "https://www.strawberrymusicplayer.org",
+      "sources": {
+        "brew": "strawberry",
+        "flatpak": "org.strawberrymusicplayer.strawberry"
+      }
+    }
+  ]
+}

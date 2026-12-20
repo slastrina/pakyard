@@ -1,0 +1,220 @@
+{
+  "schema": 1,
+  "id": "ai",
+  "name": "AI tools",
+  "description": "Chat apps, coding agents, AI editors and terminals, and local models you run yourself.",
+  "icon": "spark",
+  "apps": [
+    {
+      "id": "claude",
+      "name": "Claude",
+      "description": "Anthropic's Claude on the desktop: chat, projects, and work with your files and apps.",
+      "homepage": "https://claude.ai/download",
+      "sources": {
+        "brew": "claude",
+        "winget": "Anthropic.Claude"
+      }
+    },
+    {
+      "id": "claude-code",
+      "name": "Claude Code",
+      "description": "Anthropic's coding agent for the terminal: it reads your code, runs commands and makes changes.",
+      "homepage": "https://claude.com/product/claude-code",
+      "launcher": false,
+      "sources": {
+        "brew": "claude-code",
+        "npm": "@anthropic-ai/claude-code"
+      }
+    },
+    {
+      "id": "chatgpt",
+      "name": "ChatGPT",
+      "description": "OpenAI's ChatGPT as a desktop app.",
+      "homepage": "https://openai.com/chatgpt/desktop/",
+      "sources": {
+        "brew": "chatgpt",
+        "winget": "OpenAI.ChatGPT"
+      }
+    },
+    {
+      "id": "codex",
+      "name": "Codex",
+      "description": "OpenAI's coding agent that runs in your terminal.",
+      "homepage": "https://github.com/openai/codex",
+      "launcher": false,
+      "sources": {
+        "brew": "codex",
+        "winget": "OpenAI.Codex",
+        "npm": "@openai/codex"
+      }
+    },
+    {
+      "id": "antigravity",
+      "name": "Google Antigravity",
+      "description": "Google's agent-first IDE: plan, build and check work with AI agents.",
+      "homepage": "https://antigravity.google",
+      "sources": {
+        "brew": "antigravity",
+        "winget": "Google.Antigravity"
+      }
+    },
+    {
+      "id": "gemini-cli",
+      "name": "Gemini CLI",
+      "description": "Google's Gemini as a coding agent in your terminal.",
+      "homepage": "https://github.com/google-gemini/gemini-cli",
+      "launcher": false,
+      "sources": {
+        "formula": "gemini-cli",
+        "npm": "@google/gemini-cli"
+      }
+    },
+    {
+      "id": "cursor",
+      "name": "Cursor",
+      "description": "An AI code editor: write, edit and chat about your code.",
+      "homepage": "https://www.cursor.com",
+      "sources": {
+        "brew": "grok-build-app",
+        "winget": "Anysphere.Cursor"
+      }
+    },
+    {
+      "id": "kiro",
+      "name": "Kiro",
+      "description": "An agentic IDE with spec-driven development.",
+      "homepage": "https://kiro.dev",
+      "sources": {
+        "brew": "kiro"
+      }
+    },
+    {
+      "id": "devin-desktop",
+      "name": "Devin Desktop",
+      "description": "An agentic IDE with a command centre for AI agents.",
+      "homepage": "https://devin.ai/desktop",
+      "sources": {
+        "brew": "devin-desktop"
+      }
+    },
+    {
+      "id": "cmux",
+      "name": "cmux",
+      "description": "A Ghostty-based terminal with vertical tabs and notifications for AI coding agents.",
+      "homepage": "https://www.cmux.dev",
+      "platforms": [
+        "macos"
+      ],
+      "sources": {
+        "brew": "cmux"
+      }
+    },
+    {
+      "id": "rex",
+      "name": "Rex",
+      "description": "A terminal built for working alongside AI agents: sessions, panes and commands they can drive.",
+      "homepage": "https://www.superlogical.com",
+      "platforms": [
+        "macos"
+      ],
+      "sources": {
+        "web": "https://www.superlogical.com"
+      }
+    },
+    {
+      "id": "warp",
+      "name": "Warp",
+      "description": "A modern terminal with AI built in.",
+      "homepage": "https://www.warp.dev",
+      "sources": {
+        "brew": "warp"
+      }
+    },
+    {
+      "id": "lm-studio",
+      "name": "LM Studio",
+      "description": "Find, download and run local language models, with a built-in chat and API server.",
+      "homepage": "https://lmstudio.ai",
+      "sources": {
+        "brew": "lm-studio",
+        "winget": "ElementLabs.LMStudio"
+      }
+    },
+    {
+      "id": "ollama",
+      "name": "Ollama",
+      "description": "Run large language models on your own computer.",
+      "homepage": "https://ollama.com",
+      "sources": {
+        "brew": "ollama-app",
+        "winget": "Ollama.Ollama",
+        "formula": "ollama"
+      }
+    },
+    {
+      "id": "omlx",
+      "name": "oMLX",
+      "description": "Fast local LLM serving for Apple Silicon, managed from the menu bar.",
+      "homepage": "https://omlx.ai",
+      "platforms": [
+        "macos"
+      ],
+      "sources": {
+        "release": "jundot/omlx"
+      }
+    },
+    {
+      "id": "jan",
+      "name": "Jan",
+      "description": "An offline AI chat app: local models, or your own API keys.",
+      "homepage": "https://jan.ai",
+      "sources": {
+        "release": "janhq/jan",
+        "brew": "jan",
+        "winget": "Jan.Jan",
+        "flatpak": "ai.jan.Jan"
+      }
+    },
+    {
+      "id": "anythingllm",
+      "name": "AnythingLLM",
+      "description": "Private AI chat over your own documents, local or with any model.",
+      "homepage": "https://anythingllm.com",
+      "sources": {
+        "brew": "anythingllm"
+      }
+    },
+    {
+      "id": "msty",
+      "name": "Msty",
+      "description": "Run and compare local and online models in one app.",
+      "homepage": "https://msty.app",
+      "sources": {
+        "brew": "msty"
+      }
+    },
+    {
+      "id": "tokenrunway",
+      "name": "Tokenrunway",
+      "description": "How much AI runway is left: every AI subscription and API allowance in the menu bar.",
+      "homepage": "https://iokig.com/tokenrunway",
+      "sources": {
+        "release": "slastrina/tokenrunway",
+        "brew": "slastrina/tap/tokenrunway"
+      }
+    },
+    {
+      "id": "third-eye",
+      "name": "Third Eye",
+      "description": "A local AI that can see your screen and use your Mac, and asks before anything risky.",
+      "homepage": "https://iokig.com/third-eye",
+      "platforms": [
+        "macos"
+      ],
+      "sources": {
+        "release": "slastrina/third-eye",
+        "brew": "slastrina/tap/third-eye"
+      }
+    }
+  ]
+}

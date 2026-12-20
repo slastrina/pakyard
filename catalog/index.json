@@ -1,0 +1,51 @@
+{
+  "schema": 1,
+  "name": "Pakyard",
+  "description": "The lists that come with Pakyard. Add an app or a list with a pull request.",
+  "lists": [
+    {
+      "id": "iokig",
+      "file": "lists/iokig.json"
+    },
+    {
+      "id": "dev",
+      "file": "lists/dev.json"
+    },
+    {
+      "id": "ai",
+      "file": "lists/ai.json"
+    },
+    {
+      "id": "video",
+      "file": "lists/video.json"
+    },
+    {
+      "id": "photo",
+      "file": "lists/photo.json"
+    },
+    {
+      "id": "audio",
+      "file": "lists/audio.json"
+    },
+    {
+      "id": "productivity",
+      "file": "lists/productivity.json"
+    },
+    {
+      "id": "utilities",
+      "file": "lists/utilities.json"
+    },
+    {
+      "id": "internet",
+      "file": "lists/internet.json"
+    },
+    {
+      "id": "games",
+      "file": "lists/games.json"
+    },
+    {
+      "id": "systems",
+      "file": "lists/systems.json"
+    }
+  ]
+}
