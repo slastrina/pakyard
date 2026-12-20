@@ -168,6 +168,9 @@ Pakyard tells you and lets you pick a different name, like `please`.
 - **Projects**: add a folder and Pakyard spots `package.json`, `pnpm-lock.yaml`,
   `yarn.lock`, `pyproject.toml` (Poetry or uv), `requirements.txt` or a `.venv`, then lists
   installed packages, outdated ones, and lets you add, remove and upgrade in place.
+- **What's changed**: click any package's name or version for its release notes since your
+  version (from its GitHub, GitLab or Codeberg releases, or winget's own notes), plus its
+  homepage, source and changelog.
 - **Live activity drawer** streams each command's output as it runs.
 - **Background checks** and notifications when a tracked app has a new release.
 - **Import and export** your list (JSON, or one repository link per line).

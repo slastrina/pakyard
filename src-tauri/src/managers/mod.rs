@@ -10,6 +10,7 @@ use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
 
 mod dev;
+pub mod details;
 mod linux;
 mod mac;
 pub mod sources;

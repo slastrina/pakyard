@@ -545,13 +545,19 @@ function pkgRow(p, { manager, dir, mode, installedIds }) {
     if (mode !== "updates" && !mgrMeta(manager)?.system) actions += `<button class="btn small ghost danger" data-act="uninstall" data-pkg='${data}'>Remove</button>`;
   }
   return `<div class="row" data-manager="${esc(manager)}" data-dir="${esc(dir || "")}">
-    <div><div class="name">${esc(p.name)}${kindTag}</div>${meta ? `<div class="meta">${esc(meta)}</div>` : ""}</div>
-    ${verCell(p.version, p.latest, mode !== "search")}
+    <div class="pkg-open" data-details='${data}' title="Details and what's changed"><div class="name">${esc(p.name)}${kindTag}</div>${meta ? `<div class="meta">${esc(meta)}</div>` : ""}</div>
+    <span class="pkg-open" data-details='${data}' title="What's changed">${verCell(p.version, p.latest, mode !== "search")}</span>
     <div class="actions">${actions}</div>
   </div>`;
 }
 
 function wirePkgActions(root) {
+  for (const el of root.querySelectorAll("[data-details]")) {
+    el.onclick = () => {
+      const row = el.closest(".row");
+      pkgDetails(row.dataset.manager, row.dataset.dir || null, JSON.parse(el.dataset.details));
+    };
+  }
   for (const b of root.querySelectorAll("[data-act]")) {
     b.onclick = async () => {
       const row = b.closest(".row");
@@ -566,6 +572,61 @@ function wirePkgActions(root) {
       const verb = { install: "Installing", uninstall: "Removing", upgrade: "Updating" }[act];
       await runTask({ manager, dir, action: act, pkg, title: `${verb} ${pkg.name} (${m?.name || manager})` });
     };
+  }
+}
+
+// A package's details: what's changed since the installed version, and where it lives.
+async function pkgDetails(manager, dir, p) {
+  const m = mgrMeta(manager);
+  const up = p.latest && p.latest !== p.version;
+  const ver = up ? `${esc(short(p.version) || "–")} → <b>${esc(short(p.latest))}</b>` : esc(short(p.version || p.latest || ""));
+  const shown = modal({
+    title: p.name,
+    sub: `${esc(m?.name || manager)}${p.name !== p.id ? ` · <code>${esc(p.id)}</code>` : ""}${ver ? ` · ${ver}` : ""}`,
+    body: `<div id="pd" class="loading">${spinner} Looking up what's changed…</div>`,
+    actions: [
+      ...(up ? [{ label: "Update", value: "upgrade", kind: "primary" }] : []),
+      ...(p.version && !m?.system ? [{ label: "Remove", value: "uninstall", kind: "ghost danger" }] : []),
+      { label: "Close", value: "close", kind: up ? "ghost" : "primary" },
+    ],
+  });
+  invoke("pm_details", { manager, package: p })
+    .then((d) => {
+      const el = $("#pd");
+      if (!el) return;
+      el.className = "pkg-details";
+      const L = d.links;
+      const link = (label, url) => (url ? `<a href="#" data-href="${esc(url)}">${label}</a>` : "");
+      const links = [link("Homepage", L.homepage), link("Source", L.repository), link(manager === "brew" && /Homebrew\/homebrew-/.test(L.changelog || "") ? "Homebrew history" : "Changelog", L.changelog)].filter(Boolean).join(" · ");
+      let html = "";
+      // 9.1 → 9.1_1: Homebrew rebuilt the same version (a new dependency, a packaging fix).
+      const base = (v) => String(v || "").split(",")[0].replace(/_\d+$/, "");
+      if (manager === "brew" && up && base(p.version) === base(p.latest)) html += `<p class="notice">Same ${esc(p.name)} ${esc(base(p.latest))}, rebuilt by Homebrew (usually because something it depends on changed).</p>`;
+      if (L.description || p.description) html += `<p class="pd-desc">${esc(L.description || p.description)}</p>`;
+      if (links) html += `<p class="pd-links">${links}</p>`;
+      if (d.releases.length) {
+        html += `<h4>${d.newer ? `What's new since ${esc(short(p.version))}` : "Recent releases"}</h4>`;
+        html += d.releases
+          .map((r) => `<h5 class="rn-head">${esc(r.version)}${r.title && r.title !== r.version && !r.title.endsWith(r.version) ? ` <small class="pd-title">${esc(r.title)}</small>` : ""}<small>${esc(r.date || "")}</small></h5><div class="md selectable">${r.notes.trim() ? md(r.notes) : "<p>No notes for this one.</p>"}</div>`)
+          .join("");
+      } else if (L.notes) {
+        html += `<h4>Release notes</h4><div class="md selectable">${md(L.notes)}</div>`;
+      } else {
+        html += `<p class="meta">${d.error ? esc(d.error) : `${esc(m?.name || manager)} doesn't link to release notes for this package.`}${L.changelog || L.repository ? " Try the links above." : ""}</p>`;
+      }
+      el.innerHTML = html;
+      for (const a of el.querySelectorAll("a[data-href]")) a.onclick = (e) => { e.preventDefault(); invoke("open_url", { url: a.dataset.href }); };
+      for (const a of el.querySelectorAll("a[data-ext]")) a.onclick = (e) => { e.preventDefault(); invoke("open_url", { url: a.href }); };
+    })
+    .catch((e) => {
+      const el = $("#pd");
+      if (el) el.outerHTML = `<div class="notice bad selectable">${esc(String(e))}</div>`;
+    });
+  const v = await shown;
+  if (v === "upgrade" || v === "uninstall") {
+    if (v === "uninstall" && !(await confirmBox(`Remove ${p.name}?`, `${esc(m?.name || manager)} will uninstall it${dir ? ` from ${esc(dir)}` : ""}.`))) return;
+    const verb = v === "upgrade" ? "Updating" : "Removing";
+    await runTask({ manager, dir, action: v, pkg: p, title: `${verb} ${p.name} (${m?.name || manager})` });
   }
 }
 
@@ -1742,7 +1803,9 @@ function md(text) {
     esc(t)
       .replace(/`([^`]+)`/g, "<code>$1</code>")
       .replace(/\*\*([^*]+)\*\*/g, "<strong>$1</strong>")
-      .replace(/\[([^\]]+)\]\((https:\/\/[^)\s"]+)\)/g, '<a href="$2" data-ext>$1</a>');
+      .replace(/\[([^\]]+)\]\((https:\/\/[^)\s"]+)\)/g, '<a href="$2" data-ext>$1</a>')
+      // Bare links (a pull request, a compare view): clickable, shown without the scheme.
+      .replace(/(^|[\s(])(https:\/\/[^\s<)"]+)/g, (_, pre, url) => `${pre}<a href="${url}" data-ext>${url.replace(/^https:\/\//, "")}</a>`);
   const out = [];
   let list = false, code = null;
   for (const line of String(text).split("\n")) {

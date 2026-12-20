@@ -566,6 +566,61 @@ enum Action {
     RemoveSource,
 }
 
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct ReleaseNote {
+    version: String,
+    title: String,
+    date: Option<String>,
+    notes: String,
+    url: String,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct PackageDetails {
+    links: managers::details::Links,
+    /// Releases newer than the installed version (or the latest few when it's current).
+    releases: Vec<ReleaseNote>,
+    /// The releases are newer than what's installed.
+    newer: bool,
+    error: Option<String>,
+}
+
+/// A package's details: links, and release notes from its repository when it has one.
+#[tauri::command]
+async fn pm_details(state: St<'_>, manager: String, package: Package) -> Res<PackageDetails> {
+    let links = managers::details::links(&manager, &package).await;
+    let mut out = PackageDetails { links, releases: vec![], newer: false, error: None };
+    let Some(repo) = out.links.repository.as_deref().and_then(|r| sources::parse(r).ok()) else { return Ok(out) };
+    let tokens = state.tokens().await;
+    match sources::releases(&state.http, &repo, &tokens).await {
+        Ok(list) => {
+            let installed = package.version.as_deref().map(|v| v.split(',').next().unwrap_or(v).to_string());
+            let pre_ok = installed.as_deref().is_some_and(|v| v.contains('-'));
+            let list: Vec<_> = list.into_iter().filter(|r| pre_ok || !r.prerelease).collect();
+            let newer: Vec<_> = match &installed {
+                Some(v) => list.iter().filter(|r| version::is_newer(&r.version, v)).take(15).collect(),
+                None => vec![],
+            };
+            out.newer = !newer.is_empty();
+            let pick: Vec<_> = if newer.is_empty() { list.iter().take(5).collect() } else { newer };
+            out.releases = pick
+                .into_iter()
+                .map(|r| ReleaseNote {
+                    version: r.version.clone(),
+                    title: r.title.clone(),
+                    date: r.published_at.as_deref().map(|d| d.chars().take(10).collect()),
+                    notes: r.notes.chars().take(20_000).collect(),
+                    url: r.html_url.clone(),
+                })
+                .collect();
+        }
+        Err(e) => out.error = Some(e.to_string()),
+    }
+    Ok(out)
+}
+
 /// Where a manager's packages come from: its taps, repositories, remotes or registries.
 #[tauri::command]
 async fn pm_sources(manager: String, dir: Option<String>) -> Res<Vec<managers::sources::Source>> {
@@ -1625,6 +1680,7 @@ pub fn run() {
             pm_search,
             pm_run,
             pm_sources,
+            pm_details,
             catalog_get,
             popover_state,
             popover_do,
