@@ -959,11 +959,14 @@ async function appDetails(id) {
         : ""
     }
     ${r ? `<h4 style="margin:18px 0 6px">${esc(r.title)} <span class="tag">${esc(r.version)}</span></h4><div class="notes selectable">${esc(r.notes || "No release notes.").slice(0, 6000)}</div>` : ""}`;
+  // How it would be uninstalled here (none when Pakyard doesn't know where it went).
+  const plan = a.options.trackOnly || state.snap.edition === "store" ? { how: "none" } : await invoke("app_uninstall", { id, confirm: false }).catch(() => ({ how: "none" }));
   const choice = await modal({
     title: a.name,
     sub: `${esc(a.repo.path)} · checked ${ago(a.lastChecked)}${a.installedPath ? ` · ${esc(a.installedPath)}` : ""}`,
     body,
     actions: [
+      ...(plan.how !== "none" ? [{ label: "Uninstall…", value: "uninstall", kind: "ghost danger" }] : []),
       { label: "Stop tracking", value: "remove", kind: "ghost danger" },
       { label: "Open page", value: "open", kind: "ghost" },
       ...(a.installedPath && !isMobile() ? [{ label: "Show", value: "reveal", kind: "ghost" }] : []),
@@ -985,8 +988,29 @@ async function appDetails(id) {
     ],
   });
   if (!choice) return;
-  if (choice === "remove") {
-    if (await confirmBox(`Stop tracking ${a.name}?`, "The app stays installed; Pakyard just stops watching it.", "Stop tracking")) {
+  if (choice === "uninstall") {
+    const what = {
+      trash: [`Uninstall ${a.name}?`, `Pakyard moves <code>${esc(plan.path || "")}</code> to the Trash and stops tracking it. You can put it back from the Trash.`, "Move to Trash"],
+      settings: [`Uninstall ${a.name}?`, "Windows removes apps from Settings → Apps: Pakyard opens it there. Stop tracking it here once it's gone.", "Open Settings"],
+      android: [`Uninstall ${a.name}?`, "Android asks you to confirm. Afterwards it shows here as not installed; Stop tracking takes it off the list.", "Uninstall"],
+    }[plan.how];
+    if (what && (await confirmBox(...what))) {
+      try {
+        const done = await invoke("app_uninstall", { id, confirm: true });
+        if (done.how === "trash") {
+          state.snap.apps = state.snap.apps.filter((x) => x.id !== id);
+          toast(`${a.name} is in the Trash`);
+        }
+        renderNav();
+        rerender();
+        refreshHave?.();
+      } catch (e) {
+        toast(String(e), true);
+      }
+    }
+  } else if (choice === "remove") {
+    const how = plan.how === "none" ? " Pakyard doesn't know where it's installed, so remove it the usual way." : " To remove it as well, use Uninstall instead.";
+    if (await confirmBox(`Stop tracking ${a.name}?`, `The app stays installed; Pakyard just stops watching it.${how}`, "Stop tracking")) {
       await invoke("app_remove", { id });
       state.snap.apps = state.snap.apps.filter((x) => x.id !== id);
       renderNav();

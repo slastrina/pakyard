@@ -139,6 +139,14 @@ class ApkPlugin(private val activity: Activity) : Plugin(activity) {
     }
 
     @Command
+    fun uninstall(invoke: Invoke) {
+        val args = invoke.parseArgs(PackageArgs::class.java)
+        val intent = Intent(Intent.ACTION_DELETE, Uri.parse("package:${args.packageName}")).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+        activity.startActivity(intent)
+        invoke.resolve()
+    }
+
+    @Command
     fun canInstall(invoke: Invoke) {
         val ok = Build.VERSION.SDK_INT < Build.VERSION_CODES.O || activity.packageManager.canRequestPackageInstalls()
         val ret = JSObject()

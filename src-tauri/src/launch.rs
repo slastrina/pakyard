@@ -282,6 +282,38 @@ pub fn run_command(line: &str, dir: Option<&str>, terminal: bool, title: &str) -
     Err("No terminal app found: turn off \"Open in a terminal\" to run it in the background".into())
 }
 
+/// Moves something Pakyard installed to the Trash (macOS, Linux; deleted when there's no
+/// trash). Windows apps are removed through their own uninstaller instead.
+pub fn trash(p: &str) -> Result<(), String> {
+    #[cfg(target_os = "macos")]
+    {
+        let script = format!("tell application \"Finder\" to delete POSIX file \"{}\"", p.replace('\\', "\\\\").replace('"', "\\\""));
+        let ok = std::process::Command::new("/usr/bin/osascript").args(["-e", &script]).output().map_err(|e| e.to_string())?;
+        if !ok.status.success() {
+            return Err(String::from_utf8_lossy(&ok.stderr).trim().to_string());
+        }
+        return Ok(());
+    }
+    #[cfg(target_os = "linux")]
+    {
+        if crate::platform::find_program("gio").is_some() && std::process::Command::new("gio").args(["trash", p]).status().is_ok_and(|s| s.success()) {
+        } else {
+            std::fs::remove_file(p).map_err(|e| e.to_string())?;
+        }
+        // The launcher entry Pakyard made for an AppImage.
+        if let Some(home) = crate::platform::home_dir() {
+            let stem = std::path::Path::new(p).file_stem().map(|s| s.to_string_lossy().to_lowercase()).unwrap_or_default();
+            let _ = std::fs::remove_file(PathBuf::from(home).join(format!(".local/share/applications/pakyard-{stem}.desktop")));
+        }
+        return Ok(());
+    }
+    #[allow(unreachable_code)]
+    {
+        let _ = p;
+        Err("remove it from Settings → Apps".into())
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -302,6 +302,75 @@ async fn app_remove(state: St<'_>, id: String) -> Res<()> {
     state.save().await
 }
 
+/// How an app from releases gets uninstalled here.
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct UninstallPlan {
+    /// "trash" (moved to the Trash: `path`), "settings" (Windows: Settings → Apps), "android"
+    /// (the system's uninstall prompt), or "none" (Pakyard doesn't know where it went).
+    how: &'static str,
+    path: Option<String>,
+}
+
+fn uninstall_plan(app: &store::TrackedApp) -> UninstallPlan {
+    if cfg!(target_os = "android") {
+        return match &app.options.android_package {
+            Some(_) => UninstallPlan { how: "android", path: None },
+            None => UninstallPlan { how: "none", path: None },
+        };
+    }
+    if cfg!(windows) {
+        return UninstallPlan { how: "settings", path: None };
+    }
+    // Only what Pakyard put there itself (an app bundle, an AppImage, a download): never a
+    // file a package manager owns.
+    let path = app.installed_path.clone().filter(|p| std::path::Path::new(p).exists());
+    #[cfg(target_os = "macos")]
+    let path = path.or_else(|| {
+        launch::locate(&[app.name.as_str(), app.repo.name()])
+            .filter(|p| p.extension().is_some_and(|x| x == "app"))
+            .map(|p| p.to_string_lossy().into_owned())
+    });
+    match path {
+        Some(p) => UninstallPlan { how: "trash", path: Some(p) },
+        None => UninstallPlan { how: "none", path: None },
+    }
+}
+
+/// Uninstalls an app from releases: with `confirm` false it only says how it would; with
+/// `confirm` true it does it, and stops tracking it unless Windows or Android still have to
+/// finish (they ask the user themselves).
+#[tauri::command]
+async fn app_uninstall(handle: AppHandle, state: St<'_>, id: String, confirm: bool) -> Res<UninstallPlan> {
+    let app = state.store.lock().await.data.apps.iter().find(|a| a.id == id).cloned().ok_or("That app is gone")?;
+    let plan = uninstall_plan(&app);
+    if !confirm {
+        return Ok(plan);
+    }
+    match plan.how {
+        "trash" => {
+            #[cfg(desktop)]
+            launch::trash(plan.path.as_deref().unwrap_or_default())?;
+            state.store.lock().await.data.apps.retain(|a| a.id != id);
+            state.save().await?;
+        }
+        "settings" => {
+            use tauri_plugin_opener::OpenerExt;
+            handle.opener().open_url("ms-settings:appsfeatures", None::<&str>).map_err(err)?;
+        }
+        "android" => {
+            #[cfg(target_os = "android")]
+            {
+                use tauri_plugin_apk::ApkExt;
+                handle.apk().uninstall(app.options.android_package.as_deref().unwrap_or_default()).map_err(err)?;
+            }
+        }
+        _ => return Err(format!("Pakyard doesn't know where {} is installed: remove it the usual way, then Stop tracking", app.name)),
+    }
+    let _ = handle;
+    Ok(plan)
+}
+
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct AppEdit {
@@ -1546,6 +1615,7 @@ pub fn run() {
             app_add,
             apps_check,
             app_remove,
+            app_uninstall,
             app_edit,
             app_install,
             app_reveal,

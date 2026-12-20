@@ -64,6 +64,10 @@ mod android {
             self.0.run_mobile_plugin::<serde_json::Value>("launch", serde_json::json!({ "packageName": package_name }))?;
             Ok(())
         }
+        pub fn uninstall(&self, package_name: &str) -> Result<()> {
+            self.0.run_mobile_plugin::<serde_json::Value>("uninstall", serde_json::json!({ "packageName": package_name }))?;
+            Ok(())
+        }
     }
 }
 
@@ -100,6 +104,9 @@ mod android {
             Ok(())
         }
         pub fn launch(&self, _package_name: &str) -> Result<()> {
+            Ok(())
+        }
+        pub fn uninstall(&self, _package_name: &str) -> Result<()> {
             Ok(())
         }
         pub fn open_system_updates(&self) -> Result<()> {
