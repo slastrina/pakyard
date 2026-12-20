@@ -178,6 +178,9 @@ Pakyard tells you and lets you pick a different name, like `please`.
   virtual machines…) that install the best way for each system. Add your own lists.
 - **Launcher and menu bar panel**: your apps and commands, one click away; ⌘Q keeps Pakyard in
   the menu bar.
+- **Notifications on a Rattleboard**: send them to the desktop, a
+  [Rattleboard](https://iokig.com/rattleboard) split-flap board (this computer's, or one on your
+  network by its pair link), or both. If the board can't be reached, the desktop gets it.
 - **System updates** next to everything else: macOS Software Update, Windows Update,
   Microsoft Store apps and Linux firmware (fwupd).
 - **Menu bar / system tray** icon with the update count, **start at login**, background

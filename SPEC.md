@@ -129,6 +129,15 @@ shell for `$PATH` once (4 s timeout) and adds the usual install locations.
 - Welcome (`showWelcome`): shown while settings.welcome < WELCOME, for new and upgrading users.
 - Missing package managers can be installed with one that exists (`BOOTSTRAP` in app.js).
 
+## Rattleboard notifications (`rattleboard.rs`)
+
+- settings.notifyTo: desktop / rattleboard / both; settings.rattleboard: mode off / local /
+  network, url, name, key (stripped from exports). Every notification goes through `notify()`.
+- Local: `rattleboard --notify <text> --color orange --seconds 30 --source Pakyard` (no key),
+  or the API with this computer's pair link; skipped (desktop instead) when the app's API
+  server doesn't answer on its port from Rattleboard's settings.json. Network: the pair link's
+  key on POST /rattleboard/notify.
+
 ## Data
 
 `<app data>/pakyard.json`: tracked apps (repo, options, installed version, last release),
