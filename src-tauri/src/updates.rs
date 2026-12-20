@@ -281,6 +281,16 @@ pub async fn update_notes() -> Result<Vec<Notes>, String> {
     parse_since(&get(RECENT).await?, since)
 }
 
+/// Every recent release's notes, newest first, for the version history (window and pls).
+pub async fn history() -> Result<Vec<Notes>, String> {
+    parse_since(&get(RECENT).await?, "0.0.0")
+}
+
+#[tauri::command]
+pub async fn release_history() -> Result<Vec<Notes>, String> {
+    history().await
+}
+
 /// How this copy updates: "install" (in place), "homebrew" (`brew upgrade --cask pakyard`) or
 /// "download" (from the release page: a .deb, which apt manages, or a debug build).
 pub fn how() -> &'static str {

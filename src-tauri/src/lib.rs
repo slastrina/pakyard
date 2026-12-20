@@ -1169,6 +1169,7 @@ pub fn run() {
             self_info,
             updates::check_for_updates,
             updates::update_notes,
+            updates::release_history,
             updates::install_update,
             updates::open_update,
         ])

@@ -278,6 +278,7 @@ pub fn main(args: Vec<String>) -> i32 {
                 0
             }
             "version" | "-v" | "-V" | "--version" => version_cmd(&o).await,
+            "changelog" | "notes" | "whatsnew" | "release-notes" => changelog(&o).await,
             other => {
                 // `pls ripgrep` reads as a request to install it, but ask first.
                 say(format!("{} isn't a pls command.", bold(other)));
@@ -334,6 +335,7 @@ fn help() {
         (c("pls source remove <name>"), "remove one"),
         (c("pls tap <user/repo> · pls untap"), "Homebrew taps (also: pls bucket for Scoop, pls remote for Flatpak)"),
         (c("pls managers"), "which package managers pls can use here"),
+        (c("pls version · pls changelog [all | version]"), "this Pakyard, whether a newer one is out, and the release notes"),
         (c("pls open"), "open the Pakyard window"),
         (c("pls completions <zsh|bash|fish|powershell>"), "tab completion for your shell"),
     ];
@@ -1434,6 +1436,47 @@ fn self_route() -> &'static str {
     }
 }
 
+/// Pakyard's release notes: what's newer than this copy, this version's, and with `--all`
+/// (or a version) the ones before.
+async fn changelog(o: &Opts) -> i32 {
+    let list = match updates::history().await {
+        Ok(l) => l,
+        Err(e) => return fail(format!("Couldn't get the release notes: {e}")),
+    };
+    let want = o.rest.first().map(|v| v.trim_start_matches(['v', 'V']).to_string());
+    let pick: Vec<_> = list
+        .iter()
+        .filter(|n| match want.as_deref() {
+            Some("all") => true,
+            Some(v) => n.version == v,
+            // What's newer, and this version's own.
+            None => !updates::is_newer(updates::CURRENT, &n.version),
+        })
+        .collect();
+    if o.json {
+        println!("{}", serde_json::to_string_pretty(&pick).unwrap_or_default());
+        return 0;
+    }
+    if pick.is_empty() {
+        return fail(format!("No release notes for {}", want.unwrap_or_else(|| updates::CURRENT.into())));
+    }
+    for n in pick {
+        let tag = if updates::is_newer(&n.version, updates::CURRENT) {
+            format!(" {}", accent("new"))
+        } else if n.version == updates::CURRENT {
+            format!(" {}", green("yours"))
+        } else {
+            String::new()
+        };
+        println!("{}{tag}  {}", bold(&format!("Pakyard {}", n.version)), dim(&n.date));
+        println!("{}\n", if n.notes.is_empty() { dim("No notes for this one.") } else { n.notes.clone() });
+    }
+    if want.is_none() {
+        say(dim("Older ones: pls changelog all · on the web: github.com/slastrina/pakyard/releases"));
+    }
+    0
+}
+
 async fn version_cmd(o: &Opts) -> i32 {
     let latest = if cfg!(feature = "store") { Ok(None) } else { updates::latest().await.map(Some) };
     if let Ok(Some(v)) = &latest {
@@ -1755,7 +1798,7 @@ fn open_window() -> i32 {
 }
 
 fn completions(o: &Opts) -> i32 {
-    const CMDS: &str = "install uninstall update outdated search list info track untrack run bind unbind shortcuts sources source tap untap managers open completions help version thanks";
+    const CMDS: &str = "install uninstall update outdated search list info track untrack run bind unbind shortcuts sources source tap untap managers open completions help version changelog thanks";
     const MGRS: &str = "brew mas winget choco scoop apt dnf pacman flatpak snap npm pnpm yarn pip pipx poetry uv cargo gem softwareupdate windowsupdate msstore fwupd";
     let opts = format!("--with --dir --system --pre --dry-run --yes --json --cask --formula --dev {}", MGRS.split(' ').map(|m| format!("--{m}")).collect::<Vec<_>>().join(" "));
     let shell = o.rest.first().map(String::as_str).unwrap_or("");

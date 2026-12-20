@@ -1223,7 +1223,7 @@ function renderSettings(soft) {
     </fieldset>`
     }
     <fieldset><legend>About</legend>
-      <div class="set"><div>Pakyard ${esc(state.snap.version)}<p id="self-status">${selfStatus()}</p></div>
+      <div class="set"><div><a href="#" id="self-version" title="Release notes">Pakyard ${esc(state.snap.version)}</a><p id="self-status">${selfStatus()}</p></div>
         <div class="toolbar" style="margin:0">${
           state.snap.edition === "store"
             ? ""
@@ -1518,12 +1518,81 @@ function wireSelfActions() {
       e.target.textContent = "Update and restart";
     }
   });
-  for (const id of ["self-open", "self-notes"]) {
+  $("#self-open")?.addEventListener("click", (e) => {
+    e.preventDefault();
+    invoke("open_update", { url: null });
+  });
+  for (const id of ["self-notes", "self-version"]) {
     $("#" + id)?.addEventListener("click", (e) => {
       e.preventDefault();
-      invoke("open_update", { url: null });
+      releaseNotes();
     });
   }
+}
+
+// A little Markdown for release notes: escaped first, then headings, lists, code, bold and
+// links (https only).
+function md(text) {
+  const inline = (t) =>
+    esc(t)
+      .replace(/`([^`]+)`/g, "<code>$1</code>")
+      .replace(/\*\*([^*]+)\*\*/g, "<strong>$1</strong>")
+      .replace(/\[([^\]]+)\]\((https:\/\/[^)\s"]+)\)/g, '<a href="$2" data-ext>$1</a>');
+  const out = [];
+  let list = false, code = null;
+  for (const line of String(text).split("\n")) {
+    if (line.startsWith("```")) {
+      if (code) { out.push(`<pre>${esc(code.join("\n"))}</pre>`); code = null; } else code = [];
+      continue;
+    }
+    if (code) { code.push(line); continue; }
+    if (/^\s*(-{3,}|\*{3,})\s*$/.test(line)) continue;
+    const li = line.match(/^\s*[-*] (.*)/);
+    if (!li && list) { out.push("</ul>"); list = false; }
+    const h = line.match(/^#{1,4} (.*)/);
+    if (h) out.push(`<h5>${inline(h[1])}</h5>`);
+    else if (li) { if (!list) { out.push("<ul>"); list = true; } out.push(`<li>${inline(li[1])}</li>`); }
+    else if (line.trim()) out.push(`<p>${inline(line)}</p>`);
+  }
+  if (list) out.push("</ul>");
+  if (code) out.push(`<pre>${esc(code.join("\n"))}</pre>`);
+  return out.join("");
+}
+
+// Release notes: anything newer first (marked new), then this version and the ones before.
+async function releaseNotes() {
+  const current = state.snap.version;
+  const shown = modal({
+    title: "Release notes",
+    sub: `You have Pakyard ${esc(current)}`,
+    body: `<div id="rn" class="loading">${spinner} Asking GitHub…</div>`,
+    actions: [
+      { label: "All releases", value: "open", kind: "ghost" },
+      { label: "Close", value: "close", kind: "primary" },
+    ],
+  });
+  try {
+    const list = await invoke("release_history");
+    const el = $("#rn");
+    if (!el) return;
+    el.className = "";
+    el.innerHTML = list.length
+      ? list
+          .map((n) => {
+            const tag = newer(n.version, current) ? '<span class="tag accent">new</span>' : n.version === current ? '<span class="tag good">yours</span>' : "";
+            return `<h4 class="rn-head">${esc(n.version)} ${tag}<small>${esc(n.date)}</small></h4><div class="md selectable">${n.notes ? md(n.notes) : "<p>No notes for this one.</p>"}</div>`;
+          })
+          .join("")
+      : "<p class=\"meta\">No releases published yet.</p>";
+    // Open on this version (or the newest one you don't have yet).
+    const first = el.querySelector(".tag.accent")?.closest("h4") || [...el.querySelectorAll("h4")].find((h) => h.textContent.startsWith(current + " "));
+    first?.scrollIntoView({ block: "start" });
+    for (const a of el.querySelectorAll("a[data-ext]")) a.onclick = (e) => { e.preventDefault(); invoke("open_url", { url: a.href }); };
+  } catch (e) {
+    const el = $("#rn");
+    if (el) el.outerHTML = `<div class="notice bad selectable">${esc(String(e))}</div>`;
+  }
+  if ((await shown) === "open") invoke("open_update", { url: null });
 }
 
 async function selfCheck() {
