@@ -169,3 +169,8 @@ footer { display: flex; align-items: center; gap: 6px; padding-top: 10px; border
 .grid { min-height: 0; }
 header, .updates, footer { flex: none; }
 .app .mono.cmd { background: linear-gradient(145deg, #2b2f38, #14161b); font-family: ui-monospace, Menlo, monospace; font-size: 15px; }
+.apps[hidden] { display: none; }
+.iokig { margin-right: 0; }
+.kofi { margin-right: auto; padding: 2px 8px; border-radius: 99px; font-size: 11px; color: var(--muted); border: 1px solid var(--line); background: var(--card); transition: color 0.12s, border-color 0.12s; }
+.kofi span { color: #ff5e5b; }
+.kofi:hover { color: var(--ink); border-color: rgba(255, 94, 91, 0.5); }

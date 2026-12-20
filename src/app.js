@@ -1233,9 +1233,24 @@ async function removeProject(ws) {
 }
 
 // ── Settings ────────────────────────────────────────────────────────────────────────
+// Every page edits the same settings object, so a save never strands an older copy: only
+// what the backend owns (the last update check) comes back from it.
+/// A fresh snapshot from the backend, keeping the settings object the pages hold.
+function adoptSnapshot(snap) {
+  const s = state.snap?.settings;
+  if (s) {
+    for (const k of Object.keys(s)) if (!(k in snap.settings)) delete s[k];
+    Object.assign(s, snap.settings);
+    snap.settings = s;
+  }
+  state.snap = snap;
+}
+
 async function saveSettings() {
   try {
-    state.snap.settings = await invoke("settings_save", { settings: state.snap.settings });
+    const saved = await invoke("settings_save", { settings: state.snap.settings });
+    const s = state.snap.settings;
+    for (const k of ["updateLastCheck", "updateLatest", "updateUrl"]) s[k] = saved[k];
     applyTheme();
   } catch (e) {
     toast(String(e), true);
@@ -1746,7 +1761,7 @@ async function importList() {
 
 async function afterImport(r) {
   toast(`Added ${r.added} app${r.added === 1 ? "" : "s"}${r.skipped ? `, skipped ${r.skipped}` : ""}`);
-  state.snap = await invoke("snapshot");
+  adoptSnapshot(await invoke("snapshot"));
   renderNav();
   render();
 }
@@ -1764,7 +1779,7 @@ async function exportFile() {
 
 // ── Start ───────────────────────────────────────────────────────────────────────────
 async function start() {
-  state.snap = await invoke("snapshot");
+  adoptSnapshot(await invoke("snapshot"));
   document.documentElement.dataset.os = state.snap.platform.os;
   try {
     const last = JSON.parse(localStorage.getItem("pakyard.view") || "null");
@@ -1825,7 +1840,7 @@ async function start() {
     T.notification.isPermissionGranted().then((ok) => ok || T.notification.requestPermission()).catch(() => {});
   }
   await listen("apps-changed", async () => {
-    state.snap = await invoke("snapshot");
+    adoptSnapshot(await invoke("snapshot"));
     renderNav();
     rerender();
   });
@@ -2215,8 +2230,10 @@ function renderLauncher() {
   const lt = $("#l-tray", el);
   if (lt) lt.onchange = async () => { s.trayApps = lt.checked; await saveSettings(); rerender(); };
   for (const c of el.querySelectorAll(".lcard")) {
-    const i = Number(c.dataset.i);
-    const it = items[i];
+    const key = items[Number(c.dataset.i)].key;
+    const cur = () => state.snap.settings.launcher;
+    const at = () => cur().findIndex((x) => x.key === key);
+    const it = items[Number(c.dataset.i)];
     c.querySelector("[data-open]").onclick = async () => {
       try {
         await invoke("launcher_open", { key: it.key });
@@ -2227,12 +2244,13 @@ function renderLauncher() {
     const m = c.querySelector("[data-menu]");
     if (m) m.onchange = () => setMenu(it.key, m.checked);
     for (const b of c.querySelectorAll("[data-move]")) b.onclick = async () => {
-      const j = i + Number(b.dataset.move);
-      [items[i], items[j]] = [items[j], items[i]];
+      const L = cur(), i = at(), j = i + Number(b.dataset.move);
+      if (i < 0 || j < 0 || j >= L.length) return;
+      [L[i], L[j]] = [L[j], L[i]];
       await saveSettings();
       rerender();
     };
-    c.querySelector("[data-remove]").onclick = async () => { items.splice(i, 1); await saveSettings(); renderNav(); rerender(); };
+    c.querySelector("[data-remove]").onclick = async () => { const i = at(); if (i >= 0) cur().splice(i, 1); await saveSettings(); renderNav(); rerender(); };
   }
   for (const b of el.querySelectorAll("[data-add]")) b.onclick = () => { const a = allApps().find((x) => x.key === b.dataset.add); if (a) togglePin(a, true); };
   if (!Object.keys(state.have).length) refreshHave();

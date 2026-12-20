@@ -58,14 +58,18 @@ function visible() {
 function renderApps() {
   const sec = $("#apps-section");
   const grid = $("#grid");
-  if (!st.trayApps || !st.apps.length) {
+  // Menu bar apps off: no apps section at all, just updates and the footer.
+  sec.hidden = !st.trayApps;
+  if (!st.trayApps) {
+    requestAnimationFrame(fit);
+    return;
+  }
+  if (!st.apps.length) {
     $("#search-wrap").hidden = true;
     $("#edit").hidden = !st.trayApps;
     $("#layout").hidden = true;
     grid.className = "grid empty";
-    grid.innerHTML = st.trayApps
-      ? `<p>Pin apps here from Pakyard's <b>Launcher</b>: each app has a <b>Show in menu bar</b> switch.</p><button class="ghost-btn" id="go-launcher">Choose apps</button>`
-      : `<p>Keep the apps you use most here, one click away.</p><button class="ghost-btn" id="go-launcher">Set up</button>`;
+    grid.innerHTML = `<p>Choose apps for here in Pakyard's <b>Launcher</b>: each one has a <b>Menu bar</b> switch.</p><button class="ghost-btn" id="go-launcher">Choose apps</button>`;
     $("#go-launcher").onclick = () => invoke("popover_do", { action: "launcher" });
     sec.classList.toggle("quiet", true);
     requestAnimationFrame(fit);
@@ -142,6 +146,10 @@ function fit() {
 
 $("#iokig").onclick = () => {
   invoke("open_url", { url: "https://iokig.com" });
+  invoke("popover_hide");
+};
+$("#kofi").onclick = () => {
+  invoke("open_url", { url: "https://ko-fi.com/slastrina" });
   invoke("popover_hide");
 };
 $("#settings").onclick = () => invoke("popover_do", { action: "settings" });
