@@ -233,6 +233,14 @@ async fn check(app: &AppHandle) -> Result<Release, String> {
     Ok(r)
 }
 
+/// The newest published version, for pls (no AppHandle there).
+pub async fn latest() -> Result<String, String> {
+    if let Some(r) = fake_latest() {
+        return Ok(r.version);
+    }
+    Ok(parse_release(&get(LATEST).await?)?.version)
+}
+
 /// Automatic checks: about 30 s after launch, then once a day while the setting is on.
 pub async fn run(app: AppHandle) {
     if cfg!(feature = "store") {

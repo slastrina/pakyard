@@ -18,6 +18,8 @@ use crate::managers::{self, sources as psrc, Manager, Package, Scope};
 use crate::shortcuts::{self, Shortcut};
 use crate::sources;
 use crate::store::{Data, TrackedApp};
+use crate::updates;
+use serde::{Deserialize, Serialize};
 use futures_util::future::join_all;
 use serde_json::json;
 use std::io::{BufRead, IsTerminal, Write};
@@ -236,7 +238,11 @@ pub fn main(args: Vec<String>) -> i32 {
         }
     };
     let rt = tokio::runtime::Builder::new_multi_thread().enable_all().build().expect("runtime");
-    rt.block_on(async {
+    // Meanwhile, see whether a newer Pakyard is out (from the cache, or GitHub once a day),
+    // and mention it after the command's own output.
+    let quiet = o.json || !std::io::stderr().is_terminal() || matches!(cmd.as_str(), "version" | "-v" | "-V" | "--version" | "update" | "upgrade" | "up" | "u" | "outdated" | "updates" | "check" | "_names" | "completions" | "completion");
+    let notice = (!quiet).then(|| rt.spawn(pakyard_newer(false)));
+    let code = rt.block_on(async {
         match cmd.as_str() {
             "install" | "i" | "add" | "get" => install(&o).await,
             "uninstall" | "remove" | "rm" | "delete" => uninstall(&o).await,
@@ -271,10 +277,7 @@ pub fn main(args: Vec<String>) -> i32 {
                 help();
                 0
             }
-            "version" | "-v" | "-V" | "--version" => {
-                println!("pls (Pakyard) {VERSION}");
-                0
-            }
+            "version" | "-v" | "-V" | "--version" => version_cmd(&o).await,
             other => {
                 // `pls ripgrep` reads as a request to install it, but ask first.
                 say(format!("{} isn't a pls command.", bold(other)));
@@ -295,7 +298,13 @@ pub fn main(args: Vec<String>) -> i32 {
                 }
             }
         }
-    })
+    });
+    if let Some(h) = notice {
+        if let Ok(Ok(Some(v))) = rt.block_on(async { tokio::time::timeout(std::time::Duration::from_millis(1500), h).await }) {
+            say(format!("\n{} Pakyard {} is out (you have {}): {}", accent("↑"), bold(&v), updates::CURRENT, accent("pls update pakyard")));
+        }
+    }
+    code
 }
 
 fn help() {
@@ -807,6 +816,8 @@ struct Pending {
     packages: Vec<(&'static dyn Manager, Vec<Package>)>,
     errors: Vec<(&'static dyn Manager, String)>,
     skipped_system: usize,
+    /// A newer Pakyard, when there is one.
+    pakyard: Option<String>,
 }
 
 /// Everything with an update waiting.
@@ -849,7 +860,14 @@ async fn gather(o: &Opts, data: &Data) -> Result<Pending, String> {
         let none = Scope::default();
         join_all(sys.iter().map(|m| m.outdated(&none))).await.into_iter().filter_map(|r| r.ok()).map(|l| l.len()).sum()
     };
-    let (apps, pks, skipped_system) = tokio::join!(apps_fut, pk_fut, sys_fut);
+    let me_fut = async {
+        if want_apps {
+            pakyard_newer(true).await
+        } else {
+            None
+        }
+    };
+    let (apps, pks, skipped_system, pakyard) = tokio::join!(apps_fut, pk_fut, sys_fut, me_fut);
     let mut packages = vec![];
     let mut errors = vec![];
     for (m, r) in pks {
@@ -859,10 +877,14 @@ async fn gather(o: &Opts, data: &Data) -> Result<Pending, String> {
             Err(e) => errors.push((m, short(&e.to_string(), 90))),
         }
     }
-    Ok(Pending { apps, packages, errors, skipped_system })
+    Ok(Pending { apps, packages, errors, skipped_system, pakyard })
 }
 
 fn show_pending(p: &Pending) {
+    if let Some(v) = &p.pakyard {
+        println!("{}", bold("Pakyard"));
+        table(&[vec!["Pakyard".into(), dim(updates::CURRENT), format!("→ {}", green(v)), dim(&format!("via {}", self_route()))]]);
+    }
     if !p.apps.is_empty() {
         println!("{}", bold("Apps from releases"));
         table(
@@ -898,6 +920,7 @@ fn show_pending(p: &Pending) {
 
 fn pending_json(p: &Pending) -> serde_json::Value {
     json!({
+        "pakyard": { "current": updates::CURRENT, "latest": p.pakyard, "updateWith": self_route() },
         "apps": p.apps.iter().map(|(a, r)| json!({ "name": a.name, "repo": a.repo.web_url(), "installed": a.installed_version, "latest": r.version, "trackOnly": a.options.track_only })).collect::<Vec<_>>(),
         "packages": p.packages.iter().map(|(m, l)| json!({ "manager": m.meta().id, "outdated": l })).collect::<Vec<_>>(),
         "errors": p.errors.iter().map(|(m, e)| json!({ "manager": m.meta().id, "error": e })).collect::<Vec<_>>(),
@@ -917,7 +940,7 @@ async fn outdated(o: &Opts) -> i32 {
         println!("{}", serde_json::to_string_pretty(&pending_json(&p)).unwrap_or_default());
         return 0;
     }
-    let n = p.apps.len() + p.packages.iter().map(|(_, l)| l.len()).sum::<usize>();
+    let n = p.apps.len() + p.packages.iter().map(|(_, l)| l.len()).sum::<usize>() + usize::from(p.pakyard.is_some());
     if n == 0 {
         say(format!("{} Everything's up to date.", green("✓")));
     }
@@ -936,7 +959,7 @@ async fn update(o: &Opts) -> i32 {
         Err(e) => return fail(e),
     };
     let installable: Vec<_> = p.apps.iter().filter(|(a, _)| !a.options.track_only).collect();
-    let n = installable.len() + p.packages.iter().map(|(_, l)| l.len()).sum::<usize>();
+    let n = installable.len() + p.packages.iter().map(|(_, l)| l.len()).sum::<usize>() + usize::from(p.pakyard.is_some());
     show_pending(&p);
     if n == 0 {
         say(format!("{} Everything's up to date.", green("✓")));
@@ -971,6 +994,10 @@ async fn update(o: &Opts) -> i32 {
             failed += 1;
         }
     }
+    // Pakyard itself last, so everything else ran on the copy that started.
+    if p.pakyard.is_some() && update_self(o, false).await != 0 {
+        failed += 1;
+    }
     if failed == 0 {
         say(format!("\n{} All done.", green("✓")));
         0
@@ -980,6 +1007,9 @@ async fn update(o: &Opts) -> i32 {
 }
 
 async fn update_one(o: &Opts, data: &Data, thing: &str) -> i32 {
+    if o.with.is_none() && o.dir.is_none() && is_self(thing) {
+        return update_self(o, true).await;
+    }
     if o.with.is_none() && o.dir.is_none() {
         if let Some(a) = find_app(data, thing) {
             return install_release(o, data, &a.repo.web_url()).await;
@@ -1342,6 +1372,174 @@ async fn managers_cmd(o: &Opts) -> i32 {
             .collect::<Vec<_>>(),
     );
     0
+}
+
+// ── Pakyard itself ──────────────────────────────────────────────────────────────────
+
+fn is_self(s: &str) -> bool {
+    matches!(s.to_ascii_lowercase().as_str(), "pakyard" | "pls" | "self" | "slastrina/pakyard")
+}
+
+#[derive(Serialize, Deserialize, Default)]
+struct SelfCheck {
+    latest: String,
+    checked: u64,
+}
+
+fn self_check_path() -> PathBuf {
+    mcp::data_dir().join("pls-version.json")
+}
+
+fn now_ms() -> u64 {
+    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_millis() as u64).unwrap_or(0)
+}
+
+/// The newest Pakyard, when it's newer than this one. Uses what the window or pls last saw
+/// when that's under a day old; otherwise (or with `fresh`) asks GitHub. Respects Settings →
+/// "Check for updates", except when asked directly.
+async fn pakyard_newer(fresh: bool) -> Option<String> {
+    if cfg!(feature = "store") {
+        return None;
+    }
+    let data = mcp::load();
+    if !fresh && !data.settings.update_check {
+        return None;
+    }
+    let cache: SelfCheck = std::fs::read_to_string(self_check_path()).ok().and_then(|t| serde_json::from_str(&t).ok()).unwrap_or_default();
+    let day = 24 * 3600 * 1000;
+    let now = now_ms();
+    let known = [(cache.latest.clone(), cache.checked), (data.settings.update_latest.clone(), data.settings.update_last_check)]
+        .into_iter()
+        .filter(|(v, t)| !v.is_empty() && now.saturating_sub(*t) < day)
+        .max_by_key(|(_, t)| *t)
+        .map(|(v, _)| v);
+    let latest = match known {
+        Some(v) if !fresh => v,
+        _ => {
+            let v = updates::latest().await.ok()?;
+            let _ = std::fs::write(self_check_path(), serde_json::to_vec(&SelfCheck { latest: v.clone(), checked: now }).unwrap_or_default());
+            v
+        }
+    };
+    updates::is_newer(&latest, updates::CURRENT).then_some(latest)
+}
+
+/// How this copy gets updated, in words.
+fn self_route() -> &'static str {
+    match updates::how() {
+        "homebrew" => "Homebrew",
+        "install" => "its signed release",
+        "store" => "the store",
+        _ => "the release page",
+    }
+}
+
+async fn version_cmd(o: &Opts) -> i32 {
+    let latest = if cfg!(feature = "store") { Ok(None) } else { updates::latest().await.map(Some) };
+    if let Ok(Some(v)) = &latest {
+        let _ = std::fs::write(self_check_path(), serde_json::to_vec(&SelfCheck { latest: v.clone(), checked: now_ms() }).unwrap_or_default());
+    }
+    if o.json {
+        let (l, e) = match &latest {
+            Ok(v) => (v.clone(), None),
+            Err(e) => (None, Some(e.clone())),
+        };
+        let newer = l.as_deref().is_some_and(|l| updates::is_newer(l, updates::CURRENT));
+        println!("{}", serde_json::to_string_pretty(&json!({ "version": updates::CURRENT, "latest": l, "newer": newer, "updateWith": updates::how(), "error": e })).unwrap_or_default());
+        return 0;
+    }
+    println!("pls (Pakyard) {VERSION}");
+    match latest {
+        Ok(Some(v)) if updates::is_newer(&v, updates::CURRENT) => {
+            say(format!("{} Pakyard {} is out: {}", accent("↑"), bold(&v), accent("pls update pakyard")));
+        }
+        Ok(Some(_)) => say(dim("✓ That's the newest.")),
+        Ok(None) => {}
+        Err(e) => say(dim(&format!("Couldn't check for a newer one: {e}"))),
+    }
+    0
+}
+
+/// Updates Pakyard: `brew upgrade` for the Homebrew cask, the signed release from GitHub for
+/// a copy that updates itself, otherwise the release page.
+async fn update_self(o: &Opts, check: bool) -> i32 {
+    let latest = if check {
+        match updates::latest().await {
+            Ok(v) if updates::is_newer(&v, updates::CURRENT) => v,
+            Ok(_) => {
+                say(format!("{} Pakyard {} is the newest.", green("✓"), updates::CURRENT));
+                return 0;
+            }
+            Err(e) => return fail(format!("Couldn't check for a newer Pakyard: {e}")),
+        }
+    } else {
+        String::new()
+    };
+    let title = format!("Updating Pakyard {}{}", updates::CURRENT, if latest.is_empty() { String::new() } else { format!(" → {latest}") });
+    match updates::how() {
+        "homebrew" => {
+            let ok = run_change(o, &title, Ok(exec::Cmd::new("brew", &["upgrade", "--cask", "pakyard"]))).await;
+            if ok {
+                0
+            } else {
+                1
+            }
+        }
+        "install" => {
+            if o.dry_run {
+                say(format!("{} download and install Pakyard {latest} from github.com/{}", dim("would"), "slastrina/pakyard"));
+                return 0;
+            }
+            say(format!("{} {}", accent("›"), bold(&title)));
+            let code = install_self().await;
+            if code == 0 {
+                say(dim("  Quit and reopen Pakyard's window to start the new version."));
+            }
+            code
+        }
+        "store" => fail("This copy of Pakyard updates through its store."),
+        _ => {
+            say(format!("Get the new Pakyard from {}", accent(updates::RELEASES)));
+            if !o.yes && std::io::stdin().is_terminal() && ask("Open the release page?", true) {
+                use tauri_plugin_opener::open_url;
+                let _ = open_url(updates::RELEASES, None::<&str>);
+            }
+            0
+        }
+    }
+}
+
+/// Downloads this platform's installer from Pakyard's latest release and installs it the
+/// same way an app from releases is, without adding Pakyard to the tracked apps.
+async fn install_self() -> i32 {
+    let repo = match sources::parse("https://github.com/slastrina/pakyard") {
+        Ok(r) => r,
+        Err(e) => return fail(e.to_string()),
+    };
+    let data = mcp::load();
+    let release = match newest(&repo, &data, false).await {
+        Ok(r) => r,
+        Err(e) => return fail(e),
+    };
+    let ranked = crate::assets::rank(crate::platform::current(), &release.assets, None);
+    let Some((asset, _)) = ranked.first() else { return fail(format!("Pakyard {} has nothing that installs here", release.version)) };
+    let http = sources::client();
+    let r = async {
+        let file = crate::install::download(Out::Terminal, "pls", &http, asset, &repo, None).await?;
+        crate::install::install(Out::Terminal, "pls", &file, "Pakyard").await
+    }
+    .await;
+    match r {
+        Ok(done) if done.handed_off => {
+            say(format!("{} Handed Pakyard {} to the installer: finish there.", green("✓"), release.version));
+            0
+        }
+        Ok(_) => {
+            say(format!("{} Pakyard {} installed.", green("✓"), release.version));
+            0
+        }
+        Err(e) => fail(format!("Pakyard: {e}")),
+    }
 }
 
 // ── Package sources ─────────────────────────────────────────────────────────────────

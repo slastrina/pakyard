@@ -99,6 +99,11 @@ shell for `$PATH` once (4 s timeout) and adds the usual install locations.
   shape (`ppa:` → APT, `copr:` / `.repo` → dnf, `@scope` → npm, `user/repo` → Homebrew,
   `.flatpakrepo` / flathub → Flatpak); the window shows the same as a tab per manager.
   pacman's are listed but changed by editing /etc/pacman.conf.
+- Pakyard's own version: `pls version` asks GitHub; `outdated` / `update` include Pakyard
+  (`update` does it last: `brew upgrade --cask pakyard`, or the release asset through
+  install.rs without tracking it). Other commands print a one-line notice from
+  `pls-version.json` or the window's last check, fetching at most once a day, in parallel
+  with the command and waiting at most 1.5 s after it.
 - macOS ⌘Q hides Pakyard to the menu bar while the tray is on; "Quit Pakyard" in the tray
   menu (or logging out) quits.
 - `pls run`: shortcut → tracked app's installed path → program on PATH → macOS app by name.

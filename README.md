@@ -58,6 +58,7 @@ installs it the native way, and Pakyard tracks it from then on.
 | `pls source remove <name>` | Remove one |
 | `pls tap <user/repo>` / `pls untap` | Homebrew taps (`pls bucket` for Scoop, `pls remote` for Flatpak) |
 | `pls managers` | Which package managers pls can use here, and their versions |
+| `pls version` | This Pakyard's version, and whether a newer one is out |
 | `pls open` | Open the Pakyard window |
 | `pls completions <zsh\|bash\|fish\|powershell>` | Tab completion, including your shortcut names |
 
@@ -105,6 +106,12 @@ $ pls update typescript --dir ~/code/site
 $ pls outdated --json | jq '.packages[].manager'
 $ pls update --system -y                 # everything, OS updates included, no questions
 ```
+
+pls keeps Pakyard itself up to date too: `pls outdated` lists a new Pakyard next to
+everything else, `pls update` includes it (last), and `pls update pakyard` does just that,
+with `brew upgrade` for the Homebrew cask or the signed release otherwise. When a new one is
+out, other commands mention it in one line (checked at most once a day, and never with
+Settings → "Check for updates" off).
 
 Shortcuts are shared with the window (**Settings → Shortcuts for pls run**), and anything
 `pls` installs shows up in Pakyard. If another tool on your PATH is already called `pls`,
