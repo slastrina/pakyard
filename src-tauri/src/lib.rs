@@ -23,6 +23,7 @@ mod launch;
 mod popover;
 mod managers;
 mod platform;
+mod rattleboard;
 #[cfg(desktop)]
 mod shortcuts;
 mod sources;
@@ -817,6 +818,7 @@ async fn export_data(state: St<'_>) -> Res<String> {
     data.settings.github_token = None;
     data.settings.gitlab_token = None;
     data.settings.host_tokens.clear();
+    data.settings.rattleboard.key = None;
     for a in &mut data.apps {
         a.latest = None;
     }
@@ -956,9 +958,106 @@ struct BackgroundOutdated {
     packages: Vec<Package>,
 }
 
-fn notify(handle: &AppHandle, body: String) {
+fn notify_desktop(handle: &AppHandle, body: &str) {
     use tauri_plugin_notification::NotificationExt;
     let _ = handle.notification().builder().title("Pakyard").body(body).show();
+}
+
+/// A notification, wherever Settings sends them: the desktop, a Rattleboard, or both (and the
+/// desktop whenever the board can't be reached).
+async fn notify(handle: &AppHandle, title: &str, items: String) {
+    let (to, board) = read_settings(handle, |s| (s.notify_to.clone(), s.rattleboard.clone())).await;
+    let body = format!("{title}: {items}");
+    rattleboard::deliver(&to, &board, title, &items, || notify_desktop(handle, &body)).await;
+    let _ = handle.emit("rattleboard-status", ());
+}
+
+// ── Rattleboard ─────────────────────────────────────────────────────────────────────
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct RbDetect {
+    /// The Rattleboard app is on this computer.
+    installed: bool,
+    /// And running, with its API server answering.
+    running: bool,
+}
+
+#[tauri::command]
+async fn rattleboard_detect() -> RbDetect {
+    #[cfg(desktop)]
+    {
+        let installed = rattleboard::find_binary().is_some();
+        let running = rattleboard::running(&rattleboard::local_url()).await;
+        return RbDetect { installed: installed || running, running };
+    }
+    #[allow(unreachable_code)]
+    RbDetect { installed: false, running: false }
+}
+
+/// Connects a board: "local" (this computer's Rattleboard; a pair link is optional) or
+/// "network" (a pair link, or an address and key). Checks it answers before saving.
+#[tauri::command]
+async fn rattleboard_connect(app: AppHandle, mode: String, link: Option<String>, url: Option<String>, key: Option<String>) -> Res<rattleboard::Board> {
+    let nonempty = |s: Option<String>| s.map(|x| x.trim().to_string()).filter(|x| !x.is_empty());
+    let pair = nonempty(link).map(|l| rattleboard::parse_pair(&l)).transpose()?;
+    let key = pair.as_ref().map(|p| p.1.clone()).or(nonempty(key));
+    let board = match mode.as_str() {
+        "local" => {
+            let base = rattleboard::local_url();
+            let name = match &key {
+                Some(k) => rattleboard::probe(&base, k).await?,
+                None => {
+                    #[cfg(desktop)]
+                    if rattleboard::find_binary().is_none() && !rattleboard::running(&base).await {
+                        return Err("Rattleboard isn't installed on this computer. Get it from iokig.com/rattleboard.".into());
+                    }
+                    "This computer".into()
+                }
+            };
+            rattleboard::Board { mode, url: base, name, key }
+        }
+        "network" => {
+            let base = match &pair {
+                Some(p) => p.0.clone(),
+                None => rattleboard::normalize_url(&url.unwrap_or_default())?,
+            };
+            let k = key.ok_or("Paste the board's pair link, or its key")?;
+            let name = rattleboard::probe(&base, &k).await?;
+            rattleboard::Board { mode, url: base, name, key: Some(k) }
+        }
+        other => return Err(format!("Unknown mode {other}")),
+    };
+    with_settings(&app, |s| {
+        s.rattleboard = board.clone();
+        if s.notify_to == "desktop" {
+            s.notify_to = "both".into();
+        }
+    })
+    .await;
+    Ok(board)
+}
+
+#[tauri::command]
+async fn rattleboard_test(app: AppHandle) -> Res<()> {
+    let b = read_settings(&app, |s| s.rattleboard.clone()).await;
+    rattleboard::test(&b).await
+}
+
+#[tauri::command]
+async fn rattleboard_disconnect(app: AppHandle) -> Res<()> {
+    with_settings(&app, |s| {
+        s.rattleboard = Default::default();
+        s.notify_to = "desktop".into();
+    })
+    .await;
+    Ok(())
+}
+
+/// The last thing sent (or not), for Settings: { at, text }.
+#[tauri::command]
+fn rattleboard_status() -> Option<serde_json::Value> {
+    rattleboard::status().map(|(at, text)| serde_json::json!({ "at": at, "text": text }))
 }
 
 /// Every `check_every_hours`: tracked apps, and (on desktop, when turned on) every package
@@ -1010,12 +1109,8 @@ fn spawn_background_checks(handle: AppHandle, state: Arc<AppState>) {
                     }
                 }
                 if notify_on && !fresh.is_empty() {
-                    let body = if fresh.len() == 1 {
-                        format!("Update ready: {}", fresh[0])
-                    } else {
-                        format!("Updates ready: {}", fresh.join(", "))
-                    };
-                    notify(&handle, body);
+                    let title = if fresh.len() == 1 { "Update ready" } else { "Updates ready" };
+                    notify(&handle, title, fresh.join(", ")).await;
                 }
             }
             tokio::time::sleep(std::time::Duration::from_secs(300)).await;
@@ -1467,6 +1562,11 @@ pub fn run() {
             popover_fit,
             launcher_open,
             popover_layout,
+            rattleboard_detect,
+            rattleboard_connect,
+            rattleboard_test,
+            rattleboard_disconnect,
+            rattleboard_status,
             app_icon,
             catalog_probe,
             catalog_status,

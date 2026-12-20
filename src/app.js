@@ -1205,6 +1205,70 @@ function renderMissing() {
   };
 }
 
+// ── Rattleboard ─────────────────────────────────────────────────────────────────────
+async function loadRattleboard() {
+  const box = $("#rb-box");
+  const sub = $("#rb-sub");
+  if (!box) return;
+  const s = state.snap.settings;
+  const b = s.rattleboard || { mode: "off" };
+  const st = await invoke("rattleboard_status").catch(() => null);
+  const when = st ? new Date(st.at).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" }) : "";
+  const line = st ? `<p class="meta rb-status${/^Couldn/.test(st.text) ? " bad" : ""}">${esc(st.text)} at ${esc(when)}</p>` : "";
+  if (b.mode === "local" || b.mode === "network") {
+    const where = b.mode === "local" ? "this computer" : b.url.replace(/^https?:\/\//, "");
+    sub.innerHTML = `Connected to <b>${esc(b.name)}</b>${b.name === "This computer" ? "" : ` on ${esc(where)}`}.`;
+    box.innerHTML = `<div class="toolbar" style="margin:0"><button class="btn small" id="rb-test">Send a test</button><button class="btn small ghost" id="rb-off">Disconnect</button></div>${line}`;
+    $("#rb-test").onclick = async (e) => {
+      e.target.disabled = true;
+      try {
+        await invoke("rattleboard_test");
+        toast("Sent to the board");
+      } catch (err) {
+        toast(String(err), true);
+      }
+      loadRattleboard();
+    };
+    $("#rb-off").onclick = async () => {
+      await invoke("rattleboard_disconnect");
+      s.rattleboard = { mode: "off", url: "", name: "", key: null };
+      s.notifyTo = "desktop";
+      renderSettings(false);
+    };
+    return;
+  }
+  const d = isMobile() ? { installed: false, running: false } : await invoke("rattleboard_detect").catch(() => ({ installed: false, running: false }));
+  sub.innerHTML = d.running
+    ? "Rattleboard is running on this computer."
+    : d.installed
+      ? "Rattleboard is installed here, but not running: open it, then use it."
+      : `Not connected. ${isMobile() ? "Pair a board on your network." : "Use a board on your network, or <a href=\"#\" data-href=\"https://iokig.com/rattleboard\">get Rattleboard</a>."}`;
+  box.innerHTML = `${d.installed ? `<button class="btn small primary" id="rb-local">Use this computer's Rattleboard</button>` : ""}
+    <div class="token-row"><input class="field" id="rb-link" placeholder="rattleboard://pair?…" spellcheck="false" autocomplete="off"><button class="btn small" id="rb-net">Connect</button></div>
+    <p class="meta" style="margin:4px 0 0">A pair link comes from the board's Rattleboard → Settings → API server → Copy link.</p>${line}`;
+  for (const a of $("#settings-form").querySelectorAll("#rb-sub a[data-href]")) a.onclick = (e) => { e.preventDefault(); invoke("open_url", { url: a.dataset.href }); };
+  const connect = async (mode, btn) => {
+    const v = $("#rb-link").value.trim();
+    const args = { mode, link: null, url: null, key: null };
+    if (mode === "network" && !v.startsWith("rattleboard://")) return toast("Paste the board's pair link (it starts with rattleboard://pair); it carries the board's key", true);
+    if (v.startsWith("rattleboard://")) args.link = v;
+    btn.disabled = true;
+    btn.innerHTML = spinner;
+    try {
+      s.rattleboard = await invoke("rattleboard_connect", args);
+      if ((s.notifyTo || "desktop") === "desktop") s.notifyTo = "both";
+      toast(`Connected to ${s.rattleboard.name}`);
+      renderSettings(false);
+    } catch (e) {
+      toast(String(e), true);
+      btn.disabled = false;
+      btn.textContent = mode === "local" ? "Use this computer's Rattleboard" : "Connect";
+    }
+  };
+  $("#rb-local")?.addEventListener("click", (e) => connect("local", e.target));
+  $("#rb-net").onclick = (e) => connect("network", e.target);
+}
+
 // ── Projects ────────────────────────────────────────────────────────────────────────
 async function addProject() {
   let dir;
@@ -1295,6 +1359,11 @@ function renderSettings(soft) {
       }
       <div class="set"><div>Notifications<p>A system notification when something new is ready.</p></div>
         <div class="toolbar" style="margin:0"><label class="check"><input type="checkbox" id="s-notify" ${s.notify ? "checked" : ""}> Notify me</label><button class="btn small ghost" id="s-test-note">Test</button></div></div>
+      <div class="set"><div>Send them to<p>The desktop, a <a href="#" data-href="https://iokig.com/rattleboard">Rattleboard</a> split-flap board, or both. When the board can't be reached, the desktop shows it instead.</p></div>
+        <select class="field" id="s-notify-to">${[["desktop", "Desktop"], ["rattleboard", "Rattleboard"], ["both", "Both"]]
+          .map(([v, l]) => `<option value="${v}" ${(s.notifyTo || "desktop") === v ? "selected" : ""}>${l}</option>`)
+          .join("")}</select></div>
+      <div class="set rb-set"><div>Rattleboard<p id="rb-sub">${spinner}</p></div><div id="rb-box" class="rb-box"></div></div>
     </fieldset>
     ${
       isMobile()
@@ -1384,6 +1453,7 @@ function renderSettings(soft) {
   const save = () => {
     s.checkEveryHours = Number($("#s-every").value);
     s.notify = $("#s-notify").checked;
+    if ($("#s-notify-to")) s.notifyTo = $("#s-notify-to").value;
     if ($("#s-managers")) s.checkManagers = $("#s-managers").checked;
     if ($("#s-bg")) s.backgroundAndroid = $("#s-bg").checked;
     if ($("#s-second")) s.secondScreen = $("#s-second").checked;
@@ -1437,6 +1507,7 @@ function renderSettings(soft) {
   };
   $("#s-import").onclick = importFile;
   $("#s-welcome").onclick = () => showWelcome(true);
+  loadRattleboard();
   $("#s-add-cat").onclick = async () => { await addCatalog(); renderSettings(false); };
   $("#s-refresh-cat").onclick = () => { loadCatalog(true); toast("Refreshing the app lists"); };
   for (const b of f.querySelectorAll("[data-del-cat]")) b.onclick = async () => { s.catalogs.splice(Number(b.dataset.delCat), 1); await saveSettings(); loadCatalog(); renderSettings(false); };

@@ -521,3 +521,7 @@ img.tile { filter: drop-shadow(0 2px 4px rgba(0, 0, 0, 0.2)); }
 .add-or { margin: 18px 0 8px; font-size: 12px; text-transform: uppercase; letter-spacing: 0.06em; color: var(--faint); }
 .mono-in { font-family: var(--mono); font-size: 12.5px; }
 .tile.mono.cmd { --h: 210; background: linear-gradient(145deg, #2b2f38, #14161b); font-family: var(--mono); font-size: 20px; }
+.rb-box { display: flex; flex-direction: column; gap: 8px; align-items: flex-end; min-width: 300px; }
+.rb-box .token-row { width: 100%; }
+.rb-status { margin: 4px 0 0; }
+.rb-status.bad { color: var(--bad); }

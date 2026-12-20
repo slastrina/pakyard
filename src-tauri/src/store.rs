@@ -92,6 +92,10 @@ pub struct Settings {
     pub tray_layout: String,
     /// The welcome screens seen, by version: shown again when they gain something new.
     pub welcome: u32,
+    /// Where notifications go: "desktop", "rattleboard" or "both".
+    pub notify_to: String,
+    /// The Rattleboard notifications go to.
+    pub rattleboard: crate::rattleboard::Board,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
@@ -142,6 +146,8 @@ impl Default for Settings {
             tray_apps: false,
             tray_layout: "grid".into(),
             welcome: 0,
+            notify_to: "desktop".into(),
+            rattleboard: Default::default(),
         }
     }
 }
