@@ -433,7 +433,7 @@ async fn app_install(handle: AppHandle, state: St<'_>, id: String, asset: Option
     let task = format!("app:{id}");
     let _ = handle.emit(
         "task",
-        exec::TaskEvent { task: task.clone(), line: Some(format!("Downloading {}", chosen.name)), done: false, ok: true },
+        exec::TaskEvent { task: task.clone(), line: Some(format!("Downloading {}", chosen.name)), done: false, ok: true, warn: false },
     );
     let tokens = state.tokens().await;
     let token = tokens.for_repo(&app.repo).map(String::from);
@@ -448,7 +448,7 @@ async fn app_install(handle: AppHandle, state: St<'_>, id: String, asset: Option
         Err(e) => {
             let _ = handle.emit(
                 "task",
-                exec::TaskEvent { task: task.clone(), line: Some(e.to_string()), done: true, ok: false },
+                exec::TaskEvent { task: task.clone(), line: Some(e.to_string()), done: true, ok: false, warn: false },
             );
             return Err(e.to_string());
         }
@@ -464,6 +464,7 @@ async fn app_install(handle: AppHandle, state: St<'_>, id: String, asset: Option
             }),
             done: true,
             ok: true,
+            warn: false,
         },
     );
     let mut s = state.store.lock().await;
@@ -648,7 +649,7 @@ async fn pm_run(
     action: Action,
     package: Option<Package>,
     source: Option<managers::sources::Source>,
-) -> Res<()> {
+) -> Res<Option<String>> {
     let m = mgr(&manager)?;
     let s = scope(dir);
     let need = || package.as_ref().ok_or_else(|| "Pick a package".to_string());
@@ -668,7 +669,7 @@ async fn pm_run(
         }
     };
     let busy = |e: String| {
-        let _ = handle.emit("task", exec::TaskEvent { task: task.clone(), line: Some(e.clone()), done: true, ok: false });
+        let _ = handle.emit("task", exec::TaskEvent { task: task.clone(), line: Some(e.clone()), done: true, ok: false, warn: false });
         e
     };
     let cmd = cmd.map_err(|e| busy(e.to_string()))?;
@@ -678,7 +679,36 @@ async fn pm_run(
         _ => package.as_ref().map(|p| p.id.clone()),
     };
     let _lock = Running::claim(&manager, s.dir.as_deref(), target).map_err(busy)?;
-    exec::stream(exec::Out::Window(&handle), &task, &cmd).await.map_err(err)
+    let out = exec::Out::Window(&handle);
+    let before = managers::verify::before(m, &s, matches!(action, Action::UpgradeAll)).await;
+    // stream_lines reports its own spawn errors to the window.
+    let mut ran = exec::stream_lines(out, &task, &cmd, false).await.map_err(err)?;
+    let installs = matches!(action, Action::Install | Action::Upgrade);
+    if installs {
+        if let Some((again, why)) = m.retry(&cmd, &ran.lines) {
+            let _ = handle.emit("task", exec::TaskEvent { task: task.clone(), line: Some(why), ..Default::default() });
+            ran = exec::stream_lines(out, &task, &again, false).await.map_err(err)?;
+        }
+    }
+    if !ran.ok {
+        exec::finish(out, &task, format!("Exited with code {}", ran.code.unwrap_or(-1)), false, false);
+        return Err(format!("{} failed", cmd.display()));
+    }
+    let change = match (&action, &package) {
+        (Action::Install, Some(p)) => Some(managers::verify::Change::Install(p)),
+        (Action::Upgrade, Some(p)) => Some(managers::verify::Change::Upgrade(p)),
+        (Action::UpgradeAll, _) => Some(managers::verify::Change::UpgradeAll(before)),
+        _ => None,
+    };
+    let warning = match change {
+        Some(c) => managers::verify::check(m, &s, c).await,
+        None => None,
+    };
+    match &warning {
+        Some(w) => exec::finish(out, &task, format!("⚠ {w}"), true, true),
+        None => exec::finish(out, &task, "Done.".into(), true, false),
+    }
+    Ok(warning)
 }
 
 /// Changes in flight, as (manager, project folder, package; None for everything). A second

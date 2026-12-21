@@ -204,26 +204,74 @@ pub async fn capture(cmd: &Cmd) -> Result<Output> {
     })
 }
 
-#[derive(Clone, Serialize)]
+#[derive(Clone, Default, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct TaskEvent {
     pub task: String,
     pub line: Option<String>,
     pub done: bool,
     pub ok: bool,
+    /// Finished without an error, but it didn't do what it was asked (nothing changed).
+    pub warn: bool,
+}
+
+/// What a streamed change did: its exit status and every line it printed (for the manager to
+/// read: a suggested retry, a warning that exit code 0 hides).
+pub struct Ran {
+    pub ok: bool,
+    pub code: Option<i32>,
+    pub lines: Vec<String>,
+}
+
+/// The first log line: the command, and which copy of the program runs it.
+fn headline(cmd: &Cmd) -> String {
+    let path = crate::platform::find_program(&cmd.program).map(|p| p.to_string_lossy().into_owned());
+    let home = std::env::var("HOME").unwrap_or_default();
+    match path {
+        Some(p) if p != cmd.program => {
+            let p = if !home.is_empty() && p.starts_with(&home) { format!("~{}", &p[home.len()..]) } else { p };
+            format!("$ {}   ({p})", cmd.display())
+        }
+        _ => format!("$ {}", cmd.display()),
+    }
+}
+
+/// Send the last line of a task and mark it finished.
+pub fn finish(out: Out<'_>, task: &str, line: String, ok: bool, warn: bool) {
+    match out {
+        Out::Window(app) => {
+            let _ = app.emit("task", TaskEvent { task: task.to_string(), line: Some(line), done: true, ok, warn });
+        }
+        Out::Terminal => {}
+    }
 }
 
 /// Run a change (install, upgrade, …), sending each output line to the window as a
 /// `task` event so the log can follow along.
 pub async fn stream(out: Out<'_>, task: &str, cmd: &Cmd) -> Result<()> {
+    let r = stream_lines(out, task, cmd, false).await?;
+    if let Out::Window(_) = out {
+        finish(out, task, if r.ok { "Done.".into() } else { format!("Exited with code {}", r.code.unwrap_or(-1)) }, r.ok, false);
+    }
+    if r.ok {
+        Ok(())
+    } else {
+        bail!("{} failed", cmd.display())
+    }
+}
+
+/// Like `stream`, but leaves the task open (the caller checks what happened and finishes
+/// it) and hands back what the command printed. In the terminal `tee` keeps a copy of
+/// stderr while still showing it.
+pub async fn stream_lines(out: Out<'_>, task: &str, cmd: &Cmd, tee: bool) -> Result<Ran> {
     let app = match out {
         Out::Window(app) => app,
-        Out::Terminal => return run_in_terminal(cmd).await,
+        Out::Terminal => return run_in_terminal(cmd, tee).await,
     };
     let send = |line: Option<String>, done: bool, ok: bool| {
-        let _ = app.emit("task", TaskEvent { task: task.to_string(), line, done, ok });
+        let _ = app.emit("task", TaskEvent { task: task.to_string(), line, done, ok, warn: false });
     };
-    send(Some(format!("$ {}", cmd.display())), false, true);
+    send(Some(headline(cmd)), false, true);
     if cmd.elevate && cfg!(windows) {
         send(Some("Waiting for you to approve the administrator prompt…".into()), false, true);
     }
@@ -239,53 +287,66 @@ pub async fn stream(out: Out<'_>, task: &str, cmd: &Cmd) -> Result<()> {
     };
     let stdout = child.stdout.take().map(BufReader::new);
     let stderr = child.stderr.take().map(BufReader::new);
-    let pump = |reader: Option<BufReader<_>>| {
-        let app = app.clone();
-        let task = task.to_string();
-        async move {
-            if let Some(r) = reader {
-                let mut lines = r.lines();
-                while let Ok(Some(line)) = lines.next_line().await {
-                    let _ = app.emit("task", TaskEvent { task: task.clone(), line: Some(line), done: false, ok: true });
-                }
-            }
-        }
-    };
-    tokio::join!(pump(stdout), pump_err(app, task, stderr));
+    let (mut a, b) = tokio::join!(pump(app, task, stdout), pump(app, task, stderr));
+    a.extend(b);
     let status = child.wait().await?;
-    let ok = status.success();
-    send(
-        Some(if ok { "Done.".into() } else { format!("Exited with code {}", status.code().unwrap_or(-1)) }),
-        true,
-        ok,
-    );
-    if ok {
-        Ok(())
-    } else {
-        bail!("{} failed", cmd.display())
-    }
+    Ok(Ran { ok: status.success(), code: status.code(), lines: a })
 }
 
-/// `pls`: the package manager talks to the terminal directly (its own progress bars,
-/// prompts and colours), and its exit status decides success.
-async fn run_in_terminal(cmd: &Cmd) -> Result<()> {
-    eprintln!("\x1b[2m$ {}\x1b[0m", cmd.display());
-    let mut c = cmd.command_for(true)?;
-    c.env_remove("NO_COLOR").env_remove("HOMEBREW_NO_COLOR");
-    c.stdout(Stdio::inherit()).stderr(Stdio::inherit());
-    let status = c.status().await?;
-    if status.success() {
-        Ok(())
-    } else {
-        bail!("{} exited with code {}", cmd.program, status.code().unwrap_or(-1))
-    }
-}
-
-async fn pump_err(app: &AppHandle, task: &str, reader: Option<BufReader<tokio::process::ChildStderr>>) {
+async fn pump<R: tokio::io::AsyncRead + Unpin>(app: &AppHandle, task: &str, reader: Option<BufReader<R>>) -> Vec<String> {
+    let mut kept = vec![];
     if let Some(r) = reader {
         let mut lines = r.lines();
         while let Ok(Some(line)) = lines.next_line().await {
-            let _ = app.emit("task", TaskEvent { task: task.to_string(), line: Some(line), done: false, ok: true });
+            let _ = app.emit("task", TaskEvent { task: task.to_string(), line: Some(line.clone()), done: false, ok: true, warn: false });
+            kept.push(line);
         }
     }
+    kept
+}
+
+/// `pls`: the package manager talks to the terminal directly (its own progress bars,
+/// prompts and colours), and its exit status decides success. With `tee`, stderr passes
+/// through Pakyard so it can be read afterwards (colour kept where the tool allows it).
+async fn run_in_terminal(cmd: &Cmd, tee: bool) -> Result<Ran> {
+    eprintln!("\x1b[2m{}\x1b[0m", headline(cmd));
+    let mut c = cmd.command_for(true)?;
+    c.env_remove("NO_COLOR").env_remove("HOMEBREW_NO_COLOR");
+    c.stdout(Stdio::inherit());
+    if !tee {
+        c.stderr(Stdio::inherit());
+        let status = c.status().await?;
+        return Ok(Ran { ok: status.success(), code: status.code(), lines: vec![] });
+    }
+    c.env("CARGO_TERM_COLOR", "always").stderr(Stdio::piped());
+    let mut child = c.spawn()?;
+    let mut kept = vec![];
+    if let Some(err) = child.stderr.take() {
+        let mut lines = BufReader::new(err).lines();
+        while let Ok(Some(line)) = lines.next_line().await {
+            eprintln!("{line}");
+            kept.push(strip_ansi(&line));
+        }
+    }
+    let status = child.wait().await?;
+    Ok(Ran { ok: status.success(), code: status.code(), lines: kept })
+}
+
+/// Drop terminal colour codes from a line.
+pub fn strip_ansi(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    let mut it = s.chars().peekable();
+    while let Some(c) = it.next() {
+        if c == '\x1b' && it.peek() == Some(&'[') {
+            it.next();
+            for d in it.by_ref() {
+                if d.is_ascii_alphabetic() {
+                    break;
+                }
+            }
+        } else {
+            out.push(c);
+        }
+    }
+    out
 }

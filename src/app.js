@@ -249,8 +249,12 @@ function runTask({ manager, dir, action, pkg, source, title }) {
     rerender();
     let ok = true;
     try {
-      await invoke("pm_run", { task: id, manager, dir: dir || null, action, package: source ? null : pkg || null, source: source || null });
-      toast(`${title}: done`);
+      // A warning means it finished but nothing changed (an exit code of 0 isn't proof).
+      const warning = await invoke("pm_run", { task: id, manager, dir: dir || null, action, package: source ? null : pkg || null, source: source || null });
+      if (warning) {
+        ok = false;
+        toast(`${title}: ${warning}`, true);
+      } else toast(`${title}: done`);
     } catch (e) {
       ok = false;
       toast(`${title}: ${e}`, true);
@@ -310,11 +314,12 @@ function renderActivity() {
   const waiting = tasks.filter(([, t]) => t.queued);
   const running = tasks.filter(([, t]) => !t.done && !t.queued);
   const failed = tasks.filter(([, t]) => t.done && !t.ok).length;
+  const unchanged = tasks.filter(([, t]) => t.done && t.warn).length;
   const shown = tasks.filter(([, t]) => !t.cancelled);
-  $("#activity-dot").className = "dot" + (running.length || waiting.length ? " busy" : failed ? " bad" : "");
+  $("#activity-dot").className = "dot" + (running.length || waiting.length ? " busy" : failed ? " bad" : unchanged ? " warn" : "");
   $("#activity-summary").textContent = running.length || waiting.length
     ? [running.length ? `${running.length} running · ${running[0][1].title}` : "", waiting.length ? `${waiting.length} queued` : ""].filter(Boolean).join(" · ")
-    : `${shown.length} finished${failed ? ` · ${failed} failed` : ""}`;
+    : `${shown.length} finished${failed ? ` · ${failed} failed` : ""}${unchanged ? ` · ${unchanged} didn't change` : ""}`;
   // Running first, then the queue in the order it'll run, then what's finished.
   const order = [...running, ...waiting.reverse(), ...shown.filter(([, t]) => t.done)];
   $("#activity-body").innerHTML = (waiting.length > 1 ? `<div class="task-queue-bar"><span>${waiting.length} waiting</span><button class="btn small ghost" data-cancel-all>Cancel all waiting</button></div>` : "") + order
@@ -324,7 +329,7 @@ function renderActivity() {
         ? `<div class="task queued"><div class="task-head"><span class="tag">queued</span><span class="grow">${esc(t.title)}</span><button class="btn small ghost" data-cancel="${esc(id)}">Cancel</button></div></div>`
         : `
       <div class="task">
-        <div class="task-head">${t.done ? (t.ok ? '<span class="tag good">done</span>' : '<span class="tag bad">failed</span>') : spinner}
+        <div class="task-head">${t.done ? (t.warn ? '<span class="tag warn" title="It finished without an error, but nothing changed">no change</span>' : t.ok ? '<span class="tag good">done</span>' : '<span class="tag bad">failed</span>') : spinner}
           <span>${esc(t.title)}</span></div>
         <pre id="log-${esc(id)}">${esc(t.lines.slice(-400).join("\n"))}</pre>
       </div>`
@@ -2043,6 +2048,7 @@ async function start() {
     if (payload.done) {
       t.done = true;
       t.ok = payload.ok;
+      t.warn = !!payload.warn;
     }
     renderActivity();
   });

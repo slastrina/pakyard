@@ -511,6 +511,77 @@ async fn run_change(o: &Opts, title: &str, cmd: anyhow::Result<exec::Cmd>) -> bo
     }
 }
 
+#[derive(Clone, Copy, PartialEq)]
+enum Change {
+    Install,
+    Upgrade,
+    UpgradeAll,
+}
+
+/// An install or update that's checked afterwards: an exit code of 0 isn't proof it worked
+/// (cargo installs nothing for a crate whose programs need a feature, and says 0). The
+/// manager gets one retry when its output says what was missing.
+async fn run_pkg(o: &Opts, title: &str, m: &'static dyn Manager, s: &Scope, change: Change, p: Option<&Package>) -> bool {
+    use crate::managers::verify;
+    let cmd = match (change, p) {
+        (Change::Install, Some(p)) => m.install(s, p),
+        (Change::Upgrade, Some(p)) => m.upgrade(s, Some(p)),
+        _ => m.upgrade(s, None),
+    };
+    let cmd = match cmd {
+        Ok(c) => c,
+        Err(e) => {
+            fail(format!("{title}: {e}"));
+            return false;
+        }
+    };
+    if o.dry_run {
+        say(format!("{} {}", dim("would run"), cmd.display()));
+        return true;
+    }
+    say(format!("{} {}", accent("›"), bold(title)));
+    let before = verify::before(m, s, change == Change::UpgradeAll).await;
+    let tee = m.reads_output();
+    let mut ran = match exec::stream_lines(Out::Terminal, "pls", &cmd, tee).await {
+        Ok(r) => r,
+        Err(e) => {
+            fail(format!("{title}: {e}"));
+            return false;
+        }
+    };
+    if change != Change::UpgradeAll {
+        if let Some((again, why)) = m.retry(&cmd, &ran.lines) {
+            say(yellow(&format!("! {why}")));
+            match exec::stream_lines(Out::Terminal, "pls", &again, tee).await {
+                Ok(r) => ran = r,
+                Err(e) => {
+                    fail(format!("{title}: {e}"));
+                    return false;
+                }
+            }
+        }
+    }
+    if !ran.ok {
+        fail(format!("{title}: exited with code {}", ran.code.unwrap_or(-1)));
+        return false;
+    }
+    let check = match (change, p) {
+        (Change::Install, Some(p)) => verify::Change::Install(p),
+        (Change::Upgrade, Some(p)) => verify::Change::Upgrade(p),
+        _ => verify::Change::UpgradeAll(before),
+    };
+    match verify::check(m, s, check).await {
+        Some(w) => {
+            fail(format!("{title}: {w}"));
+            false
+        }
+        None => {
+            say(format!("{} {title}", green("✓")));
+            true
+        }
+    }
+}
+
 // ── Apps from releases ──────────────────────────────────────────────────────────────
 
 /// "owner/repo", a repository link, or host/owner/repo; not an npm @scope/name or a
@@ -719,7 +790,7 @@ async fn install_one(o: &Opts, data: &Data, thing: &str) -> i32 {
     let Some((m, p)) = pick else { return fail("Nothing picked") };
     let dev = Package { kind: Some("dev".into()), ..p.clone() };
     let p = if o.kind.as_deref() == Some("dev") { &dev } else { p };
-    let ok = run_change(o, &format!("Installing {} with {}", p.id, m.meta().name), m.install(&s, p)).await;
+    let ok = run_pkg(o, &format!("Installing {} with {}", p.id, m.meta().name), *m, &s, Change::Install, Some(p)).await;
     if ok {
         0
     } else {
@@ -963,11 +1034,11 @@ async fn update(o: &Opts) -> i32 {
         // pip has no "upgrade everything": one package at a time.
         if m.meta().id == "pip" {
             for x in list {
-                if !run_change(o, &format!("Updating {} (pip)", x.name), m.upgrade(&s, Some(x))).await {
+                if !run_pkg(o, &format!("Updating {} (pip)", x.name), *m, &s, Change::Upgrade, Some(x)).await {
                     failed += 1;
                 }
             }
-        } else if !run_change(o, &format!("Updating everything from {}", m.meta().name), m.upgrade(&s, None)).await {
+        } else if !run_pkg(o, &format!("Updating everything from {}", m.meta().name), *m, &s, Change::UpgradeAll, None).await {
             failed += 1;
         }
     }
@@ -1012,7 +1083,7 @@ async fn update_one(o: &Opts, data: &Data, thing: &str) -> i32 {
         return 0;
     };
     let title = format!("Updating {} {} → {} ({})", p.name, p.version.as_deref().unwrap_or(""), p.latest.as_deref().unwrap_or("newest"), m.meta().name);
-    if run_change(o, &title, m.upgrade(&s, Some(p))).await {
+    if run_pkg(o, &title, *m, &s, Change::Upgrade, Some(p)).await {
         0
     } else {
         1
@@ -1517,7 +1588,7 @@ async fn install_from_lists(o: &Opts, data: &Data, thing: &str) -> Option<i32> {
         },
         ..Package::new(r.id.clone(), None)
     };
-    let ok = run_change(o, &format!("Installing {} with {}", a.name, r.label), m.install(&scope(o), &pkg)).await;
+    let ok = run_pkg(o, &format!("Installing {} with {}", a.name, r.label), m, &scope(o), Change::Install, Some(&pkg)).await;
     Some(if ok { 0 } else { 1 })
 }
 

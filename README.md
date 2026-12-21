@@ -174,8 +174,13 @@ Pakyard tells you and lets you pick a different name, like `please`.
 - **Live activity drawer** streams each command's output as it runs. Changes queue up,
   one at a time per manager, and anything still waiting can be cancelled (pip has no
   "upgrade everything", so Update all queues each package).
+- **Checks that it worked**: an exit code of 0 isn't proof, so after an install or update
+  Pakyard looks again. If nothing changed, the task is marked "no change" with the output
+  kept, not "done". Cargo updates repeat the features a crate was first installed with, and
+  when cargo says a crate's programs need a feature, Pakyard tries once more with it.
 - **Which one**: each manager's page shows the exact program Pakyard runs (which `pip`,
-  `uv` or `npm`), and any other copies further along your PATH. `pls managers` shows it too.
+  `uv` or `npm`), and any other copies further along your PATH; every command in the activity
+  log names the program it ran. `pls managers` shows it too.
 - **Background checks** and notifications when a tracked app has a new release.
 - **Import and export** your list (JSON, or one repository link per line).
 - **Sources**: each manager's page has a tab for its Homebrew taps, APT repositories and

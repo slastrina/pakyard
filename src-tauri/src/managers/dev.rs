@@ -698,6 +698,64 @@ pub fn parse_cargo_list(text: &str) -> Vec<Package> {
         .collect()
 }
 
+/// How `cargo install` installed a crate, from `~/.cargo/.crates2.json`: its features,
+/// profile and source, so an update installs it the same way (and the programs it put there).
+#[derive(Debug, Default, PartialEq)]
+pub struct CargoInstall {
+    pub args: Vec<String>,
+    pub bins: Vec<String>,
+}
+
+fn cargo_home() -> Option<PathBuf> {
+    std::env::var_os("CARGO_HOME").map(PathBuf::from).or_else(|| dirs::home_dir().map(|h| h.join(".cargo")))
+}
+
+pub fn cargo_recorded(json: &str, name: &str) -> Option<CargoInstall> {
+    let v: Value = serde_json::from_str(json).ok()?;
+    let (key, e) = v["installs"].as_object()?.iter().find(|(k, _)| k.split_whitespace().next() == Some(name))?;
+    let mut args = vec![];
+    // "name 1.2.3 (git+https://github.com/a/b#abc123)" or "(path+file:///…)": install from there again.
+    if let Some(src) = key.rsplit_once('(').map(|x| x.1.trim_end_matches(')')) {
+        if let Some(git) = src.strip_prefix("git+") {
+            let url = git.split(['#', '?']).next().unwrap_or(git);
+            args.extend(["--git".into(), url.to_string()]);
+        } else if let Some(path) = src.strip_prefix("path+file://") {
+            args.extend(["--path".into(), path.to_string()]);
+        }
+    }
+    let features: Vec<&str> = e["features"].as_array().map(|a| a.iter().filter_map(|x| x.as_str()).collect()).unwrap_or_default();
+    if !features.is_empty() {
+        args.extend(["--features".into(), features.join(",")]);
+    }
+    if e["all_features"].as_bool() == Some(true) {
+        args.push("--all-features".into());
+    }
+    if e["no_default_features"].as_bool() == Some(true) {
+        args.push("--no-default-features".into());
+    }
+    match e["profile"].as_str() {
+        Some("dev") => args.push("--debug".into()),
+        Some(p) if p != "release" => args.extend(["--profile".into(), p.to_string()]),
+        _ => {}
+    }
+    let bins = e["bins"].as_array().map(|a| a.iter().filter_map(|x| x.as_str().map(String::from)).collect()).unwrap_or_default();
+    Some(CargoInstall { args, bins })
+}
+
+fn cargo_install_of(name: &str) -> Option<CargoInstall> {
+    let json = std::fs::read_to_string(cargo_home()?.join(".crates2.json")).ok()?;
+    cargo_recorded(&json, name)
+}
+
+/// cargo's "Consider enabling some of the needed features by passing, e.g., `--features="cli"`":
+/// the features it names.
+pub fn cargo_suggested_features(output: &[String]) -> Option<String> {
+    let line = output.iter().find(|l| l.contains("Consider enabling") && l.contains("--features"))?;
+    let after = &line[line.find("--features")? + "--features".len()..];
+    let f: String = after.trim_start_matches(['=', ' ']).trim_start_matches(['"', '\'']).chars().take_while(|c| !matches!(c, '"' | '\'' | '`' | ' ')).collect();
+    (!f.is_empty()).then_some(f)
+}
+
 #[async_trait]
 impl Manager for Cargo {
     fn meta(&self) -> &'static Meta {
@@ -735,10 +793,58 @@ impl Manager for Cargo {
     fn uninstall(&self, _s: &Scope, p: &Package) -> Result<Cmd> {
         Ok(Cmd::new("cargo", &["uninstall", &p.id]))
     }
+    fn retry(&self, cmd: &Cmd, output: &[String]) -> Option<(Cmd, String)> {
+        if cmd.args.first().map(String::as_str) != Some("install") {
+            return None;
+        }
+        let want = cargo_suggested_features(output)?;
+        let mut next = cmd.clone();
+        // Add to the features it already had, if any.
+        match next.args.iter().position(|a| a == "--features") {
+            Some(i) if i + 1 < next.args.len() => {
+                let have = next.args[i + 1].clone();
+                let mut all: Vec<&str> = have.split(',').collect();
+                for f in want.split(',') {
+                    if !all.contains(&f) {
+                        all.push(f);
+                    }
+                }
+                if all.len() == have.split(',').count() {
+                    return None; // Already asked for these: don't loop.
+                }
+                next.args[i + 1] = all.join(",");
+            }
+            _ => {
+                let at = next.args.len().saturating_sub(1);
+                next.args.insert(at, want.clone());
+                next.args.insert(at, "--features".into());
+            }
+        }
+        Some((next, format!("Cargo installed no programs: it needs the feature{} {want}. Trying again with them.", if want.contains(',') { "s" } else { "" })))
+    }
+    fn reads_output(&self) -> bool {
+        true
+    }
+    async fn after_change(&self, _s: &Scope, p: &Package) -> Option<String> {
+        let rec = cargo_install_of(&p.id)?;
+        if rec.bins.is_empty() {
+            return Some(format!("{} installed, but with no programs: it may need --features", p.id));
+        }
+        let bin = cargo_home()?.join("bin");
+        let missing: Vec<&String> = rec.bins.iter().filter(|b| !bin.join(b).exists() && !bin.join(format!("{b}.exe")).exists()).collect();
+        (!missing.is_empty()).then(|| format!("{} is recorded as installed, but {} {} missing from {}", p.id, missing.iter().map(|s| s.as_str()).collect::<Vec<_>>().join(", "), if missing.len() == 1 { "is" } else { "are" }, bin.display()))
+    }
     fn upgrade(&self, _s: &Scope, p: Option<&Package>) -> Result<Cmd> {
         match p {
-            // `cargo install` replaces an older install with the newest version.
-            Some(p) => Ok(Cmd::new("cargo", &["install", "--locked", &p.id])),
+            // `cargo install` replaces an older install with the newest version, installed
+            // the way it was the first time (its features, profile and source).
+            Some(p) => {
+                let mut c = Cmd::new("cargo", &["install", "--locked"]);
+                for a in cargo_install_of(&p.id).map(|r| r.args).unwrap_or_default() {
+                    c = c.arg(a);
+                }
+                Ok(c.arg(p.id.clone()))
+            }
             None if crate::platform::find_program("cargo-install-update").is_some() => {
                 Ok(Cmd::new("cargo", &["install-update", "-a"]))
             }
@@ -813,6 +919,34 @@ impl Manager for Gem {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn cargo_replays_install() {
+        let j = r#"{"installs":{
+            "cargo-about 0.9.2 (registry+https://github.com/rust-lang/crates.io-index)":{"bins":["cargo-about"],"features":["cli"],"all_features":false,"no_default_features":false,"profile":"release"},
+            "tool 0.1.0 (git+https://github.com/a/tool#0123abc)":{"bins":["tool"],"features":[],"all_features":true,"no_default_features":false,"profile":"dev"}}}"#;
+        let r = cargo_recorded(j, "cargo-about").unwrap();
+        assert_eq!(r.args, ["--features", "cli"]);
+        assert_eq!(r.bins, ["cargo-about"]);
+        assert_eq!(cargo_recorded(j, "tool").unwrap().args, ["--git", "https://github.com/a/tool", "--all-features", "--debug"]);
+        assert!(cargo_recorded(j, "cargo").is_none());
+    }
+
+    #[test]
+    fn cargo_retries_with_suggested_features() {
+        let out = vec![
+            "warning: none of the package's binaries are available for install using the selected features".to_string(),
+            "  bin \"cargo-about\" requires the features: `cli`".to_string(),
+            "Consider enabling some of the needed features by passing, e.g., `--features=\"cli\"`".to_string(),
+        ];
+        assert_eq!(cargo_suggested_features(&out).as_deref(), Some("cli"));
+        let c = Cmd::new("cargo", &["install", "--locked", "cargo-about"]);
+        let (next, _) = Cargo.retry(&c, &out).unwrap();
+        assert_eq!(next.args, ["install", "--locked", "--features", "cli", "cargo-about"]);
+        // Already had it: no second retry.
+        assert!(Cargo.retry(&next, &out).is_none());
+        assert!(Cargo.retry(&c, &["Done".to_string()]).is_none());
+    }
 
     #[test]
     fn pip_version_text() {

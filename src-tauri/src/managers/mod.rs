@@ -14,6 +14,7 @@ pub mod details;
 mod linux;
 mod mac;
 pub mod sources;
+pub mod verify;
 mod system;
 mod table;
 mod windows;
@@ -91,6 +92,20 @@ pub trait Manager: Send + Sync {
     /// Upgrade one package, or everything when `pkg` is None.
     fn upgrade(&self, scope: &Scope, pkg: Option<&Package>) -> Result<Cmd>;
     fn refresh(&self) -> Option<Cmd> {
+        None
+    }
+    /// A second try when the output says what was missing (cargo's "needs the features …"),
+    /// or None. Called once at most, whatever the exit code was.
+    fn retry(&self, _cmd: &Cmd, _output: &[String]) -> Option<(Cmd, String)> {
+        None
+    }
+    /// Reads the output of changes (so `pls` passes it through Pakyard).
+    fn reads_output(&self) -> bool {
+        false
+    }
+    /// Something the manager knows is wrong after an install or upgrade that looked fine
+    /// (cargo: a crate that installed no programs).
+    async fn after_change(&self, _scope: &Scope, _pkg: &Package) -> Option<String> {
         None
     }
     /// The project's own environment, when it isn't the folder itself (a Python venv).
