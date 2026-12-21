@@ -162,18 +162,44 @@ fn login_shell_path() -> Option<String> {
     Some(text[start..end].to_string())
 }
 
-/// Resolve a program name against the search PATH.
+/// Copies of programs picked in Pakyard over the first on PATH, by program name. Loaded from
+/// the settings file on first use (so `pls` gets them too) and replaced whenever it's saved.
+static PROGRAM_PATHS: std::sync::RwLock<Option<std::collections::BTreeMap<String, String>>> = std::sync::RwLock::new(None);
+
+pub fn set_program_paths(map: &std::collections::BTreeMap<String, String>) {
+    if let Ok(mut g) = PROGRAM_PATHS.write() {
+        *g = Some(map.clone());
+    }
+}
+
+pub fn picked(name: &str) -> Option<std::path::PathBuf> {
+    if PROGRAM_PATHS.read().ok()?.is_none() {
+        #[cfg(desktop)]
+        {
+            let data = crate::agents::mcp::load();
+            set_program_paths(&data.settings.program_paths);
+        }
+        #[cfg(not(desktop))]
+        set_program_paths(&Default::default());
+    }
+    let p = std::path::PathBuf::from(PROGRAM_PATHS.read().ok()?.as_ref()?.get(name)?);
+    p.is_file().then_some(p)
+}
+
+/// Resolve a program name: the copy picked in Pakyard, else the first on the search PATH.
 pub fn find_program(name: &str) -> Option<std::path::PathBuf> {
+    if let Some(p) = picked(name) {
+        return Some(p);
+    }
     let cwd = std::env::current_dir().unwrap_or_else(|_| std::path::PathBuf::from("/"));
     which::which_in(name, Some(search_path()), cwd).ok()
 }
 
-/// Every copy of a program on the search PATH, first (the one Pakyard runs) first. Links to the
+/// Every copy of a program on the search PATH, the one Pakyard runs first (picked, or first on PATH). Links to the
 /// same file count once.
 pub fn find_all_programs(name: &str) -> Vec<std::path::PathBuf> {
     let cwd = std::env::current_dir().unwrap_or_else(|_| std::path::PathBuf::from("/"));
     let mut seen = std::collections::HashSet::new();
-    which::which_in_all(name, Some(search_path()), cwd)
-        .map(|it| it.filter(|p| seen.insert(std::fs::canonicalize(p).unwrap_or_else(|_| p.clone()))).collect())
-        .unwrap_or_default()
+    let found = which::which_in_all(name, Some(search_path()), cwd).map(|it| it.collect::<Vec<_>>()).unwrap_or_default();
+    picked(name).into_iter().chain(found).filter(|p| seen.insert(std::fs::canonicalize(p).unwrap_or_else(|_| p.clone()))).collect()
 }

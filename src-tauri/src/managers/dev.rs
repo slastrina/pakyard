@@ -887,6 +887,11 @@ pub fn parse_gem(text: &str) -> Vec<Package> {
         .collect()
 }
 
+/// The gem Pakyard runs is macOS's own (/usr/bin/gem, Ruby in /System).
+fn system_ruby() -> bool {
+    cfg!(target_os = "macos") && crate::platform::find_program("gem").is_some_and(|p| p.starts_with("/usr/bin") || p.starts_with("/System"))
+}
+
 #[async_trait]
 impl Manager for Gem {
     fn meta(&self) -> &'static Meta {
@@ -902,16 +907,19 @@ impl Manager for Gem {
         let out = capture(&Cmd::new("gem", &["search", q])).await?;
         Ok(parse_gem(&out.stdout).into_iter().map(|p| Package { latest: p.version, version: None, ..p }).collect())
     }
+    // macOS's own Ruby keeps its gems in /Library/Ruby, which needs admin rights (and
+    // belongs to the system): changes go to your home folder instead (~/.gem).
     fn install(&self, _s: &Scope, p: &Package) -> Result<Cmd> {
-        Ok(Cmd::new("gem", &["install", &p.id]))
+        Ok(Cmd::new("gem", &["install"]).args_if(system_ruby(), &["--user-install"]).arg(p.id.clone()))
     }
     fn uninstall(&self, _s: &Scope, p: &Package) -> Result<Cmd> {
-        Ok(Cmd::new("gem", &["uninstall", "-x", "-a", &p.id]))
+        Ok(Cmd::new("gem", &["uninstall", "-x", "-a"]).args_if(system_ruby(), &["--user-install"]).arg(p.id.clone()))
     }
     fn upgrade(&self, _s: &Scope, p: Option<&Package>) -> Result<Cmd> {
+        let c = Cmd::new("gem", &["update"]).args_if(system_ruby(), &["--user-install"]);
         Ok(match p {
-            Some(p) => Cmd::new("gem", &["update", &p.id]),
-            None => Cmd::new("gem", &["update"]),
+            Some(p) => c.arg(p.id.clone()),
+            None => c,
         })
     }
 }

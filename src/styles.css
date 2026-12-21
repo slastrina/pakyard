@@ -540,9 +540,18 @@ img.tile { filter: drop-shadow(0 2px 4px rgba(0, 0, 0, 0.2)); }
 .which code { font-size: 11.5px; user-select: text; -webkit-user-select: text; }
 .which details summary { cursor: pointer; }
 .which details[open] { flex-basis: 100%; }
-.which details code { display: block; margin: 4px 0 0 14px; }
+.which-other { display: flex; align-items: baseline; gap: 10px; margin: 4px 0 0 14px; }
+.which .link { font: inherit; font-size: 12px; background: none; border: 0; padding: 0; color: var(--accent); cursor: pointer; }
+.which .link:hover { text-decoration: underline; }
 
 /* The activity queue. */
 .task.queued .task-head { font-weight: 500; margin-bottom: 0; }
 .task.queued .grow { flex: 1; }
 .task-queue-bar { display: flex; align-items: center; justify-content: space-between; font-size: 12px; color: var(--muted); margin-top: 8px; }
+
+/* A button that reads as a link. */
+button.link { font: inherit; background: none; border: 0; padding: 0; color: var(--accent); cursor: pointer; }
+button.link:hover { text-decoration: underline; }
+/* Discover: the source an app is installed from. */
+.route.mine { background: color-mix(in srgb, var(--good) 7%, transparent); }
+.route .tag + .btn { margin-left: 6px; }

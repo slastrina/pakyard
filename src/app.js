@@ -117,16 +117,37 @@ const spinner = '<span class="spin"></span>';
 
 // ── Modal ───────────────────────────────────────────────────────────────────────────
 let modalPops = 0;
+let modalFinish = null; // closes the open dialog
 window.addEventListener("popstate", () => {
   if (modalPops) return void modalPops--;
-  const dlg = $("#modal");
-  if (dlg.open) {
-    dlg.dataset.popped = "1";
-    dlg.close();
-  }
+  modalFinish?.(null, true);
 });
 
-function modal({ title, sub = "", body = "", actions = [] }) {
+// One dialog element, so one dialog at a time: the next waits until the last has really
+// closed. Closing is asynchronous (the close event, then our history.back()), and a dialog
+// opened straight from another one's button ("Stop tracking" → "Are you sure?") would
+// otherwise get the old one's close event and vanish as if cancelled.
+// When nothing is closing, a dialog opens straight away (so code right after modal() finds it
+// in the page; `onOpen(dlg)` works either way).
+let modalBusy = false;
+const modalQueue = [];
+
+function modal(opts) {
+  return new Promise((resolve) => {
+    const open = () => {
+      modalBusy = true;
+      openModal(opts, () => {
+        const next = modalQueue.shift();
+        if (next) next();
+        else modalBusy = false;
+      }).then(resolve);
+    };
+    if (modalBusy) modalQueue.push(open);
+    else open();
+  });
+}
+
+function openModal({ title, sub = "", body = "", actions = [], onOpen }, release) {
   const dlg = $("#modal");
   dlg.innerHTML = `
     <button class="modal-x" aria-label="Close" title="Close">×</button>
@@ -134,36 +155,55 @@ function modal({ title, sub = "", body = "", actions = [] }) {
     <div class="modal-body">${body}</div>
     <div class="modal-foot"></div>`;
   return new Promise((resolve) => {
+    // Every way out comes through here once: a button, ×, the backdrop, Esc, or Back.
+    // It doesn't rely on the dialog's close event, which arrives later (or not at all).
+    let finished = false;
+    const finish = (v, popped = false) => {
+      if (finished) return;
+      finished = true;
+      dlg.onclose = null;
+      delete dlg.close; // back to the real one
+      if (modalFinish === finish) modalFinish = null;
+      if (dlg.open) HTMLDialogElement.prototype.close.call(dlg);
+      if (!popped) {
+        modalPops++; // our own history.back(), not the user's
+        // The next dialog waits for this to land, so its own history entry isn't undone.
+        let t;
+        const landed = (late) => {
+          clearTimeout(t);
+          window.removeEventListener("popstate", landed);
+          if (late === true && modalPops) modalPops--; // it never came: don't swallow a real Back later
+          release();
+        };
+        t = setTimeout(() => landed(true), 400);
+        window.addEventListener("popstate", landed);
+        history.back();
+      } else release();
+      resolve(v);
+    };
+    modalFinish = finish;
     const foot = $(".modal-foot", dlg);
     for (const a of actions) {
       const b = document.createElement("button");
       b.className = "btn " + (a.kind || "");
       b.textContent = a.label;
-      b.onclick = () => {
-        const v = a.value === undefined ? a.label : typeof a.value === "function" ? a.value(dlg) : a.value;
-        dlg.close();
-        resolve(v);
-      };
+      b.onclick = () => finish(a.value === undefined ? a.label : typeof a.value === "function" ? a.value(dlg) : a.value);
       foot.appendChild(b);
     }
-    $(".modal-x", dlg).onclick = () => dlg.close();
+    $(".modal-x", dlg).onclick = () => finish(null);
     // A tap on the dimmed backdrop lands on the dialog element itself, outside its box.
     dlg.onclick = (e) => {
       if (e.target !== dlg) return;
       const r = dlg.getBoundingClientRect();
-      if (e.clientX < r.left || e.clientX > r.right || e.clientY < r.top || e.clientY > r.bottom) dlg.close();
+      if (e.clientX < r.left || e.clientX > r.right || e.clientY < r.top || e.clientY > r.bottom) finish(null);
     };
     // Android's Back button (and gesture) goes back in history: give the dialog its own entry.
     history.pushState({ modal: true }, "");
-    delete dlg.dataset.popped;
-    dlg.onclose = () => {
-      if (!dlg.dataset.popped) {
-        modalPops++; // our own history.back(), not the user's
-        history.back();
-      }
-      resolve(null);
-    };
+    dlg.onclose = () => finish(null); // Esc
+    // Code that closes the dialog itself (dlg.close() in a row's button) finishes it too.
+    dlg.close = () => finish(null);
     dlg.showModal();
+    onOpen?.(dlg, finish);
   });
 }
 
@@ -1122,25 +1162,7 @@ async function appDetails(id) {
   });
   if (!choice) return;
   if (choice === "uninstall") {
-    const what = {
-      trash: [`Uninstall ${a.name}?`, `Pakyard moves <code>${esc(plan.path || "")}</code> to the Trash and stops tracking it. You can put it back from the Trash.`, "Move to Trash"],
-      settings: [`Uninstall ${a.name}?`, "Windows removes apps from Settings → Apps: Pakyard opens it there. Stop tracking it here once it's gone.", "Open Settings"],
-      android: [`Uninstall ${a.name}?`, "Android asks you to confirm. Afterwards it shows here as not installed; Stop tracking takes it off the list.", "Uninstall"],
-    }[plan.how];
-    if (what && (await confirmBox(...what))) {
-      try {
-        const done = await invoke("app_uninstall", { id, confirm: true });
-        if (done.how === "trash") {
-          state.snap.apps = state.snap.apps.filter((x) => x.id !== id);
-          toast(`${a.name} is in the Trash`);
-        }
-        renderNav();
-        rerender();
-        refreshHave?.();
-      } catch (e) {
-        toast(String(e), true);
-      }
-    }
+    await uninstallTracked(a, plan);
   } else if (choice === "remove") {
     const how = plan.how === "none" ? " Pakyard doesn't know where it's installed, so remove it the usual way." : " To remove it as well, use Uninstall instead.";
     if (await confirmBox(`Stop tracking ${a.name}?`, `The app stays installed; Pakyard just stops watching it.${how}`, "Stop tracking")) {
@@ -1166,18 +1188,70 @@ async function appDetails(id) {
   }
 }
 
+/// Uninstall an app from releases the way this system does it (`plan` from app_uninstall).
+/// Returns true once it's gone (or handed to the system to finish).
+async function uninstallTracked(a, plan) {
+  const id = a.id;
+  plan = plan || (await invoke("app_uninstall", { id, confirm: false }).catch(() => ({ how: "none" })));
+  const what = {
+    trash: [`Uninstall ${a.name}?`, `Pakyard moves <code>${esc(plan.path || "")}</code> to the Trash and stops tracking it. You can put it back from the Trash.`, "Move to Trash"],
+    settings: [`Uninstall ${a.name}?`, "Windows removes apps from Settings → Apps: Pakyard opens it there. Stop tracking it here once it's gone.", "Open Settings"],
+    android: [`Uninstall ${a.name}?`, "Android asks you to confirm. Afterwards it shows here as not installed; Stop tracking takes it off the list.", "Uninstall"],
+  }[plan.how];
+  if (!what) {
+    toast(`Pakyard doesn't know where ${a.name} is installed: remove it the usual way`, true);
+    return false;
+  }
+  if (!(await confirmBox(...what))) return false;
+  try {
+    const done = await invoke("app_uninstall", { id, confirm: true });
+    if (done.how === "trash") {
+      state.snap.apps = state.snap.apps.filter((x) => x.id !== id);
+      toast(`${a.name} is in the Trash`);
+    }
+    renderNav();
+    rerender();
+    refreshHave?.();
+    return true;
+  } catch (e) {
+    toast(String(e), true);
+    return false;
+  }
+}
+
 // ── One package manager (global or in a project) ────────────────────────────────────
 /// Which copy Pakyard runs (pip runs as `python3 -m pip`, so that's the Python), and any
 /// others further along PATH that it doesn't.
 function whichLine(m) {
   const what = m.id === "pip" ? "pip runs with" : "Using";
   const others = m.others || [];
-  return `<div class="which"><span>${what} <code>${esc(m.path)}</code></span>${
+  const use = (path) => `<button class="link" data-use-program='${esc(JSON.stringify({ program: m.program, path }))}'>Use this one</button>`;
+  return `<div class="which"><span>${what} <code>${esc(m.path)}</code>${
+    m.picked ? ` <span class="tag">picked</span> <button class="link" data-use-program='${esc(JSON.stringify({ program: m.program, path: null }))}'>Use the first on PATH</button>` : ""
+  }</span>${
     others.length
-      ? `<details><summary>${others.length} other cop${others.length === 1 ? "y" : "ies"} on PATH, not used</summary>${others.map((o) => `<code>${esc(o)}</code>`).join("")}</details>`
+      ? `<details><summary>${others.length} other cop${others.length === 1 ? "y" : "ies"} on PATH, not used</summary>${others.map((o) => `<div class="which-other"><code>${esc(o)}</code>${use(o)}</div>`).join("")}</details>`
       : ""
   }</div>`;
 }
+
+/// Pick which copy of a program Pakyard runs (Homebrew's gem over macOS's own, say).
+async function useProgram({ program, path }) {
+  const paths = { ...(state.snap.settings.programPaths || {}) };
+  if (path) paths[program] = path;
+  else delete paths[program];
+  state.snap.settings.programPaths = paths;
+  await saveSettings();
+  state.managers = await invoke("managers_detect");
+  for (const m of state.managers) if (m.program === program) invalidate(m.id, null);
+  toast(path ? `Pakyard now runs ${path}` : `Pakyard runs the first ${program} on your PATH again`);
+  renderNav();
+  rerender();
+}
+document.addEventListener("click", (e) => {
+  const b = e.target.closest?.("[data-use-program]");
+  if (b) useProgram(JSON.parse(b.dataset.useProgram));
+});
 
 function renderManager() {
   const v = state.view;
@@ -2266,14 +2340,15 @@ function card(a) {
       : a.supported && p.hint
         ? `<span class="via">via ${esc(p.hint)}</span>`
         : "";
-  const busyNow = p.route && MGR_OF(p.route.kind) && busy(MGR_OF(p.route.kind), null, p.route.id);
+  const working = state.discoverBusy.get(a.key);
+  const busyNow = working || (p.route && MGR_OF(p.route.kind) && busy(MGR_OF(p.route.kind), null, p.route.id));
   return `<div class="dcard${a.supported ? "" : " other"}" data-key="${esc(a.key)}">
     <div class="dtop">${appTile(a)}<div class="dname"><b>${esc(a.name)}</b><div class="oses">${osChips(a)}</div></div>
       ${a.launcher && (h?.path || h?.package) ? `<button class="pin${pinned ? " on" : ""}" data-pin title="${pinned ? "In your launcher" : "Add to your launcher"}" aria-label="Launcher">★</button>` : ""}</div>
     <p class="ddesc">${esc(a.description)}</p>
     <div class="dfoot">${status}<span class="grow"></span>
       <button class="btn small ghost" data-details>Details</button>
-      <button class="btn small${p.act === "open" || p.act === "install" ? " primary" : ""}" data-primary ${p.disabled || busyNow ? "disabled" : ""}>${busyNow ? spinner : esc(p.label)}</button></div>
+      <button class="btn small${p.act === "open" || p.act === "install" ? " primary" : ""}" data-primary ${p.disabled || busyNow ? "disabled" : ""}>${busyNow ? `${spinner} ${esc(working || "Working…")}` : esc(p.label)}</button></div>
   </div>`;
 }
 
@@ -2306,8 +2381,31 @@ async function openDiscover(a) {
   }
 }
 
-async function installRoute(a, r) {
+/// The package a Discover route installs, for its package manager.
+const routePkg = (a, r) => ({ id: r.id, name: a.name, version: null, latest: null, description: null, kind: r.kind === "brew" ? "cask" : r.kind === "formula" ? "formula" : null });
+
+/// Discover apps being installed or removed: their buttons stay locked until the list of
+/// what's installed has caught up.
+state.discoverBusy = new Map(); // key → "Installing…" | "Removing…"
+async function discoverWork(a, label, work) {
+  if (state.discoverBusy.has(a.key)) return;
+  state.discoverBusy.set(a.key, label);
+  rerender();
+  try {
+    await work();
+    await refreshHave();
+  } finally {
+    state.discoverBusy.delete(a.key);
+    rerender();
+  }
+}
+
+function installRoute(a, r) {
   if (r.action === "link") return invoke("open_url", { url: r.url });
+  return discoverWork(a, "Installing…", () => installRouteNow(a, r));
+}
+
+async function installRouteNow(a, r) {
   if (r.kind === "release") {
     let tracked = state.snap.apps.find((x) => x.repo?.host === "github.com" && x.repo.path.toLowerCase() === r.id.toLowerCase());
     if (!tracked) {
@@ -2319,26 +2417,72 @@ async function installRoute(a, r) {
         return toast(String(e), true);
       }
     }
-    await installApp(tracked.id);
-    return refreshHave();
+    return installApp(tracked.id);
   }
-  const manager = MGR_OF(r.kind);
-  const pkg = { id: r.id, name: a.name, version: null, latest: null, description: null, kind: r.kind === "brew" ? "cask" : r.kind === "formula" ? "formula" : null };
-  await runTask({ manager, dir: null, action: "install", pkg, title: `Installing ${a.name} (${r.label})` });
-  refreshHave();
+  await runTask({ manager: MGR_OF(r.kind), dir: null, action: "install", pkg: routePkg(a, r), title: `Installing ${a.name} (${r.label})` });
+}
+
+/// Uninstall a Discover app through whatever installed it.
+function uninstallDiscover(a) {
+  const h = state.have[a.key] || {};
+  return discoverWork(a, "Removing…", async () => {
+    if (h.via === "release") {
+      const t = state.snap.apps.find((x) => x.id === h.appId);
+      if (t) await uninstallTracked(t);
+      return;
+    }
+    const r = a.routes.find((x) => x.kind === h.via);
+    const manager = r && MGR_OF(r.kind);
+    if (manager) {
+      const m = mgrMeta(manager);
+      if (!(await confirmBox(`Uninstall ${a.name}?`, `${esc(m?.name || manager)} will remove it.`, "Uninstall"))) return;
+      await runTask({ manager, dir: null, action: "uninstall", pkg: routePkg(a, r), title: `Removing ${a.name} (${r.label})` });
+      return;
+    }
+    if (h.path && !isMobile()) {
+      if (!(await confirmBox(`Move ${a.name} to the Trash?`, `It wasn't installed through Pakyard or a package manager, so Pakyard moves <code>${esc(h.path)}</code> to the Trash. You can put it back from there.`, "Move to Trash"))) return;
+      try {
+        await invoke("app_trash", { path: h.path });
+        toast(`${a.name} is in the Trash`);
+      } catch (e) {
+        toast(String(e), true);
+      }
+    }
+  });
+}
+
+/// Pakyard can remove it here: through what installed it, or (macOS) an app found on disk.
+function canUninstall(a) {
+  const h = state.have[a.key];
+  if (!h) return false;
+  if (h.via === "release") return !!h.appId;
+  if (h.via && MGR_OF(h.via)) return true;
+  return !h.via && !!h.path && state.snap.platform.os === "macos" && /\.app$/.test(h.path);
 }
 
 async function appDetailsDiscover(a) {
   const here = state.snap.platform.os;
   const h = state.have[a.key];
   const pinned = state.snap.settings.launcher.find((x) => x.key === a.key);
+  const working = state.discoverBusy.get(a.key);
+  // Installed already: that source can remove it, the others wait until it's gone.
+  const installed = !!(h?.via || h?.path);
   const rows = a.routes
     .map((r, i) => {
       const mgr = MGR_OF(r.kind) ? mgrMeta(MGR_OF(r.kind)) : null;
-      const right = !r.available
+      const mine = h?.via === r.kind;
+      const right = working
+        ? `<button class="btn small" disabled>${spinner} ${esc(working)}</button>`
+        : mine && canUninstall(a)
+          ? `<span class="tag good">installed</span> <button class="btn small ghost danger" data-uninstall>Uninstall</button>`
+          : mine
+            ? `<span class="tag good">installed</span>`
+            : installed && r.action === "install"
+              ? `<button class="btn small" disabled title="${esc(a.name)} is already installed${h.via ? "" : " on this computer"}: uninstall it first to switch">Install</button>`
+              : !r.available
         ? `<span class="meta">${esc(mgr?.name || r.label)} isn't installed</span>${mgr && bootstrapFor(mgr.id) ? ` <button class="btn small ghost" data-boot="${esc(mgr.id)}">Install ${esc(mgr.name)}</button>` : mgr?.homepage ? ` <button class="btn small ghost" data-get="${esc(mgr.homepage)}">Get it</button>` : ""}`
         : `<button class="btn small${i === 0 ? " primary" : ""}" data-route="${i}">${esc(r.action === "install" ? "Install" : routeVerb(r))}</button>`;
-      return `<div class="route"><div><b>${esc(r.label)}</b><small>${esc(r.kind === "web" || r.kind === "appstore" ? r.url.replace(/^https:\/\//, "") : r.id)}</small></div>${right}</div>`;
+      return `<div class="route${mine ? " mine" : ""}"><div><b>${esc(r.label)}</b><small>${esc(r.kind === "web" || r.kind === "appstore" ? r.url.replace(/^https:\/\//, "") : r.id)}</small></div>${right}</div>`;
     })
     .join("");
   const elsewhere = a.all.filter((r) => !r.platforms.includes(here) && r.kind !== "web");
@@ -2346,7 +2490,8 @@ async function appDetailsDiscover(a) {
       <div class="dtop">${appTile(a, null, 56)}<div class="dname"><b>${esc(a.name)}</b><div class="oses">${osChips(a)}</div></div></div>
       <p>${esc(a.description)}</p>
       ${h?.via ? `<p class="have">● Installed${h.via !== "release" ? ` with ${esc(a.routes.find((r) => r.kind === h.via)?.label || h.via)}` : " from its releases"}${h.version ? ` · ${esc(h.version)}` : ""}${h.path ? ` · <span class="selectable">${esc(h.path)}</span>` : ""}</p>` : ""}
-      ${rows ? `<h4>Get it on ${esc(OS_NAMES[here])}</h4><div class="routes">${rows}</div>` : `<p class="meta">Not available for ${esc(OS_NAMES[here])}.</p>`}
+      ${!h?.via && h?.path && canUninstall(a) ? `<p class="meta">Found on this computer, not installed through Pakyard or a package manager. <button class="link" data-uninstall>Move it to the Trash</button> to install it from a source below.</p>` : ""}
+      ${rows ? `<h4>${installed ? "Sources" : `Get it on ${esc(OS_NAMES[here])}`}</h4><div class="routes">${rows}</div>` : `<p class="meta">Not available for ${esc(OS_NAMES[here])}.</p>`}
       ${elsewhere.length ? `<h4>On other systems</h4><div class="routes">${elsewhere.map((r) => `<div class="route"><div><b>${esc(r.label)}</b><small>${esc(r.platforms.map((p) => OS_NAMES[p] || p).join(", "))}</small></div>${r.url ? `<button class="btn small ghost" data-url="${esc(r.url)}">Open</button>` : ""}</div>`).join("")}</div>` : ""}
       ${a.launcher && (h?.path || h?.package) ? `<h4>Launcher</h4><label class="check"><input type="checkbox" id="dd-pin" ${pinned ? "checked" : ""}> In your launcher</label>
         ${isMobile() ? "" : `<label class="check"><input type="checkbox" id="dd-menu" ${pinned?.menu ? "checked" : ""} ${pinned ? "" : "disabled"}> Show in the menu bar</label>`}` : ""}
@@ -2363,6 +2508,7 @@ async function appDetailsDiscover(a) {
   });
   const dlg = $("#modal");
   for (const b of dlg.querySelectorAll("[data-route]")) b.onclick = () => { dlg.close(); installRoute(a, a.routes[Number(b.dataset.route)]); };
+  for (const b of dlg.querySelectorAll("[data-uninstall]")) b.onclick = () => { dlg.close(); uninstallDiscover(a); };
   for (const b of dlg.querySelectorAll("[data-get]")) b.onclick = () => invoke("open_url", { url: b.dataset.get });
   for (const b of dlg.querySelectorAll("[data-boot]")) b.onclick = () => { dlg.close(); installManager(b.dataset.boot); };
   for (const b of dlg.querySelectorAll("[data-url]")) b.onclick = () => invoke("open_url", { url: b.dataset.url });

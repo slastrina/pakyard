@@ -179,13 +179,16 @@ Pakyard tells you and lets you pick a different name, like `please`.
   kept, not "done". Cargo updates repeat the features a crate was first installed with, and
   when cargo says a crate's programs need a feature, Pakyard tries once more with it.
 - **Which one**: each manager's page shows the exact program Pakyard runs (which `pip`,
-  `uv` or `npm`), and any other copies further along your PATH; every command in the activity
-  log names the program it ran. `pls managers` shows it too.
+  `uv` or `npm`), and any other copies further along your PATH: pick one with "Use this one"
+  (Homebrew's Ruby over macOS's own, say). Every command in the activity log names the
+  program it ran, and `pls` uses the copy you picked. `pls managers` shows it all.
 - **Background checks** and notifications when a tracked app has a new release.
 - **Import and export** your list (JSON, or one repository link per line).
 - **Sources**: each manager's page has a tab for its Homebrew taps, APT repositories and
   PPAs, dnf repos and Copr projects, Flatpak remotes, Scoop buckets, winget and Chocolatey
   sources, npm registries, pip indexes and RubyGems sources: add and remove them there.
+- **Uninstall from Discover**: an installed app's details show the source it came from, with
+  Uninstall; the other sources wait until it's gone, so you don't end up with two copies.
 - **Discover**: iokig's apps and curated lists (AI, developer, video, photo, audio, games,
   virtual machines…) that install the best way for each system. Add your own lists.
 - **Launcher and menu bar panel**: your apps and commands, one click away; ⌘Q keeps Pakyard in

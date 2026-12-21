@@ -502,6 +502,8 @@ struct ManagerStatus {
     path: Option<String>,
     /// Other copies further along PATH, which Pakyard doesn't use.
     others: Vec<String>,
+    /// `path` was picked in Settings rather than being the first on PATH.
+    picked: bool,
     /// Has one command to update everything (pip doesn't: Pakyard queues each package).
     upgrade_all: bool,
     /// What it calls the places it gets packages from ("taps", "remotes"…), when Pakyard can
@@ -527,6 +529,7 @@ async fn managers_detect() -> Res<Vec<ManagerStatus>> {
             version,
             path,
             others: all.collect(),
+            picked: platform::picked(m.meta().program).is_some(),
             upgrade_all: m.upgrade(&Scope::default(), None).is_ok() || m.upgrade(&Scope { dir: Some(PathBuf::from(".")) }, None).is_ok(),
             sources: managers::sources::word(m.meta().id),
             source_example: managers::sources::example(m.meta().id),
@@ -640,6 +643,25 @@ async fn pm_sources(manager: String, dir: Option<String>) -> Res<Vec<managers::s
 }
 
 /// Run a change and stream its output as `task` events under `task`.
+/// When a change failed because it can't write where the program keeps its packages (the
+/// system's own Ruby or Python, a root-owned npm prefix), say so and what to do.
+fn permission_hint(m: &dyn managers::Manager, lines: &[String]) -> Option<String> {
+    let denied = lines.iter().any(|l| {
+        let l = l.to_lowercase();
+        l.contains("permission denied") || l.contains("filepermissionerror") || l.contains("eacces") || l.contains("write permissions")
+    });
+    if !denied {
+        return None;
+    }
+    let all = platform::find_all_programs(m.meta().program);
+    let using = all.first()?.display().to_string();
+    Some(if all.len() > 1 {
+        format!("→ {using} can't write where it keeps packages without admin rights. This manager's page lists the other copies on your PATH: pick one with \"Use this one\".")
+    } else {
+        format!("→ {using} can't write where it keeps packages without admin rights: it's probably the system's own copy. Installing your own (from Homebrew, for example) avoids this.")
+    })
+}
+
 #[tauri::command]
 async fn pm_run(
     handle: AppHandle,
@@ -691,12 +713,16 @@ async fn pm_run(
         }
     }
     if !ran.ok {
+        if let Some(hint) = permission_hint(m, &ran.lines) {
+            let _ = handle.emit("task", exec::TaskEvent { task: task.clone(), line: Some(hint), ..Default::default() });
+        }
         exec::finish(out, &task, format!("Exited with code {}", ran.code.unwrap_or(-1)), false, false);
         return Err(format!("{} failed", cmd.display()));
     }
     let change = match (&action, &package) {
         (Action::Install, Some(p)) => Some(managers::verify::Change::Install(p)),
         (Action::Upgrade, Some(p)) => Some(managers::verify::Change::Upgrade(p)),
+        (Action::Uninstall, Some(p)) => Some(managers::verify::Change::Uninstall(p)),
         (Action::UpgradeAll, _) => Some(managers::verify::Change::UpgradeAll(before)),
         _ => None,
     };
@@ -1516,6 +1542,27 @@ async fn catalog_status(handle: AppHandle, state: St<'_>) -> Res<std::collection
     Ok(out)
 }
 
+/// Moves an app found on disk (not installed through Pakyard or a package manager) to the
+/// Trash, from Discover. Only an app bundle in an Applications folder.
+#[tauri::command]
+async fn app_trash(path: String) -> Res<()> {
+    #[cfg(target_os = "macos")]
+    {
+        let p = PathBuf::from(&path);
+        let home_apps = dirs::home_dir().map(|h| h.join("Applications"));
+        let in_apps = p.parent().is_some_and(|d| d == std::path::Path::new("/Applications") || Some(d) == home_apps.as_deref());
+        if !(in_apps && p.extension().is_some_and(|e| e == "app") && p.is_dir()) {
+            return Err("Pakyard only moves apps in an Applications folder to the Trash".into());
+        }
+        return launch::trash(&path);
+    }
+    #[allow(unreachable_code)]
+    {
+        let _ = path;
+        Err("Remove it the usual way for this system".into())
+    }
+}
+
 /// Opens an installed app: from `path` when it's still there, otherwise wherever one of
 /// `names` is found. Android opens `package`. Returns where it was opened from.
 #[tauri::command]
@@ -1738,6 +1785,7 @@ pub fn run() {
             catalog_probe,
             catalog_status,
             app_open,
+            app_trash,
             install_permission,
             workspace_add,
             workspace_remove,

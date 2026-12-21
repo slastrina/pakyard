@@ -96,6 +96,8 @@ pub struct Settings {
     pub notify_to: String,
     /// The Rattleboard notifications go to.
     pub rattleboard: crate::rattleboard::Board,
+    /// A copy of a program picked over the first on PATH ("gem" → "/opt/homebrew/bin/gem").
+    pub program_paths: std::collections::BTreeMap<String, String>,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
@@ -148,6 +150,7 @@ impl Default for Settings {
             welcome: 0,
             notify_to: "desktop".into(),
             rattleboard: Default::default(),
+            program_paths: Default::default(),
         }
     }
 }
@@ -168,10 +171,11 @@ pub struct Store {
 impl Store {
     pub fn load(dir: PathBuf) -> Store {
         let path = dir.join("pakyard.json");
-        let data = std::fs::read_to_string(&path)
+        let data: Data = std::fs::read_to_string(&path)
             .ok()
             .and_then(|s| serde_json::from_str(&s).ok())
             .unwrap_or_default();
+        crate::platform::set_program_paths(&data.settings.program_paths);
         Store { path, data }
     }
 
@@ -182,6 +186,7 @@ impl Store {
         let tmp = self.path.with_extension("json.tmp");
         std::fs::write(&tmp, serde_json::to_vec_pretty(&self.data)?)?;
         std::fs::rename(tmp, &self.path)?;
+        crate::platform::set_program_paths(&self.data.settings.program_paths);
         // The list Android's background check reads while Pakyard is closed.
         if cfg!(target_os = "android") {
             let set = &self.data.settings;

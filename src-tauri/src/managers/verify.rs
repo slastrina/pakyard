@@ -29,6 +29,7 @@ fn same_version(a: Option<&str>, b: Option<&str>) -> bool {
 pub enum Change<'a> {
     Install(&'a Package),
     Upgrade(&'a Package),
+    Uninstall(&'a Package),
     UpgradeAll(Option<Vec<Package>>),
 }
 
@@ -47,6 +48,13 @@ pub async fn check(m: &dyn Manager, s: &Scope, change: Change<'_>) -> Option<Str
             let list = m.list(s).await.ok()?;
             (!list.iter().any(|x| same_name(&x.id, &p.id) || same_name(&x.name, &p.id)))
                 .then(|| format!("{} isn't listed as installed afterwards: check the output above", p.name))
+        }
+        Change::Uninstall(p) => {
+            let list = m.list(s).await.ok()?;
+            let kind_ok = |x: &Package| p.kind.is_none() || x.kind.is_none() || x.kind == p.kind || matches!(x.kind.as_deref(), Some("dependency"));
+            list.iter()
+                .any(|x| x.id == p.id && kind_ok(x))
+                .then(|| format!("{} is still listed as installed afterwards: check the output above", p.name))
         }
         Change::Upgrade(p) => {
             if let Some(w) = m.after_change(s, p).await {
