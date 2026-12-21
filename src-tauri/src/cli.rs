@@ -1352,11 +1352,13 @@ async fn managers_cmd(o: &Opts) -> i32 {
     let ms = managers::for_this_os();
     let versions = join_all(ms.iter().map(|m| async move { if installed(*m) { m.version().await } else { None } })).await;
     let data = mcp::load();
+    let paths: Vec<Vec<String>> = ms.iter().map(|m| crate::platform::find_all_programs(m.meta().program).into_iter().map(|p| p.to_string_lossy().into_owned()).collect()).collect();
     if o.json {
         let v: Vec<_> = ms
             .iter()
             .zip(&versions)
-            .map(|(m, v)| json!({ "id": m.meta().id, "name": m.meta().name, "installed": installed(*m), "version": v, "system": m.meta().system, "project": m.meta().project, "search": m.meta().search }))
+            .zip(&paths)
+            .map(|((m, v), p)| json!({ "id": m.meta().id, "name": m.meta().name, "installed": installed(*m), "version": v, "path": p.first(), "others": p.get(1..).unwrap_or_default(), "system": m.meta().system, "project": m.meta().project, "search": m.meta().search }))
             .collect();
         println!("{}", serde_json::to_string_pretty(&v).unwrap_or_default());
         return 0;
@@ -1364,13 +1366,19 @@ async fn managers_cmd(o: &Opts) -> i32 {
     table(
         &ms.iter()
             .zip(&versions)
-            .map(|(m, v)| {
+            .zip(&paths)
+            .map(|((m, v), p)| {
                 let hidden = data.settings.hidden_managers.iter().any(|h| h == m.meta().id);
                 vec![
                     if installed(*m) { green("●") } else { dim("○") },
                     accent(m.meta().id),
                     m.meta().name.to_string(),
                     dim(&short(v.as_deref().unwrap_or(if installed(*m) { "" } else { "not installed" }), 40)),
+                    dim(&match p.len() {
+                        0 => String::new(),
+                        1 => p[0].clone(),
+                        n => format!("{} (+{} more on PATH)", p[0], n - 1),
+                    }),
                     dim(&[m.meta().system.then_some("OS updates"), m.meta().project.then_some("projects"), hidden.then_some("hidden in Pakyard")].into_iter().flatten().collect::<Vec<_>>().join(", ")),
                 ]
             })

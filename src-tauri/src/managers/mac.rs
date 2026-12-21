@@ -181,6 +181,43 @@ pub fn parse_mas(text: &str) -> Vec<Package> {
         .collect()
 }
 
+/// `mas list --json`: one object per app (or an array). mas reads Spotlight, which keeps an app
+/// for a while after it's deleted, so entries whose bundle is gone or in the Trash are dropped.
+pub fn parse_mas_json(text: &str, exists: impl Fn(&str) -> bool) -> Option<Vec<Package>> {
+    let mut out = vec![];
+    for v in serde_json::Deserializer::from_str(text).into_iter::<Value>() {
+        let v = v.ok()?;
+        let items = match v {
+            Value::Array(a) => a,
+            o => vec![o],
+        };
+        for o in items {
+            let id = o["adamID"].as_u64().map(|n| n.to_string()).or_else(|| o["adamID"].as_str().map(String::from))?;
+            if let Some(path) = o["path"].as_str() {
+                if path.contains("/.Trash/") || !exists(path) {
+                    continue;
+                }
+            }
+            let name = o["name"].as_str().or(o["displayName"].as_str()).unwrap_or(&id).trim_end_matches(".app").to_string();
+            out.push(Package { id, name, version: o["version"].as_str().map(String::from), ..Default::default() });
+        }
+    }
+    Some(out)
+}
+
+async fn mas_installed() -> Result<Vec<Package>> {
+    let json = capture(&Cmd::new("mas", &["list", "--json"])).await;
+    if let Ok(o) = &json {
+        if o.ok() {
+            if let Some(list) = parse_mas_json(&o.stdout, |p| std::path::Path::new(p).exists()) {
+                return Ok(list);
+            }
+        }
+    }
+    // Older mas without --json.
+    Ok(parse_mas(&capture(&Cmd::new("mas", &["list"])).await?.stdout_or_err()?))
+}
+
 #[async_trait]
 impl Manager for Mas {
     fn meta(&self) -> &'static Meta {
@@ -191,10 +228,15 @@ impl Manager for Mas {
         Some(format!("mas {}", out.stdout.trim()))
     }
     async fn list(&self, _s: &Scope) -> Result<Vec<Package>> {
-        Ok(parse_mas(&capture(&Cmd::new("mas", &["list"])).await?.stdout_or_err()?))
+        mas_installed().await
     }
     async fn outdated(&self, _s: &Scope) -> Result<Vec<Package>> {
-        Ok(parse_mas(&capture(&Cmd::new("mas", &["outdated"])).await?.stdout_or_err()?))
+        let out = parse_mas(&capture(&Cmd::new("mas", &["outdated"])).await?.stdout_or_err()?);
+        // Only apps that are still here (mas can report one that's just been deleted).
+        Ok(match mas_installed().await {
+            Ok(have) => out.into_iter().filter(|p| have.iter().any(|h| h.id == p.id)).collect(),
+            Err(_) => out,
+        })
     }
     async fn search(&self, _s: &Scope, q: &str) -> Result<Vec<Package>> {
         let out = capture(&Cmd::new("mas", &["search", q])).await?;
@@ -246,5 +288,18 @@ mod tests {
         assert_eq!(p[0].name, "Xcode");
         assert_eq!(p[0].latest.as_deref(), Some("15.2"));
         assert_eq!(p[1].version.as_deref(), Some("13.2"));
+    }
+
+    #[test]
+    fn mas_json_drops_deleted_apps() {
+        let t = r#"{"adamID":497799835,"name":"Xcode","path":"/Applications/Xcode.app","version":"16.2"}
+{"adamID":682658836,"name":"GarageBand","path":"/Applications/GarageBand.app","version":"10.4"}
+{"adamID":408981434,"name":"iMovie","path":"/Users/me/.Trash/iMovie.app","version":"10.4"}
+"#;
+        let p = parse_mas_json(t, |path| path == "/Applications/Xcode.app" || path.contains(".Trash")).unwrap();
+        assert_eq!(p.len(), 1);
+        assert_eq!(p[0].id, "497799835");
+        assert_eq!(p[0].version.as_deref(), Some("16.2"));
+        assert!(parse_mas_json("[]", |_| true).unwrap().is_empty());
     }
 }

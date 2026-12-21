@@ -497,6 +497,12 @@ struct ManagerStatus {
     meta: managers::Meta,
     available: bool,
     version: Option<String>,
+    /// The program Pakyard runs (the first on PATH).
+    path: Option<String>,
+    /// Other copies further along PATH, which Pakyard doesn't use.
+    others: Vec<String>,
+    /// Has one command to update everything (pip doesn't: Pakyard queues each package).
+    upgrade_all: bool,
     /// What it calls the places it gets packages from ("taps", "remotes"…), when Pakyard can
     /// change them.
     sources: Option<&'static str>,
@@ -510,12 +516,17 @@ async fn managers_detect() -> Res<Vec<ManagerStatus>> {
         return Ok(vec![]);
     }
     let found = futures_util::future::join_all(managers::for_this_os().into_iter().map(|m| async move {
-        let available = platform::find_program(m.meta().program).is_some();
+        let mut all = platform::find_all_programs(m.meta().program).into_iter().map(|p| p.to_string_lossy().into_owned());
+        let path = all.next();
+        let available = path.is_some();
         let version = if available { m.version().await } else { None };
         ManagerStatus {
             meta: m.meta().clone(),
             available,
             version,
+            path,
+            others: all.collect(),
+            upgrade_all: m.upgrade(&Scope::default(), None).is_ok() || m.upgrade(&Scope { dir: Some(PathBuf::from(".")) }, None).is_ok(),
             sources: managers::sources::word(m.meta().id),
             source_example: managers::sources::example(m.meta().id),
         }

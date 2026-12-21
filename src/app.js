@@ -215,33 +215,86 @@ function busy(manager, dir, pkgId) {
     (!pkgId && [...state.running].some((k) => k.startsWith(`${manager}|${dir || ""}|`)));
 }
 
-async function runTask({ manager, dir, action, pkg, source, title }) {
+// Package-manager changes wait their turn: one at a time per manager (and project), so they
+// don't fight over its lock. Anything still waiting can be cancelled from the activity drawer
+// or its row.
+const lanes = new Map(); // lane → Promise of the last task in it
+const queued = new Map(); // task id → { rk, cancel }
+
+function runTask({ manager, dir, action, pkg, source, title }) {
   const whole = action === "upgradeall" || action === "refresh";
   if (source) pkg = { id: `source:${source.name}` };
-  if (busy(manager, dir, whole ? null : pkg?.id)) {
-    toast(`${title}: already running`);
-    return;
-  }
   const rk = runKey(manager, dir, whole ? null : pkg?.id);
+  if (state.running.has(rk)) {
+    toast(`${title}: already queued`);
+    return Promise.resolve(false);
+  }
   state.running.add(rk);
-  rerender();
   const id = `t${Date.now().toString(36)}${Math.random().toString(36).slice(2, 6)}`;
   const t = taskFor(id, title);
   t.scope = { manager, dir };
+  t.rk = rk;
+  const lane = `${manager}|${dir || ""}`;
+  const before = lanes.get(lane);
+  t.queued = !!before;
+  let cancelled = false;
+  if (t.queued) queued.set(id, { rk, cancel: () => (cancelled = true) });
+  const run = (async () => {
+    if (before) await before.catch(() => {});
+    queued.delete(id);
+    if (cancelled) return false;
+    t.queued = false;
+    t.started = Date.now();
+    renderActivity();
+    rerender();
+    let ok = true;
+    try {
+      await invoke("pm_run", { task: id, manager, dir: dir || null, action, package: source ? null : pkg || null, source: source || null });
+      toast(`${title}: done`);
+    } catch (e) {
+      ok = false;
+      toast(`${title}: ${e}`, true);
+    }
+    state.running.delete(rk);
+    invalidate(manager, dir);
+    rerender();
+    renderNav();
+    // Refresh the counts quietly.
+    load(manager, dir, "outdated");
+    return ok;
+  })();
+  lanes.set(lane, run);
+  run.finally(() => { if (lanes.get(lane) === run) lanes.delete(lane); });
   openActivity(true);
   renderActivity();
-  try {
-    await invoke("pm_run", { task: id, manager, dir: dir || null, action, package: source ? null : pkg || null, source: source || null });
-    toast(`${title}: done`);
-  } catch (e) {
-    toast(`${title}: ${e}`, true);
-  }
-  state.running.delete(rk);
-  invalidate(manager, dir);
   rerender();
-  renderNav();
-  // Refresh the counts quietly.
-  load(manager, dir, "outdated");
+  return run;
+}
+
+/// Take a waiting task out of the queue.
+function cancelTask(id) {
+  const q = queued.get(id);
+  const t = state.tasks.get(id);
+  if (!q || !t) return;
+  q.cancel();
+  queued.delete(id);
+  state.running.delete(q.rk);
+  t.queued = false;
+  t.done = true;
+  t.ok = true;
+  t.cancelled = true;
+  renderActivity();
+  rerender();
+}
+
+const isQueued = (manager, dir, pkgId) => [...queued.values()].some((q) => q.rk === runKey(manager, dir, pkgId));
+
+/// "Update all" for one manager: one command when it has one, otherwise each package in turn
+/// (pip), every one queued so the rest can be cancelled.
+function updateAll(m, dir, label) {
+  if (m.upgradeAll !== false) return runTask({ manager: m.id, dir, action: "upgradeall", title: `Updating everything (${label})` });
+  const pkgs = cached(m.id, dir, "outdated")?.data || [];
+  return Promise.all(pkgs.map((pkg) => runTask({ manager: m.id, dir, action: "upgrade", pkg, title: `Updating ${pkg.name} (${label})` })));
 }
 
 function openActivity(open) {
@@ -254,16 +307,22 @@ function renderActivity() {
   const el = $("#activity");
   el.hidden = state.tasks.size === 0;
   const tasks = [...state.tasks.entries()].reverse();
-  const running = tasks.filter(([, t]) => !t.done).length;
+  const waiting = tasks.filter(([, t]) => t.queued);
+  const running = tasks.filter(([, t]) => !t.done && !t.queued);
   const failed = tasks.filter(([, t]) => t.done && !t.ok).length;
-  $("#activity-dot").className = "dot" + (running ? " busy" : failed ? " bad" : "");
-  $("#activity-summary").textContent = running
-    ? `${running} running · ${tasks[0][1].title}`
-    : `${tasks.length} finished${failed ? ` · ${failed} failed` : ""}`;
-  $("#activity-body").innerHTML = tasks
-    .slice(0, 12)
+  const shown = tasks.filter(([, t]) => !t.cancelled);
+  $("#activity-dot").className = "dot" + (running.length || waiting.length ? " busy" : failed ? " bad" : "");
+  $("#activity-summary").textContent = running.length || waiting.length
+    ? [running.length ? `${running.length} running · ${running[0][1].title}` : "", waiting.length ? `${waiting.length} queued` : ""].filter(Boolean).join(" · ")
+    : `${shown.length} finished${failed ? ` · ${failed} failed` : ""}`;
+  // Running first, then the queue in the order it'll run, then what's finished.
+  const order = [...running, ...waiting.reverse(), ...shown.filter(([, t]) => t.done)];
+  $("#activity-body").innerHTML = (waiting.length > 1 ? `<div class="task-queue-bar"><span>${waiting.length} waiting</span><button class="btn small ghost" data-cancel-all>Cancel all waiting</button></div>` : "") + order
+    .slice(0, 12 + waiting.length)
     .map(
-      ([id, t]) => `
+      ([id, t]) => t.queued
+        ? `<div class="task queued"><div class="task-head"><span class="tag">queued</span><span class="grow">${esc(t.title)}</span><button class="btn small ghost" data-cancel="${esc(id)}">Cancel</button></div></div>`
+        : `
       <div class="task">
         <div class="task-head">${t.done ? (t.ok ? '<span class="tag good">done</span>' : '<span class="tag bad">failed</span>') : spinner}
           <span>${esc(t.title)}</span></div>
@@ -271,6 +330,9 @@ function renderActivity() {
       </div>`
     )
     .join("");
+  for (const b of $("#activity-body").querySelectorAll("[data-cancel]")) b.onclick = () => cancelTask(b.dataset.cancel);
+  const all = $("#activity-body").querySelector("[data-cancel-all]");
+  if (all) all.onclick = () => { for (const id of [...queued.keys()]) cancelTask(id); };
   for (const pre of $("#activity-body").querySelectorAll("pre")) pre.scrollTop = pre.scrollHeight;
 }
 
@@ -533,7 +595,9 @@ function pkgRow(p, { manager, dir, mode, installedIds }) {
   let actions = "";
   const data = esc(JSON.stringify(p));
   const working = busy(manager, dir, p.id);
-  if (working) {
+  if (working && isQueued(manager, dir, p.id)) {
+    actions = `<span class="tag">queued</span><button class="btn small ghost" data-unqueue='${esc(JSON.stringify({ manager, dir, id: p.id }))}'>Cancel</button>`;
+  } else if (working) {
     actions = `<button class="btn small" disabled title="Running: see the activity drawer">${spinner}</button>`;
   } else if (mode === "search") {
     actions = installedIds?.has(p.id)
@@ -552,6 +616,12 @@ function pkgRow(p, { manager, dir, mode, installedIds }) {
 }
 
 function wirePkgActions(root) {
+  for (const b of root.querySelectorAll("[data-unqueue]")) {
+    b.onclick = () => {
+      const { manager, dir, id } = JSON.parse(b.dataset.unqueue);
+      for (const [tid, q] of queued) if (q.rk === runKey(manager, dir, id)) cancelTask(tid);
+    };
+  }
   for (const el of root.querySelectorAll("[data-details]")) {
     el.onclick = () => {
       const row = el.closest(".row");
@@ -703,7 +773,7 @@ function renderUpdates() {
   for (const b of c.querySelectorAll("[data-upall]")) {
     b.onclick = () => {
       const m = mgrMeta(b.dataset.upall);
-      runTask({ manager: m.id, dir: b.dataset.dir || null, action: "upgradeall", title: `Updating everything (${m.name})` });
+      updateAll(m, b.dataset.dir || null, m.name);
     };
   }
 }
@@ -733,14 +803,10 @@ async function updateEverything(apps, pending) {
   rerender();
   try {
     for (const a of installable) await installApp(a.id);
-    for (const p of [...packages, ...system]) {
-      // pip has no "upgrade everything": go package by package.
-      if (p.m.id === "pip") {
-        for (const pkg of p.pkgs) await runTask({ manager: p.m.id, dir: p.dir, action: "upgrade", pkg, title: `Updating ${pkg.name} (${p.label})` });
-      } else {
-        await runTask({ manager: p.m.id, dir: p.dir, action: "upgradeall", title: `Updating everything (${p.label})` });
-      }
-    }
+    // Queue every package manager's updates up front (each manager runs its own one at a
+    // time, and anything waiting can be cancelled), then system updates once they're done.
+    await Promise.all(packages.map((p) => updateAll(p.m, p.dir, p.label)));
+    for (const p of system) await updateAll(p.m, p.dir, p.label);
     toast("Everything Pakyard could update is done");
   } finally {
     state.updatingAll = false;
@@ -749,7 +815,8 @@ async function updateEverything(apps, pending) {
 }
 
 async function refreshEverything() {
-  for (const k of [...state.cache.keys()]) if (k.endsWith("|outdated")) state.cache.delete(k);
+  // Installed lists too, so something removed outside Pakyard drops off.
+  for (const k of [...state.cache.keys()]) if (k.endsWith("|outdated") || k.endsWith("|list")) state.cache.delete(k);
   rerender();
   try {
     const apps = await invoke("apps_check", { ids: null });
@@ -1095,6 +1162,18 @@ async function appDetails(id) {
 }
 
 // ── One package manager (global or in a project) ────────────────────────────────────
+/// Which copy Pakyard runs (pip runs as `python3 -m pip`, so that's the Python), and any
+/// others further along PATH that it doesn't.
+function whichLine(m) {
+  const what = m.id === "pip" ? "pip runs with" : "Using";
+  const others = m.others || [];
+  return `<div class="which"><span>${what} <code>${esc(m.path)}</code></span>${
+    others.length
+      ? `<details><summary>${others.length} other cop${others.length === 1 ? "y" : "ies"} on PATH, not used</summary>${others.map((o) => `<code>${esc(o)}</code>`).join("")}</details>`
+      : ""
+  }</div>`;
+}
+
 function renderManager() {
   const v = state.view;
   const m = mgrMeta(v.id);
@@ -1116,14 +1195,15 @@ function renderManager() {
   if (m.system) tabs[0][1] = "Installed";
 
   const sub = ws ? `${ws.dir}` : `${m.version || m.name} · ${m.blurb}`;
+  const where = !ws && m.path ? whichLine(m) : "";
   const actions = [{ label: "Refresh", icon: ICON_REFRESH, onClick: () => { invalidate(m.id, dir); rerender(); renderNav(); } }];
   if (m.refresh && !ws) actions.unshift({ label: "Update index", title: `Fetch the newest package lists (${m.name})`, kind: "ghost", onClick: () => runTask({ manager: m.id, dir: null, action: "refresh", title: `Updating ${m.name}'s package index` }) });
-  if (outdated?.data?.length) actions.push({ label: busy(m.id, dir) ? "Updating…" : "Update all", icon: ICON_UP, kind: "primary", disabled: busy(m.id, dir), onClick: () => runTask({ manager: m.id, dir, action: "upgradeall", title: `Updating everything (${m.name}${ws ? ` in ${ws.name}` : ""})` }) });
+  if (outdated?.data?.length) actions.push({ label: busy(m.id, dir) ? "Updating…" : "Update all", icon: ICON_UP, kind: "primary", disabled: busy(m.id, dir), onClick: () => updateAll(m, dir, `${m.name}${ws ? ` in ${ws.name}` : ""}`) });
   if (ws) actions.push({ label: "Remove project", kind: "ghost", onClick: () => removeProject(ws) });
   if (m.system && m.id !== "msstore") actions.splice(1, 0, { label: "Open system settings", kind: "ghost", onClick: () => invoke("open_system_updates").catch((e) => toast(String(e), true)) });
   header(`${glyph(m.id)} ${esc(ws ? `${ws.name} · ${m.name}` : m.name)}`, sub, actions);
 
-  let html = `<div class="tabs">${tabs
+  let html = where + `<div class="tabs">${tabs
     .map(([id, label, badge]) => `<button class="tab${v.tab === id ? " active" : ""}" data-tab="${id}">${label}${badge}</button>`)
     .join("")}</div>`;
 

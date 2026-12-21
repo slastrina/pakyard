@@ -167,3 +167,13 @@ pub fn find_program(name: &str) -> Option<std::path::PathBuf> {
     let cwd = std::env::current_dir().unwrap_or_else(|_| std::path::PathBuf::from("/"));
     which::which_in(name, Some(search_path()), cwd).ok()
 }
+
+/// Every copy of a program on the search PATH, first (the one Pakyard runs) first. Links to the
+/// same file count once.
+pub fn find_all_programs(name: &str) -> Vec<std::path::PathBuf> {
+    let cwd = std::env::current_dir().unwrap_or_else(|_| std::path::PathBuf::from("/"));
+    let mut seen = std::collections::HashSet::new();
+    which::which_in_all(name, Some(search_path()), cwd)
+        .map(|it| it.filter(|p| seen.insert(std::fs::canonicalize(p).unwrap_or_else(|_| p.clone()))).collect())
+        .unwrap_or_default()
+}

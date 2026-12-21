@@ -171,7 +171,11 @@ Pakyard tells you and lets you pick a different name, like `please`.
 - **What's changed**: click any package's name or version for its release notes since your
   version (from its GitHub, GitLab or Codeberg releases, or winget's own notes), plus its
   homepage, source and changelog.
-- **Live activity drawer** streams each command's output as it runs.
+- **Live activity drawer** streams each command's output as it runs. Changes queue up,
+  one at a time per manager, and anything still waiting can be cancelled (pip has no
+  "upgrade everything", so Update all queues each package).
+- **Which one**: each manager's page shows the exact program Pakyard runs (which `pip`,
+  `uv` or `npm`), and any other copies further along your PATH. `pls managers` shows it too.
 - **Background checks** and notifications when a tracked app has a new release.
 - **Import and export** your list (JSON, or one repository link per line).
 - **Sources**: each manager's page has a tab for its Homebrew taps, APT repositories and

@@ -364,6 +364,16 @@ static PIP: Meta = Meta {
     search: true,
 };
 
+/// "pip 24.0 from /…/site-packages/pip (python 3.13)" → "pip 24.0 · Python 3.13".
+pub fn pip_version(text: &str) -> String {
+    let t = text.trim();
+    let pip = t.split(" from ").next().unwrap_or(t).trim();
+    match t.rsplit_once("(python ") {
+        Some((_, py)) => format!("{pip} · Python {}", py.trim_end_matches(')').trim()),
+        None => pip.to_string(),
+    }
+}
+
 /// The Python to run: the project's virtualenv, or the system one.
 pub fn python_for(scope: &Scope) -> Result<String> {
     let Some(dir) = &scope.dir else {
@@ -405,7 +415,7 @@ impl Manager for Pip {
     }
     async fn version(&self) -> Option<String> {
         let out = capture(&pip(&Scope::default(), &["--version"]).ok()?).await.ok()?;
-        out.ok().then(|| out.stdout.split(" from ").next().unwrap_or("").trim().to_string())
+        out.ok().then(|| pip_version(&out.stdout))
     }
     async fn list(&self, s: &Scope) -> Result<Vec<Package>> {
         parse_pip_json(&capture(&pip(s, &["list", "--format=json", "--not-required"])?).await?.stdout_or_err()?)
@@ -803,6 +813,12 @@ impl Manager for Gem {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn pip_version_text() {
+        assert_eq!(pip_version("pip 24.0 from /opt/homebrew/lib/python3.13/site-packages/pip (python 3.13)\n"), "pip 24.0 · Python 3.13");
+        assert_eq!(pip_version("pip 9.0"), "pip 9.0");
+    }
 
     #[test]
     fn npm_outdated() {
