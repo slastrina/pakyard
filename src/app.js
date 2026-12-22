@@ -218,10 +218,13 @@ const key = (id, dir, what) => `${id}|${dir || ""}|${what}`;
 async function load(id, dir, what, { force = false, query = "" } = {}) {
   const k = key(id, dir, what) + (query ? `|${query}` : "");
   const hit = state.cache.get(k);
+  if (!force && hit && hit.status === "loading" && hit.promise) return hit.promise;
   if (!force && hit && (hit.status === "loading" || Date.now() - hit.at < 5 * 60 * 1000)) return hit;
   const entry = { status: "loading", data: hit?.data || [], at: Date.now() };
   state.cache.set(k, entry);
   rerender();
+  let done;
+  entry.promise = new Promise((r) => (done = r));
   try {
     const cmd = { list: "pm_list", outdated: "pm_outdated", search: "pm_search", sources: "pm_sources" }[what];
     entry.data = await invoke(cmd, { manager: id, dir: dir || null, query });
@@ -233,6 +236,7 @@ async function load(id, dir, what, { force = false, query = "" } = {}) {
   entry.at = Date.now();
   rerender();
   renderNav();
+  done(entry);
   return entry;
 }
 
@@ -687,6 +691,7 @@ function header(title, subtitle, actions = []) {
   $("#subtitle").textContent = subtitle || "";
   const box = $("#top-actions");
   box.innerHTML = "";
+  state.pageRefresh = null;
   for (const a of actions) {
     const b = document.createElement("button");
     b.className = "btn " + (a.kind || "");
@@ -694,8 +699,73 @@ function header(title, subtitle, actions = []) {
     b.title = a.title || a.label;
     b.disabled = !!a.disabled;
     b.onclick = a.onClick;
+    // The page's refresh: spins while it runs, and is what pulling the page down does.
+    if (a.icon === ICON_REFRESH) {
+      const fn = a.onClick;
+      state.pageRefresh = fn;
+      b.onclick = () => runRefresh(fn);
+      if (refreshing.has(viewScope())) {
+        b.classList.add("spinning");
+        b.disabled = true;
+      }
+    }
     box.appendChild(b);
   }
+}
+
+const refreshing = new Set(); // pages (by viewScope) whose refresh is running
+
+async function runRefresh(fn) {
+  const scope = viewScope();
+  if (refreshing.has(scope) || !fn) return;
+  refreshing.add(scope);
+  rerender();
+  try {
+    await fn();
+  } catch (e) {
+    toast(String(e), true);
+  } finally {
+    refreshing.delete(scope);
+    rerender();
+  }
+}
+
+/// Pull the page down from the top to refresh it (touch screens).
+function pullToRefresh() {
+  const c = $("#content");
+  const ind = document.createElement("div");
+  ind.className = "ptr";
+  ind.innerHTML = ICON_REFRESH;
+  c.parentElement.appendChild(ind);
+  const FAR = 64;
+  let y0 = null;
+  let pull = 0;
+  const reset = () => { ind.className = "ptr"; ind.style.transform = ""; ind.style.opacity = ""; };
+  c.addEventListener("touchstart", (e) => {
+    y0 = c.scrollTop <= 0 && state.pageRefresh && !$("#modal").open && !refreshing.has(viewScope()) ? e.touches[0].clientY : null;
+    pull = 0;
+    ind.style.setProperty("--ptr-top", `${c.offsetTop}px`);
+  }, { passive: true });
+  c.addEventListener("touchmove", (e) => {
+    if (y0 == null) return;
+    if (c.scrollTop > 0) { y0 = null; reset(); return; }
+    pull = Math.min(Math.max(0, e.touches[0].clientY - y0) * 0.5, FAR + 30);
+    ind.classList.add("drag");
+    ind.classList.toggle("ready", pull >= FAR);
+    ind.style.opacity = String(Math.min(1, pull / FAR));
+    ind.style.transform = `translate(-50%, ${pull}px) rotate(${pull * 4}deg)`;
+  }, { passive: true });
+  const end = () => {
+    if (y0 == null) return;
+    y0 = null;
+    if (pull < FAR) return reset();
+    ind.className = "ptr spin";
+    ind.style.opacity = "1";
+    ind.style.transform = `translate(-50%, ${FAR}px)`;
+    runRefresh(state.pageRefresh).finally(reset);
+  };
+  c.addEventListener("touchend", end);
+  c.addEventListener("touchcancel", end);
 }
 
 const ICON_REFRESH = '<svg viewBox="0 0 20 20"><path d="M16 10a6 6 0 1 1-1.8-4.3M16 4v3.5h-3.5" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"/></svg>';
@@ -1158,6 +1228,7 @@ async function refreshEverything() {
   // Installed lists too, so something removed outside Pakyard drops off.
   for (const k of [...state.cache.keys()]) if (k.endsWith("|outdated") || k.endsWith("|list")) state.cache.delete(k);
   rerender();
+  const managers = Promise.all(visibleManagers().map((m) => load(m.id, null, "outdated")));
   try {
     const apps = await invoke("apps_check", { ids: null });
     state.snap.apps = apps;
@@ -1166,6 +1237,7 @@ async function refreshEverything() {
   }
   renderNav();
   rerender();
+  await managers;
 }
 
 // ── Apps from releases ──────────────────────────────────────────────────────────────
@@ -1573,7 +1645,7 @@ function renderManager() {
 
   const sub = ws ? `${ws.dir}` : `${m.version || m.name} · ${m.blurb}`;
   const where = !ws && m.path ? whichLine(m) : "";
-  const actions = [{ label: "Refresh", icon: ICON_REFRESH, onClick: () => { invalidate(m.id, dir); rerender(); renderNav(); } }];
+  const actions = [{ label: "Refresh", icon: ICON_REFRESH, onClick: async () => { invalidate(m.id, dir); renderNav(); await Promise.all([load(m.id, dir, "list"), load(m.id, dir, "outdated")]); } }];
   if (m.refresh && !ws) actions.unshift({ label: "Update index", title: `Fetch the newest package lists (${m.name})`, kind: "ghost", onClick: () => runTask({ manager: m.id, dir: null, action: "refresh", title: `Updating ${m.name}'s package index` }) });
   if (outdated?.data?.length) actions.push({ label: busy(m.id, dir) ? "Updating…" : "Update all", icon: ICON_UP, kind: "primary", disabled: busy(m.id, dir), onClick: () => updateAll(m, dir, `${m.name}${ws ? ` in ${ws.name}` : ""}`) });
   if (ws) actions.push({ label: "Remove project", kind: "ghost", onClick: () => removeProject(ws) });
@@ -2405,6 +2477,43 @@ async function importList() {
   }
 }
 
+let sharedBusy = false;
+async function takeShared() {
+  if (sharedBusy) return;
+  sharedBusy = true;
+  try {
+    const got = await invoke("shared_take").catch(() => null);
+    const text = got?.text?.trim();
+    if (!text) return;
+    // A single link to a list (shared from a browser) is fetched; a repository link, or a
+    // file's contents, is imported as it is.
+    const one = !/\s/.test(text) && /^https?:\/\//.test(text) ? text : null;
+    const fetchIt = one && (/\.json(\?|#|$)/i.test(one) || /\/releases\/download\//.test(one) || /raw\.githubusercontent\.com|gist\.githubusercontent\.com/.test(one));
+    let count = "";
+    if (!one) {
+      try {
+        const v = JSON.parse(text);
+        const list = Array.isArray(v) ? v : v.apps;
+        if (Array.isArray(list)) count = ` (${plural(list.length, "app")})`;
+      } catch {}
+    }
+    const what = got.name ? `<code>${esc(got.name)}</code>${count}` : one ? `<code>${esc(one)}</code>` : `the shared list${count}`;
+    const ok = await modal({
+      title: one && !fetchIt ? "Track this app?" : "Import these apps?",
+      sub: `Pakyard adds the apps in ${what} to the ones you track. Ones you already track are filled in, nothing is removed.`,
+      actions: [{ label: "Cancel", value: false, kind: "ghost" }, { label: one && !fetchIt ? "Track it" : "Import", value: true, kind: "primary" }],
+    });
+    if (ok !== true) return;
+    toast("Importing…");
+    afterImport(await (fetchIt ? invoke("import_url", { url: one }) : invoke("import_data", { text })));
+    go({ kind: "apps" });
+  } catch (e) {
+    toast(String(e), true);
+  } finally {
+    sharedBusy = false;
+  }
+}
+
 async function afterImport(r) {
   const n = (k, one, many = one + "s") => `${k} ${k === 1 ? one : many}`;
   const parts = [
@@ -2419,7 +2528,7 @@ async function afterImport(r) {
   if (r.unsupported?.length) {
     modal({
       title: `${n(r.unsupported.length, "app")} not imported`,
-      sub: "Their links aren't a source Pakyard reads: GitHub, GitLab, Codeberg and other Forgejo or Gitea hosts. Find each one's repository and add it with its link.",
+      sub: "Their links are download pages or stores, not repositories. Pakyard follows releases on GitHub, GitLab, Codeberg and other Forgejo or Gitea hosts: if one of these publishes there too, add it with that link.",
       body: `<ul class="plain-list">${r.unsupported.map((x) => `<li>${esc(x)}</li>`).join("")}</ul>`,
       actions: [{ label: "OK", value: true, kind: "primary" }],
     });
@@ -2461,6 +2570,14 @@ async function start() {
   $("#menu-btn").onclick = () => $("#shell").classList.add("drawer");
   $("#scrim").onclick = () => $("#shell").classList.remove("drawer");
   $("#activity-bar").onclick = () => $("#activity").classList.toggle("open");
+  if (matchMedia("(pointer: coarse)").matches) pullToRefresh();
+
+  // Android: an app list opened with Pakyard or shared to it. Asked for at start and each
+  // time Pakyard comes back to the front (a share while it's open arrives then).
+  if (state.snap.platform.os === "android") {
+    takeShared();
+    document.addEventListener("visibilitychange", () => { if (!document.hidden) takeShared(); });
+  }
 
   await listen("task", ({ payload }) => {
     const t = taskFor(payload.task, payload.task.startsWith("app:") ? "Installing" : "Working");
@@ -2475,6 +2592,15 @@ async function start() {
       checkWaiting();
     }
     renderActivity();
+  });
+  // A host stopped answering for a while: one message, not an error on every app.
+  const limitedAt = new Map(); // host → when it was last said
+  await listen("rate-limited", ({ payload }) => {
+    if (Date.now() - (limitedAt.get(payload.host) || 0) < 60_000) return;
+    limitedAt.set(payload.host, Date.now());
+    const who = payload.host === "github.com" ? "GitHub" : payload.host;
+    const token = payload.host === "github.com" ? "A GitHub token in Settings raises the limit from 60 checks an hour to 5,000." : "A token for it in Settings raises the limit.";
+    toast(`${who} is limiting requests, so ${plural(payload.count, "app")} ${payload.count === 1 ? "wasn't" : "weren't"} checked this time. ${token}`, true);
   });
   await listen("progress", ({ payload }) => {
     if (payload.stage === "done") state.progress.delete(payload.app);

@@ -48,6 +48,76 @@ class BoardArgs {
 class ApkPlugin(private val activity: Activity) : Plugin(activity) {
     private val second = SecondScreen(activity)
 
+    // A file opened with Pakyard ("Open with") or shared to it: kept until the page asks.
+    private var shared: JSObject? = null
+
+    override fun load(webView: android.webkit.WebView) {
+        catchShared(activity.intent)
+    }
+
+    override fun onNewIntent(intent: Intent) {
+        catchShared(intent)
+    }
+
+    private fun catchShared(intent: Intent?) {
+        if (intent == null) return
+        val uri: Uri? = when (intent.action) {
+            Intent.ACTION_VIEW -> intent.data
+            Intent.ACTION_SEND -> if (Build.VERSION.SDK_INT >= 33) intent.getParcelableExtra(Intent.EXTRA_STREAM, Uri::class.java)
+                else @Suppress("DEPRECATION") (intent.getParcelableExtra(Intent.EXTRA_STREAM) as? Uri)
+            else -> null
+        }
+        val text = when {
+            uri != null -> try { readText(uri) } catch (e: Exception) { null }
+            intent.action == Intent.ACTION_SEND -> intent.getStringExtra(Intent.EXTRA_TEXT)
+            else -> null
+        } ?: return
+        val got = JSObject()
+        got.put("text", text)
+        got.put("name", uri?.let { nameOf(it) })
+        shared = got
+        // Handled: a rotation or a restart mustn't import it again.
+        activity.intent = Intent(activity, activity.javaClass)
+    }
+
+    private fun readText(uri: Uri): String {
+        val stream = activity.contentResolver.openInputStream(uri) ?: throw Exception("Couldn't open it")
+        stream.use {
+            val bytes = it.readBytes()
+            if (bytes.size > 16 * 1024 * 1024) throw Exception("That file is too big to be an app list")
+            return String(bytes, Charsets.UTF_8)
+        }
+    }
+
+    private fun nameOf(uri: Uri): String? {
+        if (uri.scheme == "file") return uri.lastPathSegment
+        return try {
+            activity.contentResolver.query(uri, arrayOf(android.provider.OpenableColumns.DISPLAY_NAME), null, null, null)?.use { c ->
+                if (c.moveToFirst()) c.getString(0) else null
+            }
+        } catch (e: Exception) { null }
+    }
+
+    @Command
+    fun takeShared(invoke: Invoke) {
+        val got = shared ?: JSObject()
+        shared = null
+        invoke.resolve(got)
+    }
+
+    // A file the system's picker chose comes as a content:// link, which only Android can read.
+    @Command
+    fun readUri(invoke: Invoke) {
+        val args = invoke.parseArgs(PathArgs::class.java)
+        try {
+            val ret = JSObject()
+            ret.put("text", readText(Uri.parse(args.path)))
+            invoke.resolve(ret)
+        } catch (e: Exception) {
+            invoke.reject(e.message ?: "Couldn't read that file")
+        }
+    }
+
     /** Turn the background check on (or off) and point it at Pakyard's watch list. */
     @Command
     fun scheduleChecks(invoke: Invoke) {

@@ -235,14 +235,22 @@ async fn app_add(state: St<'_>, app: AddApp) -> Res<AppView> {
 }
 
 async fn check_one(state: &AppState, app: &mut TrackedApp) {
+    let _ = check_one_limited(state, app).await;
+}
+
+/// Checks one app. A host that's rate-limiting isn't an error about the app: what it knew
+/// stays as it was, and the caller learns the host so it can stop asking it.
+async fn check_one_limited(state: &AppState, app: &mut TrackedApp) -> Option<String> {
     match sources::releases(&state.http, &app.repo, &state.tokens().await).await {
         Ok(rel) => {
             app.latest = newest_release(&rel, app.options.prereleases);
             app.last_error = None;
         }
+        Err(e) if e.to_string().contains("rate-limiting") => return Some(app.repo.host.clone()),
         Err(e) => app.last_error = Some(e.to_string()),
     }
     app.last_checked = Some(store::now());
+    None
 }
 
 /// Read installed versions straight from Android for apps Pakyard installed before.
@@ -272,14 +280,30 @@ async fn check_apps(handle: &AppHandle, state: &AppState, ids: Option<Vec<String
         let s = state.store.lock().await;
         s.data.apps.iter().filter(|a| ids.as_ref().is_none_or(|ids| ids.contains(&a.id))).cloned().collect()
     };
+    // Once a host says it's rate-limiting, the rest of its apps wait for the next check.
+    let limited = std::sync::Mutex::new(std::collections::BTreeMap::<String, usize>::new());
+    let limited_ref = &limited;
     let checked: Vec<TrackedApp> = futures_util::stream::iter(apps.drain(..))
         .map(|mut a| async move {
-            check_one(state, &mut a).await;
+            let skip = limited_ref.lock().map(|l| l.contains_key(&a.repo.host)).unwrap_or(false);
+            let hit = if skip { Some(a.repo.host.clone()) } else { check_one_limited(state, &mut a).await };
+            if let Some(host) = hit {
+                // An older check may have saved the limit as the app's error: it isn't one.
+                if a.last_error.as_deref().is_some_and(|x| x.contains("rate-limiting")) {
+                    a.last_error = None;
+                }
+                if let Ok(mut l) = limited_ref.lock() {
+                    *l.entry(host).or_default() += 1;
+                }
+            }
             a
         })
         .buffer_unordered(6)
         .collect()
         .await;
+    for (host, n) in limited.into_inner().unwrap_or_default() {
+        let _ = handle.emit("rate-limited", serde_json::json!({ "host": host, "count": n }));
+    }
     let mut checked = checked;
     sync_android_versions(handle, &mut checked);
     let mut s = state.store.lock().await;
@@ -1053,17 +1077,21 @@ async fn import_data(handle: AppHandle, state: St<'_>, text: String) -> Res<Impo
     {
         let mut s = state.store.lock().await;
         for inc in parsed.apps {
-            let Ok(repo) = sources::parse(&inc.url) else {
+            let repo = if inc.not_repo { Err(anyhow::anyhow!("not a repository")) } else { sources::parse(&inc.url) };
+            let Ok(repo) = repo else {
                 r.unsupported.push(inc.name.clone().unwrap_or(inc.url.clone()));
                 continue;
             };
             if let Some(app) = s.data.apps.iter_mut().find(|a| a.repo == repo) {
-                // Listed twice, or already tracked: fold it in. Only apps that were here
-                // before count as merged or unchanged.
-                let changed = import::merge_into(app, inc);
-                if !new_ids.contains(&app.id) {
-                    *touched.entry(app.id.clone()).or_insert(false) |= changed;
+                // The same repository twice in one file is two variants of an app (a
+                // nightly and a stable, with their own filters): the first one stands, as
+                // Pakyard tracks one app per repository. Otherwise it's already tracked:
+                // fold the file's details in.
+                if new_ids.contains(&app.id) {
+                    continue;
                 }
+                let changed = import::merge_into(app, inc);
+                *touched.entry(app.id.clone()).or_insert(false) |= changed;
                 continue;
             }
             let id = store::new_id();
@@ -1110,8 +1138,27 @@ async fn token_test(state: St<'_>, kind: sources::SourceKind, host: String, toke
 
 #[tauri::command]
 async fn import_path(handle: AppHandle, state: St<'_>, path: String) -> Res<ImportResult> {
-    let text = tokio::fs::read_to_string(&path).await.map_err(|e| format!("Couldn't read {path}: {e}"))?;
+    // Android's file picker hands over a content:// link, not a path.
+    let text = if path.starts_with("content://") {
+        use tauri_plugin_apk::ApkExt;
+        handle.apk().read_uri(&path).map_err(|e| format!("Couldn't read that file: {e}"))?
+    } else {
+        tokio::fs::read_to_string(&path).await.map_err(|e| format!("Couldn't read {path}: {e}"))?
+    };
     import_data(handle, state, text).await
+}
+
+#[derive(Serialize)]
+struct Shared {
+    text: String,
+    name: Option<String>,
+}
+
+/// Android: a file opened with Pakyard ("Open with") or shared to it, handed over once.
+#[tauri::command]
+async fn shared_take(handle: AppHandle) -> Option<Shared> {
+    use tauri_plugin_apk::ApkExt;
+    handle.apk().take_shared().ok().flatten().map(|(text, name)| Shared { text, name })
 }
 
 /// An app list shared as a link: a Pakyard export, another updater's export, or links.
@@ -1846,6 +1893,7 @@ pub fn run() {
             import_data,
             import_path,
             import_url,
+            shared_take,
             export_to,
             open_url,
             set_update_count,

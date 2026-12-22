@@ -12,6 +12,9 @@ pub struct Incoming {
     pub name: Option<String>,
     pub installed: Option<String>,
     pub options: AppOptions,
+    /// The file says it isn't a repository (a download page, a store): not something
+    /// Pakyard can track.
+    pub not_repo: bool,
 }
 
 #[derive(Debug, Default)]
@@ -38,16 +41,28 @@ fn object(v: Option<&Value>) -> Value {
 fn foreign(item: &Value, url: String) -> Incoming {
     let extra = object(item.get("additionalSettings"));
     let package = text(item, "id").filter(|id| id.contains('.') && !id.contains('/') && !id.contains(' '));
+    // Which kind of source the entry is: a git host Pakyard reads, or a web page, a store, a
+    // mirror it doesn't. With no say, only the hosts that are plainly git hosts count, since
+    // any other link would otherwise pass for a self-hosted Forgejo.
+    let host = url.split("://").nth(1).unwrap_or(&url).split('/').next().unwrap_or("").to_ascii_lowercase();
+    let not_repo = match text(item, "overrideSource").map(|s| s.to_ascii_lowercase()) {
+        Some(src) => !["github", "gitlab", "codeberg", "forgejo", "gitea"].contains(&src.as_str()),
+        None => !(host.ends_with("github.com") || host.contains("gitlab") || host == "codeberg.org"),
+    };
+    // A filter that picks files by leaving matches out can't be carried over as one that
+    // picks them.
+    let inverted = extra.get("invertAPKFilter").and_then(|b| b.as_bool()).unwrap_or(false);
     Incoming {
         url,
-        name: text(item, "name"),
+        name: text(&extra, "appName").or_else(|| text(item, "name")),
         installed: text(item, "installedVersion"),
         options: AppOptions {
             prereleases: extra.get("includePrereleases").and_then(|b| b.as_bool()).unwrap_or(false),
-            asset_filter: text(&extra, "apkFilterRegEx"),
+            asset_filter: text(&extra, "apkFilterRegEx").filter(|_| !inverted),
             android_package: package,
             track_only: extra.get("trackOnly").and_then(|b| b.as_bool()).unwrap_or(false),
         },
+        not_repo,
     }
 }
 
@@ -62,7 +77,7 @@ pub fn parse(input: &str) -> Parsed {
     let list = v.get("apps").and_then(|a| a.as_array()).cloned().or_else(|| v.as_array().cloned()).unwrap_or_default();
     for item in list {
         if let Ok(app) = serde_json::from_value::<TrackedApp>(item.clone()) {
-            out.apps.push(Incoming { url: app.repo.web_url(), name: Some(app.name), installed: app.installed_version, options: app.options });
+            out.apps.push(Incoming { url: app.repo.web_url(), name: Some(app.name), installed: app.installed_version, options: app.options, not_repo: false });
         } else if let Some(url) = text(&item, "url") {
             out.apps.push(foreign(&item, url));
         } else if let Some(url) = item.as_str() {
@@ -136,6 +151,37 @@ mod tests {
         assert_eq!(a.options.asset_filter.as_deref(), Some("arm64"));
         assert_eq!(a.options.android_package.as_deref(), Some("com.example.app"));
         assert!(p.workspaces.is_empty());
+        assert!(!a.not_repo);
+        assert!(p.apps[1].not_repo, "an f-droid page isn't a repository");
+    }
+
+    #[test]
+    fn web_pages_in_an_export_are_not_repositories() {
+        let j = r#"{"apps":[
+            {"id":"1","url":"https://pokedaisy.com/releases/latest","name":"PokeDaisy","overrideSource":"HTML","additionalSettings":"{}"},
+            {"id":"2","url":"https://git.mythrax-rs.org/Citron-NEO/emulator","name":"citron","overrideSource":"Codeberg",
+             "additionalSettings":"{\"appName\":\"Citron Neo\",\"apkFilterRegEx\":\"x86\",\"invertAPKFilter\":true}"},
+            {"id":"476086958","url":"https://github.com/StevenMXZ/Adreno-Tools-Drivers","name":"Adreno-Tools-Drivers","overrideSource":"GitHub",
+             "additionalSettings":"{\"trackOnly\":true,\"appName\":\"Adreno Tools Drivers\"}"}]}"#;
+        let p = parse(j);
+        assert!(p.apps[0].not_repo);
+        assert!(!p.apps[1].not_repo);
+        assert_eq!(p.apps[1].name.as_deref(), Some("Citron Neo"));
+        assert_eq!(p.apps[1].options.asset_filter, None, "an inverted filter isn't kept");
+        assert!(p.apps[2].options.track_only);
+        assert_eq!(p.apps[2].options.android_package, None, "a numeric id isn't a package name");
+    }
+
+    /// `PAKYARD_IMPORT_SAMPLE=path cargo test -- --ignored sample_export`: what a real file gives.
+    #[test]
+    #[ignore]
+    fn sample_export() {
+        let path = std::env::var("PAKYARD_IMPORT_SAMPLE").expect("PAKYARD_IMPORT_SAMPLE");
+        let p = parse(&std::fs::read_to_string(path).unwrap());
+        let ok: Vec<_> = p.apps.iter().filter(|a| !a.not_repo && crate::sources::parse(&a.url).is_ok()).collect();
+        let bad: Vec<_> = p.apps.iter().filter(|a| a.not_repo || crate::sources::parse(&a.url).is_err()).map(|a| a.name.clone().unwrap_or_default()).collect();
+        println!("{} apps: {} trackable, {} not: {bad:?}", p.apps.len(), ok.len(), bad.len());
+        println!("track only {}, filters {}, packages {}", ok.iter().filter(|a| a.options.track_only).count(), ok.iter().filter(|a| a.options.asset_filter.is_some()).count(), ok.iter().filter(|a| a.options.android_package.is_some()).count());
     }
 
     #[test]
@@ -157,6 +203,7 @@ mod tests {
             name: Some("Theirs".into()),
             installed: Some("1.0".into()),
             options: AppOptions { prereleases: true, asset_filter: Some("arm64".into()), android_package: Some("a.b".into()), track_only: false },
+            not_repo: false,
         };
         assert!(merge_into(&mut app, inc));
         assert_eq!(app.name, "Mine");

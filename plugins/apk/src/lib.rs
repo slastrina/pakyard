@@ -68,6 +68,16 @@ mod android {
             self.0.run_mobile_plugin::<serde_json::Value>("uninstall", serde_json::json!({ "packageName": package_name }))?;
             Ok(())
         }
+        /// A file opened with Pakyard or shared to it, once: (its text, its file name).
+        pub fn take_shared(&self) -> Result<Option<(String, Option<String>)>> {
+            let v: serde_json::Value = self.0.run_mobile_plugin("takeShared", serde_json::json!({}))?;
+            Ok(v["text"].as_str().map(|t| (t.to_string(), v["name"].as_str().map(String::from))))
+        }
+        /// The text of a content:// file (what the system's file picker returns).
+        pub fn read_uri(&self, uri: &str) -> Result<String> {
+            let v: serde_json::Value = self.0.run_mobile_plugin("readUri", serde_json::json!({ "path": uri }))?;
+            Ok(v["text"].as_str().unwrap_or_default().to_string())
+        }
     }
 }
 
@@ -110,6 +120,12 @@ mod android {
             Ok(())
         }
         pub fn open_system_updates(&self) -> Result<()> {
+            Err(Error::Unsupported)
+        }
+        pub fn take_shared(&self) -> Result<Option<(String, Option<String>)>> {
+            Ok(None)
+        }
+        pub fn read_uri(&self, _uri: &str) -> Result<String> {
             Err(Error::Unsupported)
         }
     }

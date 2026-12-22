@@ -182,6 +182,9 @@ Pakyard tells you and lets you pick a different name, like `please`.
 - **Gems your Ruby can run**: RubyGems offers the newest release even when it needs a newer
   Ruby (macOS's own is 2.6). Pakyard checks each gem's Ruby requirement on rubygems.org and
   offers the newest version that runs on the Ruby in use, then installs exactly that one.
+- **Pull to refresh** on touch screens, and the refresh button turns while a check runs.
+  When GitHub (or another host) starts limiting requests, Pakyard stops asking it for the
+  rest of that check, keeps each app's last result, and says once what a token would fix.
 - **Select several at once**: Select above any list (apps from releases, a package
   manager's installed packages, updates or search results, the Updates page) ticks rows
   and offers what fits them all: install or update, uninstall or remove, stop tracking,
@@ -199,8 +202,10 @@ Pakyard tells you and lets you pick a different name, like `please`.
   updater's export (its pre-release and APK filter settings come along), any JSON list of
   `url`s, or one repository link per line. Importing over your list merges: new apps are
   added, ones you already track are filled in, nothing is removed or overwritten. Exports are
-  always Pakyard's own format. Import from a file, pasted text, or a link (Apps from
-  releases → Import).
+  always Pakyard's own format. Import from a file, pasted text, or a link (Settings → Import,
+  or Discover → Add a list → Apps to track). On Android, open an exported `.json` with
+  Pakyard ("Open with"), or share the file or a link to it to Pakyard. Entries that are
+  download pages rather than repositories are listed as not imported, not tracked wrongly.
 - **Sources**: each manager's page has a tab for its Homebrew taps, APT repositories and
   PPAs, dnf repos and Copr projects, Flatpak remotes, Scoop buckets, winget and Chocolatey
   sources, npm registries, pip indexes and RubyGems sources: add and remove them there.

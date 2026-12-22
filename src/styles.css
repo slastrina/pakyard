@@ -118,7 +118,7 @@ nav { flex: 1; overflow-y: auto; margin: 0 -4px; padding: 0 4px; }
 .sources-foot { border-top: 1px solid var(--line-soft); padding-top: 8px; }
 
 /* ── Main ──────────────────────────────────────────────────────────────── */
-.main { display: flex; flex-direction: column; min-width: 0; height: 100vh; }
+.main { display: flex; flex-direction: column; min-width: 0; height: 100vh; position: relative; }
 .top {
   display: flex; align-items: center; gap: 14px;
   padding: calc(16px + var(--top-inset) * 0.4) 26px 14px;
@@ -130,7 +130,7 @@ nav { flex: 1; overflow-y: auto; margin: 0 -4px; padding: 0 4px; }
 .title-block p { margin: 2px 0 0; color: var(--muted); font-size: 12.5px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .top-actions { display: flex; gap: 8px; align-items: center; }
 .icon-btn.menu-btn { display: none; }
-.content { flex: 1; overflow-y: auto; padding: 18px 26px 40px; outline: none; }
+.content { flex: 1; overflow-y: auto; padding: 18px 26px 40px; outline: none; overscroll-behavior-y: contain; }
 
 /* ── Controls ──────────────────────────────────────────────────────────── */
 .btn {
@@ -587,3 +587,20 @@ button.link:hover { text-decoration: underline; }
 
 /* A newer Pakyard is installed and waits for a restart. */
 .restart-note { display: flex; align-items: center; justify-content: space-between; gap: 12px; }
+
+/* A refresh that's running: its icon turns. */
+.btn.spinning svg { animation: spin 0.9s linear infinite; }
+.btn.spinning:disabled { opacity: 1; }
+
+/* Pull to refresh: a disc that follows the finger down from under the header. */
+.ptr {
+  position: absolute; left: 50%; top: var(--ptr-top, 76px); z-index: 6; width: 38px; height: 38px; margin-top: -38px;
+  display: grid; place-items: center; border-radius: 50%; background: var(--panel); color: var(--muted);
+  border: 1px solid var(--line); box-shadow: 0 4px 14px rgba(0, 0, 0, 0.16);
+  opacity: 0; transform: translate(-50%, 0); pointer-events: none; transition: transform 0.2s, opacity 0.2s;
+}
+.ptr.drag { transition: none; }
+.ptr.ready { color: var(--accent); }
+.ptr svg { width: 20px; height: 20px; }
+.ptr.spin { color: var(--accent); }
+.ptr.spin svg { animation: spin 0.9s linear infinite; }
