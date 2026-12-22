@@ -1579,6 +1579,9 @@ async fn install_from_lists(o: &Opts, data: &Data, thing: &str) -> Option<i32> {
     if r.kind == "release" {
         return Some(install_release(o, data, &format!("https://github.com/{}", r.id)).await);
     }
+    if r.kind == "repo" {
+        return Some(install_release(o, data, &r.id).await);
+    }
     let m = crate::catalog::manager_of(&r.kind).and_then(managers::get)?;
     let pkg = Package {
         kind: match r.kind.as_str() {

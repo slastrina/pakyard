@@ -991,6 +991,8 @@ struct SelfInfo {
     current: &'static str,
     latest: String,
     newer: bool,
+    /// A newer version already installed over this one, waiting for a restart.
+    waiting: Option<String>,
     how: &'static str,
     kofi: &'static str,
 }
@@ -1002,6 +1004,7 @@ async fn self_info(app: AppHandle) -> SelfInfo {
         current: updates::CURRENT,
         newer: updates::is_newer(&latest, updates::CURRENT),
         latest,
+        waiting: updates::waiting(),
         how: updates::how(),
         kofi: "https://ko-fi.com/slastrina",
     }
@@ -1472,6 +1475,20 @@ async fn catalog_probe(state: St<'_>, input: String) -> Res<serde_json::Value> {
     Ok(serde_json::json!({ "name": name, "apps": apps }))
 }
 
+/// A list from a file someone picked: keeps a copy and returns where, to add to the settings.
+#[tauri::command]
+async fn catalog_save_file(path: String) -> Res<String> {
+    let text = tokio::fs::read_to_string(&path).await.map_err(|e| format!("Couldn't read {path}: {e}"))?;
+    catalog::save_file(&path, &text)
+}
+
+/// Clears what's kept of a list that was removed from the settings.
+#[tauri::command]
+async fn catalog_forget(input: String) -> Res<()> {
+    catalog::forget(&input);
+    Ok(())
+}
+
 #[derive(Serialize, Default)]
 #[serde(rename_all = "camelCase")]
 struct Have {
@@ -1525,8 +1542,9 @@ async fn catalog_status(handle: AppHandle, state: St<'_>) -> Res<std::collection
     for a in apps {
         let mut h = Have::default();
         for r in &a.routes {
-            if r.kind == "release" {
-                if let Some(t) = tracked.iter().find(|t| t.repo.host == "github.com" && t.repo.path.eq_ignore_ascii_case(&r.id)) {
+            if r.kind == "release" || r.kind == "repo" {
+                let Ok(repo) = sources::parse(&r.id) else { continue };
+                if let Some(t) = tracked.iter().find(|t| t.repo.host == repo.host && t.repo.path.eq_ignore_ascii_case(&repo.path)) {
                     h.app_id = Some(t.id.clone());
                     if t.installed_version.is_some() {
                         h.via = Some("release".into());
@@ -1814,6 +1832,8 @@ pub fn run() {
             rattleboard_status,
             app_icon,
             catalog_probe,
+            catalog_save_file,
+            catalog_forget,
             catalog_status,
             app_open,
             app_trash,
@@ -1855,6 +1875,7 @@ pub fn run() {
             updates::update_notes,
             updates::release_history,
             updates::install_update,
+            updates::restart_updated,
             updates::open_update,
         ])
         .run(tauri::generate_context!())

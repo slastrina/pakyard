@@ -115,7 +115,8 @@ shell for `$PATH` once (4 s timeout) and adds the usual install locations.
 - `catalog/` holds the lists (`index.json` → `lists/*.json`, format in catalog/README.md);
   `catalog/check.py --online` verifies every source, and CI runs it on pull requests.
   `catalog.rs` fetches them (official from GitHub raw, plus owner/repo, https links or local
-  folders), caches each in `<data>/catalogs/` for a day, falls back to the copy bundled at build
+  folders; an exported app list becomes a list too, and one picked as a file is copied to
+  `<data>/lists/`), caches each in `<data>/catalogs/` for a day, falls back to the copy bundled at build
   time, drops unsafe entries, and resolves each app for this OS: platforms from its sources,
   routes ranked native manager → release → others (a tap's cask after the release), with
   `available` saying whether the manager is installed.

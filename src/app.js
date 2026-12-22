@@ -632,7 +632,9 @@ function renderNav() {
     html += `</div>`;
   }
 
-  if (state.self?.newer) {
+  if (state.self?.waiting) {
+    html += `<button class="self-update" data-self-restart>Pakyard ${esc(state.self.waiting)} is installed<span>Restart →</span></button>`;
+  } else if (state.self?.newer) {
     html += `<button class="self-update" data-nav='${esc(JSON.stringify({ kind: "settings" }))}'>Pakyard ${esc(state.self.latest)} is out<span>See what's new →</span></button>`;
   }
   $("#nav").innerHTML = html;
@@ -1088,6 +1090,7 @@ function renderUpdates() {
     }</p>${state.snap.apps.length ? "" : `<button class="btn primary" id="go-apps">Add an app</button>`}
     <p class="iokig-line">Pakyard is free, from <a href="#" data-href="https://iokig.com">iokig</a>. <a href="#" data-href="https://ko-fi.com/slastrina">Buy us a coffee</a> if it helps.</p></div>`;
   }
+  if (state.self?.waiting) html = `<div class="notice restart-note"><span>Pakyard ${esc(state.self.waiting)} is installed. Restart to use it.</span><button class="btn small primary" data-self-restart>Restart</button></div>` + html;
   if (selItems.size) html = `<div class="toolbar sel-tools">${selToolbar()}</div>` + html + selBar();
   const pending = scopes
     .map((sc) => ({ ...sc, pkgs: cached(sc.m.id, sc.dir, "outdated")?.data || [] }))
@@ -1288,6 +1291,7 @@ function replaceApp(updated) {
 function renderApps() {
   const apps = [...state.snap.apps].sort((a, b) => (b.updateAvailable - a.updateAvailable) || a.name.localeCompare(b.name));
   header("Apps from releases", `${apps.length} tracked · GitHub, GitLab and Codeberg`, [
+    { label: "Import…", kind: "ghost", title: "Import apps to track, from a link or a file", onClick: importTracked },
     { label: "Check now", icon: ICON_REFRESH, onClick: refreshEverything },
   ]);
   const p = state.preview;
@@ -1359,7 +1363,7 @@ function renderApps() {
     state.previewBusy = false;
     rerender();
   };
-  $("#import-btn", c)?.addEventListener("click", importList);
+  $("#import-btn", c)?.addEventListener("click", importTracked);
   if (p) {
     $("#pv-pre").onchange = async (e) => {
       try {
@@ -1923,7 +1927,7 @@ function renderSettings(soft) {
     <fieldset><legend>Discover and the launcher</legend>
       <div class="set"><div>Pakyard's app lists<p>iokig's apps and the curated lists (developer tools, video, photo and more) from <a href="#" data-href="https://github.com/slastrina/pakyard/tree/main/catalog">Pakyard's repository</a>, refreshed daily. Anyone can suggest an app with a pull request.</p></div>
         <label class="check"><input type="checkbox" id="s-cat" ${s.catalogsOfficial ? "checked" : ""}> Show them</label></div>
-      <div class="set"><div>Your own lists<p>A repository (owner/repo with a <code>catalog/index.json</code>), an https:// link to an index.json or a list, or a folder on this ${isMobile() ? "device" : "computer"}. Same format as Pakyard's.</p></div>
+      <div class="set"><div>Your own lists<p>A repository (owner/repo with a <code>catalog/index.json</code>), an https:// link to a list, or a file or folder on this ${isMobile() ? "device" : "computer"}: Pakyard's format, or an exported app list. Remove one here or in Discover.</p></div>
         <div class="cat-list">${s.catalogs.map((c, i) => `<div class="token-row"><code class="grow selectable">${esc(c)}</code><button class="btn small ghost" type="button" data-del-cat="${i}">✕</button></div>`).join("")}
           <div class="toolbar" style="margin:0"><button class="btn small" id="s-add-cat">+ Add a list</button><button class="btn small ghost" id="s-refresh-cat">Refresh now</button></div></div></div>
       ${
@@ -2055,7 +2059,7 @@ function renderSettings(soft) {
   loadRattleboard();
   $("#s-add-cat").onclick = async () => { await addCatalog(); renderSettings(false); };
   $("#s-refresh-cat").onclick = () => { loadCatalog(true); toast("Refreshing the app lists"); };
-  for (const b of f.querySelectorAll("[data-del-cat]")) b.onclick = async () => { s.catalogs.splice(Number(b.dataset.delCat), 1); await saveSettings(); loadCatalog(); renderSettings(false); };
+  for (const b of f.querySelectorAll("[data-del-cat]")) b.onclick = async () => { await removeCatalog(s.catalogs[Number(b.dataset.delCat)].trim()); renderSettings(false); };
   for (const a of f.querySelectorAll("a[data-href]")) a.onclick = (e) => { e.preventDefault(); invoke("open_url", { url: a.dataset.href }); };
   $("#s-kofi").onclick = () => invoke("open_url", { url: "https://ko-fi.com/slastrina" });
   $("#s-test-note").onclick = () => notifyTest();
@@ -2220,6 +2224,7 @@ async function connectAgent(id, connect, h) {
 function selfStatus() {
   const me = state.self;
   if (!me) return "Checking…";
+  if (me.waiting) return `Version ${esc(me.waiting)} is installed. <a href="#" id="self-notes">What's new</a> · <button class="btn small primary" data-self-restart>Restart</button>`;
   if (me.newer) {
     const how =
       me.how === "install"
@@ -2231,6 +2236,29 @@ function selfStatus() {
   }
   return me.latest ? "You have the newest version." : "Up to date as far as Pakyard knows.";
 }
+
+// Homebrew updates Pakyard without quitting it: look for a newer copy on disk when a command
+// finishes and when the window comes back to the front.
+async function checkWaiting() {
+  const me = await invoke("self_info").catch(() => null);
+  if (!me || (me.waiting || null) === (state.self?.waiting || null)) return;
+  state.self = me;
+  renderNav();
+  if (["updates", "settings"].includes(state.view.kind)) rerender();
+}
+
+async function restartUpdated() {
+  if (state.running.size) return toast("Something is still installing: restart when it's done", true);
+  try {
+    await invoke("restart_updated");
+  } catch (e) {
+    toast(String(e), true);
+  }
+}
+// One listener for every Restart button: the sources pane, Updates and Settings.
+document.addEventListener("click", (e) => {
+  if (e.target.closest?.("[data-self-restart]")) restartUpdated();
+});
 
 function wireSelfActions() {
   $("#self-install")?.addEventListener("click", async (e) => {
@@ -2444,6 +2472,7 @@ async function start() {
       t.done = true;
       t.ok = payload.ok;
       t.warn = !!payload.warn;
+      checkWaiting();
     }
     renderActivity();
   });
@@ -2471,6 +2500,7 @@ async function start() {
     renderNav();
     rerender();
   });
+  window.addEventListener("focus", checkWaiting);
   invoke("self_info").then((me) => {
     state.self = me;
     renderNav();
@@ -2504,7 +2534,7 @@ async function start() {
 // App lists (iokig's own, the curated ones, and any the user adds), with the best way to
 // get each app here, what's installed already, and the launcher.
 const OS_NAMES = { macos: "macOS", windows: "Windows", linux: "Linux", android: "Android", ios: "iPhone" };
-const MGR_OF = (kind) => (kind === "brew" || kind === "formula" ? "brew" : ["release", "play", "appstore", "chrome", "web"].includes(kind) ? null : kind);
+const MGR_OF = (kind) => (kind === "brew" || kind === "formula" ? "brew" : ["release", "repo", "play", "appstore", "chrome", "web"].includes(kind) ? null : kind);
 state.catalog = null; // { status, data, error }
 state.have = {}; // app key → { via, version, path, appId, package }
 state.discover = { list: null, q: "" };
@@ -2571,6 +2601,8 @@ function appTile(a, path, size = 44) {
 }
 
 function osChips(a) {
+  // An exported list only has repository links: which systems they're for isn't known.
+  if (a.all.every((r) => r.kind === "repo")) return "";
   const here = state.snap.platform.os;
   return a.platforms.map((p) => `<span class="os${p === here ? " here" : ""}">${esc(OS_NAMES[p] || p)}</span>`).join("");
 }
@@ -2619,17 +2651,17 @@ function renderDiscover() {
       <label class="check"><input type="checkbox" id="d-all" ${s.discoverAll ? "checked" : ""}> Show apps for other systems</label>
     </div>
     <div class="list-chips">${lists
-      .map((l) => `<button class="lchip${!q && l.ref === current?.ref ? " active" : ""}" data-list="${esc(l.ref)}">${esc(l.name)}${l.catalog.official ? "" : ` <small>${esc(l.catalog.name)}</small>`}</button>`)
-      .join("")}<button class="lchip add" id="d-addlist" title="Add a list to browse, or import apps to track">+ Add a list</button></div>`;
+      .map((l) => `<button class="lchip${!q && l.ref === current?.ref ? " active" : ""}" data-list="${esc(l.ref)}">${esc(l.name)}${l.catalog.official || l.catalog.name === l.name ? "" : ` <small>${esc(l.catalog.name)}</small>`}</button>`)
+      .join("")}<button class="lchip add" id="d-addlist" title="Add a list of apps to browse here">+ Add a list</button></div>`;
   if (!cats.length && state.catalog?.status === "loading") html += `<div class="loading">${spinner} Getting the lists…</div>`;
   else if (!cats.length) html += `<div class="empty"><h3>No app lists turned on</h3><p>Turn Pakyard's lists back on, or add your own, in Settings.</p><button class="btn" data-nav-settings>Settings</button></div>`;
   else {
-    if (current && !q) html += `<p class="meta list-about">${esc(current.description)}${current.catalog.official ? ` · <a href="#" data-href="https://github.com/slastrina/pakyard/tree/main/catalog">Suggest an app</a>` : ""}</p>`;
+    if (current && !q) html += `<p class="meta list-about">${esc(current.description)}${current.catalog.official ? ` · <a href="#" data-href="https://github.com/slastrina/pakyard/tree/main/catalog">Suggest an app</a>` : `${current.description ? " · " : ""}${current.apps.length} app${current.apps.length === 1 ? "" : "s"} · <a href="#" data-remove-cat="${esc(current.catalog.url)}">Remove this list</a>`}</p>`;
     html += `<div class="cards">${pool.map(card).join("")}</div>`;
     if (!pool.length) html += `<div class="empty"><p>${q ? `Nothing matches “${esc(q)}”.` : "Nothing in this list runs here."}</p></div>`;
     if (!s.discoverAll && hidden) html += `<p class="meta" style="margin-top:12px">${hidden} more for other systems: <a href="#" id="d-show-all">show them</a>.</p>`;
   }
-  for (const c of errs) html += `<p class="meta warn-line">${esc(c.name)}: ${esc(c.error)}${c.fetchedAt ? " (showing the last copy)" : ""}</p>`;
+  for (const c of errs) html += `<p class="meta warn-line">${esc(c.name)}: ${esc(c.error)}${c.fetchedAt ? " (showing the last copy)" : ""}${c.official ? "" : ` · <a href="#" data-remove-cat="${esc(c.url)}">Remove</a>`}</p>`;
   const el = $("#content");
   el.innerHTML = html;
   const dq = $("#dq", el);
@@ -2645,7 +2677,8 @@ function renderDiscover() {
   const sa = $("#d-show-all", el);
   if (sa) sa.onclick = (e) => { e.preventDefault(); s.discoverAll = true; saveSettings(); rerender(); };
   for (const b of el.querySelectorAll("[data-list]")) b.onclick = () => { state.discover.list = b.dataset.list; state.discover.q = ""; render(); };
-  $("#d-addlist", el).onclick = addListChoice;
+  $("#d-addlist", el).onclick = addCatalog;
+  for (const l of el.querySelectorAll("[data-remove-cat]")) l.onclick = (e) => { e.preventDefault(); removeCatalog(l.dataset.removeCat); };
   el.querySelector("[data-nav-settings]")?.addEventListener("click", () => go({ kind: "settings" }));
   wireCards(el, pool);
 }
@@ -2727,17 +2760,19 @@ function installRoute(a, r) {
 }
 
 async function installRouteNow(a, r) {
-  if (r.kind === "release") {
-    let tracked = state.snap.apps.find((x) => x.repo?.host === "github.com" && x.repo.path.toLowerCase() === r.id.toLowerCase());
+  if (r.kind === "release" || r.kind === "repo") {
+    const url = r.kind === "repo" ? r.id : `https://github.com/${r.id}`;
+    let tracked = state.snap.apps.find((x) => x.repo && `https://${x.repo.host}/${x.repo.path}`.toLowerCase() === url.toLowerCase());
     if (!tracked) {
       try {
-        tracked = await invoke("app_add", { app: { url: `https://github.com/${r.id}`, name: a.name, installedVersion: null, options: { prereleases: false, assetFilter: null, androidPackage: null, trackOnly: false } } });
+        tracked = await invoke("app_add", { app: { url, name: a.name, installedVersion: null, options: a.options || { prereleases: false, assetFilter: null, androidPackage: null, trackOnly: false } } });
         state.snap.apps.push(tracked);
         renderNav();
       } catch (e) {
         return toast(String(e), true);
       }
     }
+    if (tracked.options?.trackOnly) return toast(`${a.name} is tracked: Pakyard tells you about new versions`);
     return installApp(tracked.id);
   }
   await runTask({ manager: MGR_OF(r.kind), dir: null, action: "install", pkg: routePkg(a, r), title: `Installing ${a.name} (${r.label})` });
@@ -2792,7 +2827,7 @@ async function appDetailsDiscover(a) {
   const rows = a.routes
     .map((r, i) => {
       const mgr = MGR_OF(r.kind) ? mgrMeta(MGR_OF(r.kind)) : null;
-      const mine = h?.via === r.kind;
+      const mine = h?.via === r.kind || (h?.via === "release" && r.kind === "repo");
       const right = working
         ? `<button class="btn small" disabled>${spinner} ${esc(working)}</button>`
         : mine && canUninstall(a)
@@ -2820,7 +2855,7 @@ async function appDetailsDiscover(a) {
     </div>`;
   const v = modal({
     title: a.name,
-    sub: `${esc(a.list.name)}${a.catalog.official ? "" : ` · ${esc(a.catalog.name)}`}`,
+    sub: `${esc(a.list.name)}${a.catalog.official || a.catalog.name === a.list.name ? "" : ` · ${esc(a.catalog.name)}`}`,
     body,
     actions: [
       ...(a.homepage ? [{ label: "Website", value: "home", kind: "ghost" }] : []),
@@ -2869,26 +2904,8 @@ async function setMenu(key, on) {
   rerender();
 }
 
-/// Discover's "Add a list": a list of apps to browse here, or someone's exported app list to
-/// track (a Pakyard export or another Android updater's), from a file or a link.
-async function addListChoice() {
-  const pick = await modal({
-    title: "Add a list",
-    sub: "Browse a list of apps, or bring in apps to keep up to date.",
-    body: `<div class="choices">
-      <button class="choice" data-pick="browse"><b>A list to browse</b><span>Apps to look through in Discover: a repository with <code>catalog/index.json</code>, a link to a list, or a folder. How to make your own, or add an app to the lists everyone sees, is in the next step.</span></button>
-      <button class="choice" data-pick="import"><b>Apps to track</b><span>A Pakyard export, another Android app updater's export, or repository links, from a file or a link. It merges with the apps you already track.</span></button>
-    </div>`,
-    actions: [{ label: "Cancel", value: null, kind: "ghost" }],
-    onOpen: (dlg, finish) => {
-      for (const b of dlg.querySelectorAll("[data-pick]")) b.onclick = () => finish(b.dataset.pick);
-    },
-  });
-  if (pick === "browse") return addCatalog();
-  if (pick === "import") return importTracked();
-}
-
-/// Import apps to track from a link or a file; merges over the current list.
+/// Import apps to track (Apps from releases → Import) from a link, a file or pasted links;
+/// merges over the current list. Discover's "Add a list" only ever adds a list to browse.
 async function importTracked() {
   const v = await modal({
     title: "Import apps to track",
@@ -2896,12 +2913,14 @@ async function importTracked() {
     body: `<div class="form-grid"><label>Link to the file<input class="field" id="imp-url" placeholder="https://…/apps.json" spellcheck="false" autocomplete="off" inputmode="url"></label><p class="meta">Or choose a file you've saved or exported.</p></div>`,
     actions: [
       { label: "From a file…", value: "file", kind: "ghost" },
+      { label: "Paste links…", value: "paste", kind: "ghost" },
       { label: "Cancel", value: null, kind: "ghost" },
       { label: "Import", kind: "primary", value: (d) => $("#imp-url", d).value.trim() || null },
     ],
   });
   if (!v) return;
   if (v === "file") return importFile();
+  if (v === "paste") return importList();
   try {
     toast("Importing…");
     afterImport(await invoke("import_url", { url: v }));
@@ -2915,7 +2934,7 @@ const CATALOG_DOCS = "https://github.com/slastrina/pakyard/blob/main/catalog/REA
 async function addCatalog() {
   const v = await modal({
     title: "Add an app list",
-    sub: "A GitHub repository with a <code>catalog/index.json</code> (owner/repo), an https:// link to an index.json or a single list, or a folder on this computer.",
+    sub: "A GitHub repository with a <code>catalog/index.json</code> (owner/repo), an https:// link to a list, or a file or folder. An exported app list (Pakyard's, another updater's, or repository links) works too. It gets its own tab in Discover: nothing is installed or tracked until you choose it, and you can remove it any time.",
     body: `<div class="form-grid"><label>Where is it?<input class="field" id="cat-in" placeholder="someone/app-lists" spellcheck="false" autocomplete="off"></label><p class="meta" id="cat-msg"></p></div>
       <details class="howto"><summary>Make your own list</summary>
         <ol>
@@ -2932,6 +2951,7 @@ async function addCatalog() {
       for (const l of dlg.querySelectorAll("[data-href]")) l.onclick = (e) => { e.preventDefault(); invoke("open_url", { url: l.dataset.href }).catch((er) => toast(String(er), true)); };
     },
     actions: [
+      { label: "File…", value: "file", kind: "ghost" },
       ...(isMobile() ? [] : [{ label: "Folder…", value: "folder", kind: "ghost" }]),
       { label: "Cancel", value: "cancel", kind: "ghost" },
       { label: "Add", kind: "primary", value: (d) => $("#cat-in", d).value.trim() },
@@ -2941,17 +2961,48 @@ async function addCatalog() {
   if (v === "folder") {
     input = await dialog.open({ directory: true, multiple: false, title: "Choose the folder with index.json" }).catch(() => null);
   }
+  if (v === "file") {
+    input = await dialog.open({ multiple: false, filters: [{ name: "Lists", extensions: ["json", "txt"] }] }).catch(() => null);
+  }
   if (!input || input === "cancel") return;
   try {
+    if (v === "file") input = await invoke("catalog_save_file", { path: input });
     const r = await invoke("catalog_probe", { input });
     const s = state.snap.settings;
     if (!s.catalogs.includes(input)) s.catalogs.push(input);
     await saveSettings();
-    toast(`Added ${r.name}: ${r.apps} apps`);
-    loadCatalog(true);
+    toast(`Added ${r.name}: ${r.apps} app${r.apps === 1 ? "" : "s"}`);
+    await loadCatalog(true);
+    // Show the new list.
+    const c = state.catalog.data.find((x) => x.url === input);
+    if (c?.lists.length) {
+      state.discover.list = `${c.key}/${c.lists[0].id}`;
+      state.discover.q = "";
+      rerender();
+    }
   } catch (e) {
     toast(String(e), true);
   }
+}
+
+/// Take a list the user added out of Discover. Apps installed from it stay.
+async function removeCatalog(url) {
+  const c = state.catalog?.data.find((x) => x.url === url);
+  const many = c?.lists.length > 1 ? ` It has ${c.lists.length} lists, and they all go: ${esc(c.lists.map((l) => l.name).join(", "))}.` : "";
+  if (!(await confirmBox(`Remove ${c?.name || url}?`, `It goes from Discover.${many} Apps you installed from it stay installed and tracked.`, "Remove"))) return;
+  const s = state.snap.settings;
+  s.catalogs = s.catalogs.filter((x) => x.trim() !== url);
+  try {
+    await saveSettings();
+    await invoke("catalog_forget", { input: url });
+  } catch (e) {
+    toast(String(e), true);
+  }
+  if (c && state.discover.list?.startsWith(`${c.key}/`)) state.discover.list = null;
+  if (c) state.catalog.data = state.catalog.data.filter((x) => x !== c);
+  renderNav();
+  rerender();
+  loadCatalog();
 }
 
 // ── Launcher ────────────────────────────────────────────────────────────────────────

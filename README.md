@@ -36,7 +36,9 @@ other systems are one switch away, greyed out.
 - **Anyone can add an app or a list** with a pull request: the lists are plain JSON in
   [`catalog/`](catalog/README.md), checked by CI, and Pakyard fetches them once a day.
 - **Your own lists**: Settings → Discover takes another repository (`owner/repo`), a link to an
-  index.json, or a folder on your computer, in the same format. Good for a team's toolkit.
+  index.json, or a file or folder on your computer, in the same format. Good for a team's
+  toolkit. An exported app list works too: it gets its own tab in Discover, nothing is tracked
+  until you install it, and you can remove the list any time.
 - **A package manager you don't have yet?** Pakyard installs it for you with one you do:
   `mas` and `pipx` through Homebrew, pnpm through npm, uv through pipx, and so on.
 
@@ -197,8 +199,8 @@ Pakyard tells you and lets you pick a different name, like `please`.
   updater's export (its pre-release and APK filter settings come along), any JSON list of
   `url`s, or one repository link per line. Importing over your list merges: new apps are
   added, ones you already track are filled in, nothing is removed or overwritten. Exports are
-  always Pakyard's own format. Import from a file, pasted text, or a link (Discover → Add a
-  list → Apps to track).
+  always Pakyard's own format. Import from a file, pasted text, or a link (Apps from
+  releases → Import).
 - **Sources**: each manager's page has a tab for its Homebrew taps, APT repositories and
   PPAs, dnf repos and Copr projects, Flatpak remotes, Scoop buckets, winget and Chocolatey
   sources, npm registries, pip indexes and RubyGems sources: add and remove them there.

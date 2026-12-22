@@ -7,7 +7,8 @@
 //! (written by the release workflow), downloads this platform's bundle, checks its signature
 //! against the public key in tauri.conf.json, replaces this copy and restarts. Copies something
 //! else manages update their own way (`how`): the Homebrew cask with `brew upgrade`, and a .deb
-//! (or a debug build) from the release page.
+//! (or a debug build) from the release page. Homebrew replaces the app while it runs, so a newer copy
+//! on disk (`waiting`) gets a Restart button.
 
 use serde::{Deserialize, Serialize};
 use std::cmp::Ordering;
@@ -317,6 +318,37 @@ pub fn from_homebrew() -> bool {
     })
 }
 
+/// The version in an app bundle's Info.plist.
+#[cfg(any(target_os = "macos", test))]
+fn plist_version(plist: &str) -> Option<String> {
+    let after = plist.split("<key>CFBundleShortVersionString</key>").nth(1)?;
+    let v = after.split("<string>").nth(1)?.split("</string>").next()?.trim();
+    Version::parse(v).map(|_| v.to_string())
+}
+
+/// A newer Pakyard already installed over this running one: Homebrew replaces the app without
+/// quitting it, so the old version runs on until it's restarted.
+pub fn waiting() -> Option<String> {
+    #[cfg(target_os = "macos")]
+    {
+        let exe = std::env::current_exe().ok()?;
+        // Pakyard.app/Contents/MacOS/pakyard
+        let plist = std::fs::read_to_string(exe.parent()?.parent()?.join("Info.plist")).ok()?;
+        return plist_version(&plist).filter(|v| is_newer(v, CURRENT));
+    }
+    #[allow(unreachable_code)]
+    None
+}
+
+/// Restarts into the version `waiting` found.
+#[tauri::command]
+pub async fn restart_updated(app: AppHandle) -> Result<(), String> {
+    if waiting().is_none() {
+        return Err("There's no newer version installed to restart into.".into());
+    }
+    app.restart();
+}
+
 /// "Update and restart": downloads the latest release for this platform, checks its
 /// signature, installs it over this copy and restarts. Progress goes to the settings window
 /// as `update-progress` events { got, total }.
@@ -370,6 +402,14 @@ pub async fn open_update(app: AppHandle, url: Option<String>) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn reads_the_installed_version() {
+        let p = "<dict><key>CFBundleName</key><string>Pakyard</string>\n<key>CFBundleShortVersionString</key>\n\t<string>0.5.1</string></dict>";
+        assert_eq!(plist_version(p).as_deref(), Some("0.5.1"));
+        assert_eq!(plist_version("<dict></dict>"), None);
+        assert_eq!(plist_version("bplist00"), None);
+    }
 
     #[test]
     fn versions() {

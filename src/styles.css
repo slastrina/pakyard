@@ -565,13 +565,6 @@ button.link:hover { text-decoration: underline; }
 .plain-list { margin: 0; padding-left: 18px; max-height: 260px; overflow: auto; }
 .plain-list li { margin: 3px 0; }
 
-/* Two ways to go, as large buttons in a dialog. */
-.choices { display: grid; gap: 10px; }
-.choice { display: block; text-align: left; padding: 12px 14px; border: 1px solid var(--line); border-radius: 12px; background: transparent; color: inherit; font: inherit; cursor: pointer; }
-.choice:hover, .choice:focus-visible { border-color: var(--accent); background: var(--accent-wash); outline: none; }
-.choice b { display: block; margin-bottom: 3px; }
-.choice span { color: var(--muted); font-size: 13px; }
-
 /* Picking several rows: a checkbox at each row's start, and a bar of what to do to them. */
 .grow { flex: 1; }
 .sel-tools { justify-content: flex-end; margin-bottom: 8px; }
@@ -591,3 +584,6 @@ button.link:hover { text-decoration: underline; }
 .howto ol { padding-left: 18px; }
 .howto li + li { margin-top: 4px; }
 .howto a { color: var(--accent); }
+
+/* A newer Pakyard is installed and waits for a restart. */
+.restart-note { display: flex; align-items: center; justify-content: space-between; gap: 12px; }

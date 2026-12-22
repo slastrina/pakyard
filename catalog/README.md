@@ -84,10 +84,11 @@ and `catalog/lists/picks.json` holds the apps, in the same form as above:
 }
 ```
 
-Add it in Pakyard from Discover → Add a list → A list to browse (or Settings → Discover) as
+Add it in Pakyard from Discover → Add a list (or Settings → Discover) as
 `owner/repo`: Pakyard looks for `catalog/index.json`, then `index.json`. A link to an
 `index.json` or to a single list file works too, and so does a folder on your computer. Share
 the `owner/repo` and anyone can add the same list.
 
-A list to browse is different from an exported app list (Settings → Export): that's the apps
-you track, for importing on another device.
+An exported app list (Settings → Export, another updater's export, or repository links one per
+line) can be added the same way, and shows up as a list named after the file. To track all its
+apps instead, use Apps from releases → Import.

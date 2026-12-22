@@ -1,6 +1,7 @@
 //! App lists for Discover: iokig's own apps and curated lists from Pakyard's repository
 //! (`catalog/` there, open to pull requests), plus any lists the user adds: another
-//! repository, a link to an index.json, or a file or folder on this computer.
+//! repository, a link to an index.json, or a file or folder on this computer. An exported app
+//! list (Pakyard's, another updater's, or plain repository links) is turned into a list too.
 //!
 //! An app names where it comes from in `sources`: any of Pakyard's package managers
 //! (brew = a cask, formula, mas, winget, choco, scoop, msstore, apt, dnf, pacman, flatpak,
@@ -12,6 +13,7 @@
 //! ship inside Pakyard, so Discover works offline and on first launch.
 
 use crate::platform::Os;
+use crate::store::AppOptions;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -77,6 +79,9 @@ pub struct RawApp {
     pub sources: BTreeMap<String, SourceVal>,
     /// false: never offered for the launcher or the menu bar (Pakyard itself).
     pub launcher: Option<bool>,
+    /// From an exported app list: the settings to track it with when it's installed.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub options: Option<AppOptions>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -157,6 +162,7 @@ pub struct App {
     pub routes: Vec<Route>,
     /// Every source, for "also on" and the other-systems view.
     pub all: Vec<Route>,
+    pub options: Option<AppOptions>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -208,6 +214,8 @@ fn kind_info(kind: &str, _id: &str) -> Option<(&'static [&'static str], String, 
         "cargo" => (DESKTOP, mgr("Cargo"), "install"),
         "gem" => (DESKTOP, mgr("RubyGems"), "install"),
         "release" => (DESKTOP, mgr("GitHub release"), "install"),
+        // A repository on any host, from an exported list: which systems it's for isn't known.
+        "repo" => (&["macos", "windows", "linux", "android"], mgr("Releases"), "install"),
         "play" => (&["android"], mgr("Google Play"), "link"),
         "appstore" => (&["ios"], mgr("App Store"), "link"),
         "chrome" => (DESKTOP, mgr("Chrome Web Store"), "link"),
@@ -220,7 +228,7 @@ fn kind_info(kind: &str, _id: &str) -> Option<(&'static [&'static str], String, 
 pub fn manager_of(kind: &str) -> Option<&'static str> {
     match kind {
         "brew" | "formula" => Some("brew"),
-        "release" | "play" | "appstore" | "chrome" | "web" => None,
+        "release" | "repo" | "play" | "appstore" | "chrome" | "web" => None,
         k => crate::managers::get(k).map(|m| m.meta().id),
     }
 }
@@ -229,7 +237,7 @@ fn link_of(kind: &str, id: &str) -> Option<String> {
     match kind {
         "play" => Some(format!("https://play.google.com/store/apps/details?id={id}")),
         "chrome" => Some(format!("https://chromewebstore.google.com/detail/{id}")),
-        "appstore" | "web" => Some(id.to_string()),
+        "appstore" | "web" | "repo" => Some(id.to_string()),
         "release" => Some(format!("https://github.com/{id}/releases/latest")),
         _ => None,
     }
@@ -238,10 +246,10 @@ fn link_of(kind: &str, id: &str) -> Option<String> {
 /// Best first, for each system: the native manager, then a release, then the rest.
 fn rank(kind: &str, id: &str, os: Os) -> u8 {
     let order: &[&str] = match os {
-        Os::Macos => &["brew", "mas", "release", "brewtap", "formula", "npm", "pnpm", "pip", "pipx", "uv", "cargo", "gem", "chrome", "web", "appstore"],
-        Os::Windows => &["winget", "msstore", "scoop", "choco", "release", "npm", "pnpm", "pip", "pipx", "uv", "cargo", "gem", "chrome", "web"],
-        Os::Linux => &["flatpak", "release", "snap", "apt", "dnf", "pacman", "formula", "npm", "pnpm", "pip", "pipx", "uv", "cargo", "gem", "chrome", "web"],
-        Os::Android => &["release", "play", "web"],
+        Os::Macos => &["brew", "mas", "release", "repo", "brewtap", "formula", "npm", "pnpm", "pip", "pipx", "uv", "cargo", "gem", "chrome", "web", "appstore"],
+        Os::Windows => &["winget", "msstore", "scoop", "choco", "release", "repo", "npm", "pnpm", "pip", "pipx", "uv", "cargo", "gem", "chrome", "web"],
+        Os::Linux => &["flatpak", "release", "repo", "snap", "apt", "dnf", "pacman", "formula", "npm", "pnpm", "pip", "pipx", "uv", "cargo", "gem", "chrome", "web"],
+        Os::Android => &["release", "repo", "play", "web"],
     };
     // A cask from someone's tap comes after their own release: it needs the tap trusted.
     let k = if kind == "brew" && id.contains('/') { "brewtap" } else { kind };
@@ -306,6 +314,7 @@ fn resolve(catalog: &str, list: &str, a: &RawApp, os: Os, have: &dyn Fn(&str) ->
         launcher: a.launcher.unwrap_or(true) && routes.iter().any(|r| r.action == "install"),
         routes,
         all,
+        options: a.options.clone(),
     }
 }
 
@@ -349,6 +358,7 @@ fn clean(mut l: RawList) -> Option<RawList> {
                     && id.len() < 300
                     && match k.as_str() {
                         "appstore" | "web" => id.starts_with("https://"),
+                        "repo" => id.starts_with("https://") && !id.contains(char::is_whitespace) && crate::sources::parse(id).is_ok(),
                         "release" => id.split('/').count() == 2 && id.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '/' | '-' | '.' | '_')),
                         // Package ids go to a command line as one argument: no spaces or options.
                         _ => !id.starts_with('-') && !id.chars().any(|c| c.is_whitespace() || c.is_control()),
@@ -359,6 +369,89 @@ fn clean(mut l: RawList) -> Option<RawList> {
         .filter(|a| !a.sources.is_empty())
         .collect();
     Some(l)
+}
+
+// ── Exported app lists ──────────────────────────────────────────────────────────────
+
+/// Pages about an app rather than a repository with releases.
+const STORE_PAGES: &[&str] = &["f-droid.org", "apt.izzysoft.de", "play.google.com", "apps.apple.com", "www.apkmirror.com", "apkpure.com", "apkpure.net"];
+
+/// "https://x.dev/my-apps.json?raw=1" → "my-apps".
+fn stem(base: &str) -> String {
+    let path = if base.starts_with("https://") { base.split(['?', '#']).next().unwrap_or(base) } else { base };
+    let file = path.trim_end_matches(['/', '\\']).rsplit(['/', '\\']).next().unwrap_or("");
+    let s = file.rsplit_once('.').map(|(s, _)| s).unwrap_or(file).trim();
+    if s.is_empty() { "Imported apps".into() } else { s.to_string() }
+}
+
+/// An exported app list (see `import.rs` for what it reads) as a list to browse. Only the apps
+/// are taken: an export's settings and projects stay out of it.
+fn from_export(text: &str, base: &str) -> Option<RawList> {
+    let mut apps = vec![];
+    for inc in crate::import::parse(text).apps {
+        let url = inc.url.trim().to_string();
+        if url.contains(char::is_whitespace) {
+            continue;
+        }
+        let page = url::Url::parse(&url).ok().and_then(|u| u.host_str().map(|h| STORE_PAGES.contains(&h))).unwrap_or(false);
+        let (source, id, name, about) = match crate::sources::parse(&url) {
+            Ok(repo) if !page => {
+                let id = repo.path.replace('/', "_");
+                let id = if repo.host == "github.com" { id } else { format!("{}_{id}", repo.host) };
+                (("repo", repo.web_url()), id, repo.name().to_string(), format!("{} on {}", repo.path, repo.host))
+            }
+            _ if url.starts_with("https://") => {
+                let about = url.trim_start_matches("https://").to_string();
+                (("web", url.clone()), key_of(&url), about.clone(), about)
+            }
+            _ => continue,
+        };
+        apps.push(RawApp {
+            id: if good_id(&id) { id } else { key_of(&url) },
+            name: inc.name.unwrap_or(name),
+            description: about,
+            homepage: Some(source.1.clone()),
+            sources: BTreeMap::from([(source.0.to_string(), SourceVal::Id(source.1))]),
+            options: Some(inc.options),
+            ..Default::default()
+        });
+    }
+    let name = stem(base);
+    let l = clean(RawList { id: key_of(base), name, description: String::new(), icon: None, apps })?;
+    (!l.apps.is_empty()).then_some(l)
+}
+
+/// Where lists added from a file are kept, so they outlive the file.
+fn saved_dir() -> PathBuf {
+    cache_dir().with_file_name("lists")
+}
+
+/// Adds a list from a file: keeps a copy, and returns where it is (for the settings). An
+/// index stays where it is, because it names other files beside it.
+pub fn save_file(path: &str, text: &str) -> Result<String, String> {
+    if text.len() > MAX_BYTES {
+        return Err("That file is too big for a list".into());
+    }
+    let list = match parse_text(text, path)? {
+        Parsed::Index(_) => return Ok(path.to_string()),
+        Parsed::List(l) => l,
+    };
+    let dir = saved_dir();
+    std::fs::create_dir_all(&dir).map_err(|e| format!("Couldn't save the list: {e}"))?;
+    let to = dir.join(format!("{}.json", key_of(path)));
+    std::fs::write(&to, serde_json::to_vec_pretty(&list).unwrap_or_default()).map_err(|e| format!("Couldn't save the list: {e}"))?;
+    Ok(to.to_string_lossy().into_owned())
+}
+
+/// Forgets a list the user removed: its cached copy, and the saved one if it came from a file.
+/// Never touches the user's own files.
+pub fn forget(input: &str) {
+    let input = input.trim();
+    let _ = std::fs::remove_file(cache_dir().join(format!("{}.json", key_of(input))));
+    let p = Path::new(input);
+    if p.parent() == Some(saved_dir().as_path()) {
+        let _ = std::fs::remove_file(p);
+    }
 }
 
 // ── Fetching ────────────────────────────────────────────────────────────────────────
@@ -411,16 +504,37 @@ async fn fetch_text(http: &reqwest::Client, url: &str) -> Result<String, String>
     String::from_utf8(b.to_vec()).map_err(|_| format!("{url} isn't text"))
 }
 
+enum Parsed {
+    Index(RawIndex),
+    List(RawList),
+}
+
+/// An index, a single list, or an exported app list turned into one.
+fn parse_text(text: &str, base: &str) -> Result<Parsed, String> {
+    let start = text.trim_start();
+    if start.starts_with('<') {
+        return Err("That's a web page, not a list: link to the file itself (on GitHub, its Raw link)".into());
+    }
+    if start.starts_with(['{', '[']) {
+        let v: serde_json::Value = serde_json::from_str(text).map_err(|e| format!("Not a list Pakyard understands: {e}"))?;
+        if v.get("lists").is_some() {
+            return serde_json::from_value(v).map(Parsed::Index).map_err(|e| format!("Not an index Pakyard understands: {e}"));
+        }
+        if v.get("apps").is_some() && v.get("id").is_some() {
+            let l: RawList = serde_json::from_value(v).map_err(|e| format!("Not a list Pakyard understands: {e}"))?;
+            return clean(l).map(Parsed::List).ok_or("The list needs an id and a name".into());
+        }
+    }
+    from_export(text, base).map(Parsed::List).ok_or("No apps found in that list".into())
+}
+
 /// Reads an index (or a single list) and every list it names.
 async fn read_catalog(get: impl Fn(String) -> futures_util::future::BoxFuture<'static, Result<String, String>>, base: &str, join: impl Fn(&str, &str) -> Result<String, String>) -> Result<Cached, String> {
     let text = get(base.to_string()).await?;
-    let v: serde_json::Value = serde_json::from_str(&text).map_err(|e| format!("Not a list Pakyard understands: {e}"))?;
-    if v.get("apps").is_some() {
-        let l: RawList = serde_json::from_value(v).map_err(|e| format!("Not a list Pakyard understands: {e}"))?;
-        let l = clean(l).ok_or("The list needs an id and a name")?;
-        return Ok(Cached { url: base.into(), name: l.name.clone(), description: l.description.clone(), lists: vec![l], ..Default::default() });
-    }
-    let idx: RawIndex = serde_json::from_value(v).map_err(|e| format!("Not an index Pakyard understands: {e}"))?;
+    let idx = match parse_text(&text, base)? {
+        Parsed::Index(i) => i,
+        Parsed::List(l) => return Ok(Cached { url: base.into(), name: l.name.clone(), description: l.description.clone(), lists: vec![l], ..Default::default() }),
+    };
     let mut lists = vec![];
     let mut problems = vec![];
     for r in idx.lists.iter().take(MAX_LISTS) {
@@ -705,6 +819,38 @@ mod tests {
         let l = clean(l).unwrap();
         assert_eq!(l.apps.len(), 1);
         assert_eq!(l.apps[0].sources.len(), 3);
+    }
+
+    #[test]
+    fn exports_become_lists() {
+        let j = r#"{"apps":[
+            {"id":"com.example.app","url":"https://github.com/owner/example","name":"Example","additionalSettings":"{\"includePrereleases\":true}"},
+            {"id":"b","url":"https://codeberg.org/c/d","name":"D"},
+            {"id":"org.fdroid.thing","url":"https://f-droid.org/packages/org.fdroid.thing","name":"Thing"}],
+            "settings":{"token":"secret"}}"#;
+        let Ok(Parsed::List(l)) = parse_text(j, "https://x.dev/my-apps.json?raw=1") else { panic!("not a list") };
+        assert_eq!(l.name, "my-apps");
+        assert_eq!(l.apps.len(), 3);
+        assert_eq!(l.apps[0].id, "owner_example");
+        assert_eq!(l.apps[0].sources["repo"].id(), "https://github.com/owner/example");
+        assert!(l.apps[0].options.as_ref().unwrap().prereleases);
+        assert_eq!(l.apps[1].sources["repo"].id(), "https://codeberg.org/c/d");
+        assert!(l.apps[2].sources.contains_key("web"), "a store page is a link, not something to install");
+        let saved = serde_json::to_string(&l).unwrap();
+        assert!(!saved.contains("secret"));
+        // The saved copy reads back as an ordinary list.
+        assert!(matches!(parse_text(&saved, "/x/saved.json"), Ok(Parsed::List(b)) if b.name == "my-apps" && b.apps.len() == 3 && b.apps[0].options.as_ref().unwrap().prereleases));
+        let app = resolve("k", "l", &l.apps[0], Os::Macos, &|_| true);
+        assert!(app.supported && app.routes[0].kind == "repo" && app.routes[0].action == "install");
+    }
+
+    #[test]
+    fn links_become_lists_but_junk_does_not() {
+        assert!(matches!(parse_text("# mine\nhttps://github.com/a/b\nc/d\n", "/tmp/picks.txt"), Ok(Parsed::List(l)) if l.apps.len() == 2 && l.name == "picks"));
+        assert!(parse_text("<!doctype html>", "x").is_err());
+        assert!(parse_text("404: Not Found", "x").is_err());
+        assert!(parse_text("{\"apps\": [", "x").is_err());
+        assert!(matches!(parse_text(BUNDLED[0].1, "x"), Ok(Parsed::Index(_))));
     }
 
     #[test]
