@@ -2437,7 +2437,7 @@ function renderDiscover() {
     </div>
     <div class="list-chips">${lists
       .map((l) => `<button class="lchip${!q && l.ref === current?.ref ? " active" : ""}" data-list="${esc(l.ref)}">${esc(l.name)}${l.catalog.official ? "" : ` <small>${esc(l.catalog.name)}</small>`}</button>`)
-      .join("")}<button class="lchip add" id="d-addlist" title="Add a list from a repository, a link or a folder">+ Add a list</button></div>`;
+      .join("")}<button class="lchip add" id="d-addlist" title="Add a list to browse, or import apps to track">+ Add a list</button></div>`;
   if (!cats.length && state.catalog?.status === "loading") html += `<div class="loading">${spinner} Getting the lists…</div>`;
   else if (!cats.length) html += `<div class="empty"><h3>No app lists turned on</h3><p>Turn Pakyard's lists back on, or add your own, in Settings.</p><button class="btn" data-nav-settings>Settings</button></div>`;
   else {
@@ -2462,7 +2462,7 @@ function renderDiscover() {
   const sa = $("#d-show-all", el);
   if (sa) sa.onclick = (e) => { e.preventDefault(); s.discoverAll = true; saveSettings(); rerender(); };
   for (const b of el.querySelectorAll("[data-list]")) b.onclick = () => { state.discover.list = b.dataset.list; state.discover.q = ""; render(); };
-  $("#d-addlist", el).onclick = addCatalog;
+  $("#d-addlist", el).onclick = addListChoice;
   el.querySelector("[data-nav-settings]")?.addEventListener("click", () => go({ kind: "settings" }));
   wireCards(el, pool);
 }
@@ -2683,6 +2683,47 @@ async function setMenu(key, on) {
   }
   await saveSettings();
   rerender();
+}
+
+/// Discover's "Add a list": a list of apps to browse here, or someone's exported app list to
+/// track (a Pakyard export or another Android updater's), from a file or a link.
+async function addListChoice() {
+  const pick = await modal({
+    title: "Add a list",
+    sub: "Browse a list of apps, or bring in apps to keep up to date.",
+    body: `<div class="choices">
+      <button class="choice" data-pick="browse"><b>A list to browse</b><span>Apps to look through in Discover: a repository with <code>catalog/index.json</code>, a link to a list, or a folder.</span></button>
+      <button class="choice" data-pick="import"><b>Apps to track</b><span>A Pakyard export, another Android app updater's export, or repository links, from a file or a link. It merges with the apps you already track.</span></button>
+    </div>`,
+    actions: [{ label: "Cancel", value: null, kind: "ghost" }],
+    onOpen: (dlg, finish) => {
+      for (const b of dlg.querySelectorAll("[data-pick]")) b.onclick = () => finish(b.dataset.pick);
+    },
+  });
+  if (pick === "browse") return addCatalog();
+  if (pick === "import") return importTracked();
+}
+
+/// Import apps to track from a link or a file; merges over the current list.
+async function importTracked() {
+  const v = await modal({
+    title: "Import apps to track",
+    sub: "A Pakyard export, another Android app updater's export, a JSON list of apps with a <code>url</code>, or repository links one per line. New apps are added and ones you already track are filled in: nothing is removed.",
+    body: `<div class="form-grid"><label>Link to the file<input class="field" id="imp-url" placeholder="https://…/apps.json" spellcheck="false" autocomplete="off" inputmode="url"></label><p class="meta">Or choose a file you've saved or exported.</p></div>`,
+    actions: [
+      { label: "From a file…", value: "file", kind: "ghost" },
+      { label: "Cancel", value: null, kind: "ghost" },
+      { label: "Import", kind: "primary", value: (d) => $("#imp-url", d).value.trim() || null },
+    ],
+  });
+  if (!v) return;
+  if (v === "file") return importFile();
+  try {
+    toast("Importing…");
+    afterImport(await invoke("import_url", { url: v }));
+  } catch (e) {
+    toast(String(e), true);
+  }
 }
 
 async function addCatalog() {

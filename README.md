@@ -193,7 +193,8 @@ Pakyard tells you and lets you pick a different name, like `please`.
   updater's export (its pre-release and APK filter settings come along), any JSON list of
   `url`s, or one repository link per line. Importing over your list merges: new apps are
   added, ones you already track are filled in, nothing is removed or overwritten. Exports are
-  always Pakyard's own format.
+  always Pakyard's own format. Import from a file, pasted text, or a link (Discover → Add a
+  list → Apps to track).
 - **Sources**: each manager's page has a tab for its Homebrew taps, APT repositories and
   PPAs, dnf repos and Copr projects, Flatpak remotes, Scoop buckets, winget and Chocolatey
   sources, npm registries, pip indexes and RubyGems sources: add and remove them there.

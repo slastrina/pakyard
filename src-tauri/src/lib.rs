@@ -1106,6 +1106,24 @@ async fn import_path(handle: AppHandle, state: St<'_>, path: String) -> Res<Impo
     import_data(handle, state, text).await
 }
 
+/// An app list shared as a link: a Pakyard export, another updater's export, or links.
+#[tauri::command]
+async fn import_url(handle: AppHandle, state: St<'_>, url: String) -> Res<ImportResult> {
+    let url = url.trim().to_string();
+    if !url.starts_with("https://") && !url.starts_with("http://") {
+        return Err("Paste a link that starts with https://".into());
+    }
+    let r = state.http.get(&url).send().await.map_err(|e| format!("Couldn't reach {url}: {e}"))?;
+    if !r.status().is_success() {
+        return Err(format!("{url} answered {}", r.status()));
+    }
+    let text = r.text().await.map_err(err)?;
+    if text.trim_start().starts_with('<') {
+        return Err("That link is a web page, not a list: link to the file itself (on GitHub, its Raw link)".into());
+    }
+    import_data(handle, state, text).await
+}
+
 #[tauri::command]
 async fn export_to(state: St<'_>, path: String) -> Res<()> {
     let text = export_data(state).await?;
@@ -1798,6 +1816,7 @@ pub fn run() {
             export_data,
             import_data,
             import_path,
+            import_url,
             export_to,
             open_url,
             set_update_count,

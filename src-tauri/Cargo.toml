@@ -1,6 +1,6 @@
 [package]
 name = "pakyard"
-version = "0.4.11"
+version = "0.4.12"
 description = "One yard for every app and package"
 authors = ["Samuel Lastrina"]
 edition = "2021"
