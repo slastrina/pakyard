@@ -237,7 +237,8 @@ Pakyard tells you and lets you pick a different name, like `please`.
 - **Track only**: follow an app's releases and get notified without Pakyard installing it.
 - **Updates itself** from GitHub releases (signed), or with `brew upgrade` for Homebrew installs.
 - **Private by design**: no account, no telemetry. Tokens stay on the device; without one,
-  Pakyard borrows your GitHub CLI login to avoid GitHub's anonymous rate limit.
+  Pakyard borrows your GitHub CLI login to avoid GitHub's anonymous rate limit. Settings →
+  Access tokens says which one it's using, for which account, and how many checks are left.
 
 | | |
 |---|---|

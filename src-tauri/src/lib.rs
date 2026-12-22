@@ -1125,6 +1125,59 @@ async fn import_data(handle: AppHandle, state: St<'_>, text: String) -> Res<Impo
     Ok(r)
 }
 
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct GithubStatus {
+    /// "token" (one pasted in Settings), "gh" (the GitHub CLI's login), or "none".
+    using: &'static str,
+    /// The account the token belongs to, when GitHub says.
+    login: Option<String>,
+    remaining: Option<u64>,
+    limit: Option<u64>,
+    /// Minutes until the hourly allowance resets.
+    resets_in: Option<u64>,
+}
+
+/// Settings → Access tokens: what Pakyard is using to talk to GitHub, and how much of the
+/// hour's allowance is left. Asking costs nothing against the limit.
+#[tauri::command]
+async fn github_status(state: St<'_>) -> Res<GithubStatus> {
+    let own = state.store.lock().await.data.settings.github_token.clone().filter(|t| !t.trim().is_empty());
+    let (using, token) = match own {
+        Some(t) => ("token", Some(t)),
+        None => match gh_cli_token() {
+            Some(t) => ("gh", Some(t)),
+            None => ("none", None),
+        },
+    };
+    let ask = |url: &str| {
+        let r = state.http.get(url).header("Accept", "application/vnd.github+json");
+        match &token {
+            Some(t) => r.bearer_auth(t),
+            None => r,
+        }
+    };
+    let mut out = GithubStatus { using, login: None, remaining: None, limit: None, resets_in: None };
+    if let Ok(r) = ask("https://api.github.com/rate_limit").send().await {
+        if let Ok(v) = r.json::<serde_json::Value>().await {
+            let core = &v["resources"]["core"];
+            out.remaining = core["remaining"].as_u64();
+            out.limit = core["limit"].as_u64();
+            out.resets_in = core["reset"].as_u64().map(|r| r.saturating_sub(store::now()).div_ceil(60));
+        }
+    }
+    if token.is_some() {
+        if let Ok(r) = ask("https://api.github.com/user").send().await {
+            if r.status().is_success() {
+                if let Ok(v) = r.json::<serde_json::Value>().await {
+                    out.login = v["login"].as_str().map(String::from);
+                }
+            }
+        }
+    }
+    Ok(out)
+}
+
 /// Settings → Test: does this token work, and how much rate limit is left?
 #[tauri::command]
 async fn token_test(state: St<'_>, kind: sources::SourceKind, host: String, token: Option<String>) -> Res<String> {
@@ -1894,6 +1947,7 @@ pub fn run() {
             import_path,
             import_url,
             shared_take,
+            github_status,
             export_to,
             open_url,
             set_update_count,

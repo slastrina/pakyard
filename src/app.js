@@ -2070,6 +2070,34 @@ function adoptSnapshot(snap) {
   state.snap = snap;
 }
 
+/// Settings → Access tokens: which login Pakyard uses for GitHub (a pasted token, the GitHub
+/// CLI's, or none) and how much of the hour's allowance is left.
+async function showGithubStatus() {
+  const el = $("#gh-status");
+  if (!el) return;
+  let st;
+  try {
+    st = await invoke("github_status");
+  } catch {
+    el.textContent = "";
+    return;
+  }
+  if (!el.isConnected) return;
+  if (!st) { el.remove(); return; }
+  const n = (x) => (x ?? 0).toLocaleString();
+  const left = st.limit != null ? `${n(st.remaining)} of ${n(st.limit)} checks left this hour${st.resetsIn != null && st.remaining < st.limit ? `, resets in ${st.resetsIn} min` : ""}` : "";
+  const who = st.login ? ` (@${esc(st.login)})` : "";
+  const low = st.limit && st.remaining / st.limit < 0.1;
+  const gh = !isMobile() && state.snap.edition !== "store";
+  el.className = `gh-status ${st.using === "none" ? "none" : "ok"}${low ? " low" : ""}`;
+  el.innerHTML =
+    st.using === "token"
+      ? `<b>✓ Using your token${who}.</b> ${left}.`
+      : st.using === "gh"
+        ? `<b>✓ Using your GitHub CLI login${who}</b>, as no token is set here. ${left}. A token pasted above would be used instead.`
+        : `<b>No GitHub login.</b> ${left ? `${left}, shared by everything on this network. ` : ""}${gh ? "Sign in to the GitHub CLI (<code>gh auth login</code>) and Pakyard uses that, or paste a token above." : "Paste a token above to raise it to 5,000."}`;
+}
+
 async function saveSettings() {
   try {
     const saved = await invoke("settings_save", { settings: state.snap.settings });
@@ -2169,6 +2197,7 @@ function renderSettings(soft) {
     <fieldset><legend>Access tokens</legend>
       <div class="set"><div>GitHub token<p>Optional. Raises GitHub's limit from 60 to 5,000 checks an hour and reaches private repositories. Without one, Pakyard uses your GitHub CLI (gh) login if you have one.</p></div>
         <div class="token-row"><input class="field" type="password" id="s-gh" value="${esc(s.githubToken || "")}" placeholder="github_pat_…" autocomplete="off"><button class="btn small" type="button" data-test="github|github.com|s-gh">Test</button></div></div>
+      <p class="gh-status" id="gh-status" aria-live="polite">${spinner} Checking what Pakyard uses for GitHub…</p>
       <div class="set"><div>GitLab token<p>For gitlab.com (read_api scope). It's never sent to any other server.</p></div>
         <div class="token-row"><input class="field" type="password" id="s-gl" value="${esc(s.gitlabToken || "")}" placeholder="glpat-…" autocomplete="off"><button class="btn small" type="button" data-test="gitlab|gitlab.com|s-gl">Test</button></div></div>
       <div class="set"><div>Other hosts<p>Codeberg, other Forgejo or Gitea servers, and self-hosted GitLab: a token for each host, used only there.</p></div>
@@ -2226,6 +2255,7 @@ function renderSettings(soft) {
     if ($("#s-login")) s.launchAtLogin = $("#s-login").checked;
     if ($("#s-tray")) s.tray = $("#s-tray").checked;
     if ($("#s-selfcheck")) s.updateCheck = $("#s-selfcheck").checked;
+    const ghWas = s.githubToken || null;
     s.githubToken = $("#s-gh").value.trim() || null;
     s.gitlabToken = $("#s-gl").value.trim() || null;
     s.hostTokens = Object.fromEntries(
@@ -2242,10 +2272,12 @@ function renderSettings(soft) {
     if ($("#s-trayapps")) s.trayApps = $("#s-trayapps").checked;
     s.hiddenManagers = [...f.querySelectorAll("[data-mgr]")].filter((c) => !c.checked).map((c) => c.dataset.mgr);
     s.uncheckedManagers = [...f.querySelectorAll("[data-mgr-check]")].filter((c) => !c.checked).map((c) => c.dataset.mgrCheck);
-    saveSettings();
+    const saving = saveSettings();
+    if (ghWas !== s.githubToken) saving.then(showGithubStatus);
     renderNav();
   };
   for (const el of f.querySelectorAll("select, input[type=checkbox]")) el.onchange = save;
+  showGithubStatus();
   for (const el of f.querySelectorAll("input[type=password], [data-host]")) el.onchange = save;
   const result = $("#token-result");
   const test = async (kind, host, inputId) => {
