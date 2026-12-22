@@ -177,6 +177,9 @@ Pakyard tells you and lets you pick a different name, like `please`.
   While Homebrew updates everything, each row follows along: waiting, updating, then
   updated (or failed), with a running count in the drawer. Anything that fails is listed
   in a dialog afterwards, with the error for each one.
+- **Gems your Ruby can run**: RubyGems offers the newest release even when it needs a newer
+  Ruby (macOS's own is 2.6). Pakyard checks each gem's Ruby requirement on rubygems.org and
+  offers the newest version that runs on the Ruby in use, then installs exactly that one.
 - **Checks that it worked**: an exit code of 0 isn't proof, so after an install or update
   Pakyard looks again. If nothing changed, the task is marked "no change" with the output
   kept, not "done". Cargo updates repeat the features a crate was first installed with, and

@@ -1031,10 +1031,10 @@ async fn update(o: &Opts) -> i32 {
     let mut order: Vec<_> = p.packages.iter().collect();
     order.sort_by_key(|(m, _)| m.meta().system);
     for (m, list) in order {
-        // pip has no "upgrade everything": one package at a time.
-        if m.meta().id == "pip" {
+        // pip (and gems) have no "upgrade everything" Pakyard trusts: one package at a time.
+        if m.upgrade(&s, None).is_err() {
             for x in list {
-                if !run_pkg(o, &format!("Updating {} (pip)", x.name), *m, &s, Change::Upgrade, Some(x)).await {
+                if !run_pkg(o, &format!("Updating {} ({})", x.name, m.meta().name), *m, &s, Change::Upgrade, Some(x)).await {
                     failed += 1;
                 }
             }

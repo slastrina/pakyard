@@ -892,6 +892,107 @@ fn system_ruby() -> bool {
     cfg!(target_os = "macos") && crate::platform::find_program("gem").is_some_and(|p| p.starts_with("/usr/bin") || p.starts_with("/System"))
 }
 
+/// "RUBY VERSION: 2.6.10 (2022-04-12 patchlevel 210) [universal.arm64e-darwin25]" in
+/// `gem environment`: the Ruby that this gem runs on.
+pub fn gem_ruby_version(env: &str) -> Option<String> {
+    let l = env.lines().find(|l| l.trim_start().trim_start_matches("- ").starts_with("RUBY VERSION:"))?;
+    Some(l.split_once(':')?.1.split_whitespace().next()?.to_string())
+}
+
+/// Does `ruby` meet a gem's Ruby requirement (">= 3.2", "~> 2.7", ">= 2.5, < 4")?
+pub fn ruby_meets(req: &str, ruby: &str) -> bool {
+    use crate::version::compare;
+    use std::cmp::Ordering::*;
+    req.split(',').all(|part| {
+        let part = part.trim();
+        let (op, v) = match part.find(|c: char| c.is_ascii_digit()) {
+            Some(i) => (part[..i].trim(), part[i..].trim()),
+            None => return true,
+        };
+        let c = compare(ruby, v);
+        match op {
+            ">=" => c != Less,
+            ">" => c == Greater,
+            "<=" => c != Greater,
+            "<" => c == Less,
+            "!=" => c != Equal,
+            // "~> 2.7" is at least 2.7 and below 3; "~> 2.7.1" below 2.8.
+            "~>" => {
+                let mut nums: Vec<u64> = v.split('.').filter_map(|x| x.parse().ok()).collect();
+                if nums.len() > 1 {
+                    nums.pop();
+                }
+                if let Some(last) = nums.last_mut() {
+                    *last += 1;
+                }
+                let below = nums.iter().map(|n| n.to_string()).collect::<Vec<_>>().join(".");
+                c != Less && compare(ruby, &below) == Less
+            }
+            _ => c == Equal, // "=" or a bare version
+        }
+    })
+}
+
+/// The newest release of a gem that runs on `ruby`, from rubygems.org's list of its versions
+/// (newest first). None when the list says nothing usable.
+pub fn newest_for_ruby(versions_json: &str, ruby: &str) -> Option<String> {
+    let list: Vec<Value> = serde_json::from_str(versions_json).ok()?;
+    let mut best: Option<String> = None;
+    for v in &list {
+        if v["prerelease"].as_bool() == Some(true) {
+            continue;
+        }
+        let Some(n) = v["number"].as_str() else { continue };
+        if !ruby_meets(v["ruby_version"].as_str().unwrap_or(">= 0"), ruby) {
+            continue;
+        }
+        if best.as_deref().is_none_or(|b| crate::version::compare(n, b).is_gt()) {
+            best = Some(n.to_string());
+        }
+    }
+    best
+}
+
+/// `gem outdated` offers the newest release even when it needs a newer Ruby (macOS's own is
+/// 2.6), and `gem update` then fails while saying it updated. Offer the newest release that
+/// runs on this Ruby instead, and leave out gems that are already on it.
+async fn gem_for_this_ruby(list: Vec<Package>) -> Vec<Package> {
+    let Some(ruby) = capture(&Cmd::new("gem", &["environment"])).await.ok().and_then(|o| gem_ruby_version(&o.stdout)) else {
+        return list;
+    };
+    let http = reqwest::Client::builder().timeout(std::time::Duration::from_secs(10)).user_agent("Pakyard").build();
+    let Ok(http) = http else { return list };
+    let checked: Vec<Option<Package>> = stream::iter(list)
+        .map(|mut p| {
+            let http = http.clone();
+            let ruby = ruby.clone();
+            async move {
+                let url = format!("https://rubygems.org/api/v1/versions/{}.json", p.id);
+                let text = match http.get(&url).send().await {
+                    Ok(r) if r.status().is_success() => r.text().await.ok(),
+                    _ => None,
+                };
+                // Not on rubygems.org (another source), or offline: leave it as gem said.
+                let Some(best) = text.and_then(|t| newest_for_ruby(&t, &ruby)) else { return Some(p) };
+                let have = p.version.clone().unwrap_or_default();
+                if crate::version::compare(&best, &have).is_le() {
+                    return None; // the newer ones all need a newer Ruby
+                }
+                if let Some(latest) = &p.latest {
+                    if latest != &best {
+                        p.description = Some(format!("{latest} needs a newer Ruby than {ruby}: {best} is the newest for it"));
+                    }
+                }
+                p.latest = Some(best);
+                Some(p)
+            }
+        })
+        .buffered(8)
+        .collect()
+        .await;
+    checked.into_iter().flatten().collect()
+}
+
 #[async_trait]
 impl Manager for Gem {
     fn meta(&self) -> &'static Meta {
@@ -901,7 +1002,7 @@ impl Manager for Gem {
         Ok(parse_gem(&capture(&Cmd::new("gem", &["list", "--local"])).await?.stdout_or_err()?))
     }
     async fn outdated(&self, _s: &Scope) -> Result<Vec<Package>> {
-        Ok(parse_gem(&capture(&Cmd::new("gem", &["outdated"])).await?.stdout))
+        Ok(gem_for_this_ruby(parse_gem(&capture(&Cmd::new("gem", &["outdated"])).await?.stdout)).await)
     }
     async fn search(&self, _s: &Scope, q: &str) -> Result<Vec<Package>> {
         let out = capture(&Cmd::new("gem", &["search", q])).await?;
@@ -915,11 +1016,14 @@ impl Manager for Gem {
     fn uninstall(&self, _s: &Scope, p: &Package) -> Result<Cmd> {
         Ok(Cmd::new("gem", &["uninstall", "-x", "-a"]).args_if(system_ruby(), &["--user-install"]).arg(p.id.clone()))
     }
+    // `gem update` picks the newest release whatever Ruby it needs, then says it updated even
+    // when it couldn't: install the version the Updates list offers, one gem at a time.
     fn upgrade(&self, _s: &Scope, p: Option<&Package>) -> Result<Cmd> {
-        let c = Cmd::new("gem", &["update"]).args_if(system_ruby(), &["--user-install"]);
-        Ok(match p {
-            Some(p) => c.arg(p.id.clone()),
-            None => c,
+        let Some(p) = p else { bail!("gems update one at a time, to a version this Ruby can run") };
+        let c = Cmd::new("gem", &["install"]).args_if(system_ruby(), &["--user-install"]).arg(p.id.clone());
+        Ok(match &p.latest {
+            Some(v) => c.arg("-v").arg(v.clone()),
+            None => Cmd::new("gem", &["update"]).args_if(system_ruby(), &["--user-install"]).arg(p.id.clone()),
         })
     }
 }
@@ -927,6 +1031,21 @@ impl Manager for Gem {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn gem_picks_a_version_this_ruby_runs() {
+        assert_eq!(gem_ruby_version("RubyGems Environment:\n  - RUBYGEMS VERSION: 3.0.3.1\n  - RUBY VERSION: 2.6.10 (2022-04-12 patchlevel 210) [universal.arm64e-darwin25]\n").as_deref(), Some("2.6.10"));
+        assert!(ruby_meets(">= 2.5, < 4", "2.6.10"));
+        assert!(!ruby_meets(">= 3.2", "2.6.10"));
+        assert!(ruby_meets("~> 2.6", "2.7.1") && !ruby_meets("~> 2.6", "3.0"));
+        assert!(!ruby_meets("~> 2.6.3", "2.7.0"));
+        let j = r#"[{"number":"4.0.0","ruby_version":">= 3.2","prerelease":false},
+                    {"number":"3.1.0.pre","ruby_version":">= 0","prerelease":true},
+                    {"number":"3.0.9","ruby_version":"< 3.2","prerelease":false},
+                    {"number":"3.0.8","ruby_version":">= 0","prerelease":false}]"#;
+        assert_eq!(newest_for_ruby(j, "2.6.10").as_deref(), Some("3.0.9"));
+        assert_eq!(newest_for_ruby(j, "3.4.1").as_deref(), Some("4.0.0"));
+    }
 
     #[test]
     fn cargo_replays_install() {
