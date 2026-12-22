@@ -870,7 +870,11 @@ struct Pending {
 
 /// Everything with an update waiting.
 async fn gather(o: &Opts, data: &Data) -> Result<Pending, String> {
-    let ms = pick_managers(o, data, o.system)?;
+    let mut ms = pick_managers(o, data, o.system)?;
+    // Managers turned out of update checks in Pakyard stay out, unless asked for by name.
+    if o.with.is_none() {
+        ms.retain(|m| !data.settings.unchecked_managers.iter().any(|h| h == m.meta().id));
+    }
     let s = scope(o);
     let want_apps = o.with.is_none() && o.dir.is_none();
     let http = sources::client();
@@ -1440,6 +1444,7 @@ async fn managers_cmd(o: &Opts) -> i32 {
             .zip(&paths)
             .map(|((m, v), p)| {
                 let hidden = data.settings.hidden_managers.iter().any(|h| h == m.meta().id);
+                let unchecked = data.settings.unchecked_managers.iter().any(|h| h == m.meta().id);
                 vec![
                     if installed(*m) { green("●") } else { dim("○") },
                     accent(m.meta().id),
@@ -1450,7 +1455,7 @@ async fn managers_cmd(o: &Opts) -> i32 {
                         1 => p[0].clone(),
                         n => format!("{} (+{} more on PATH)", p[0], n - 1),
                     }),
-                    dim(&[m.meta().system.then_some("OS updates"), m.meta().project.then_some("projects"), hidden.then_some("hidden in Pakyard")].into_iter().flatten().collect::<Vec<_>>().join(", ")),
+                    dim(&[m.meta().system.then_some("OS updates"), m.meta().project.then_some("projects"), hidden.then_some("hidden in Pakyard"), (unchecked && !hidden).then_some("not checked for updates")].into_iter().flatten().collect::<Vec<_>>().join(", ")),
                 ]
             })
             .collect::<Vec<_>>(),

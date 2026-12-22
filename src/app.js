@@ -60,6 +60,10 @@ const glyph = (id) => {
 const mgrMeta = (id) => state.managers.find((m) => m.id === id);
 const visibleManagers = () =>
   state.managers.filter((m) => m.available && m.global && !state.snap.settings.hiddenManagers.includes(m.id));
+// Shown, but left out of Check again, the scheduled checks and the Updates page: opening
+// its page still checks it.
+const isUnchecked = (id) => (state.snap.settings.uncheckedManagers || []).includes(id);
+const checkedManagers = () => visibleManagers().filter((m) => !isUnchecked(m.id));
 const systemManagers = () => visibleManagers().filter((m) => m.system);
 const packageManagers = () => visibleManagers().filter((m) => !m.system);
 const workspace = (id) => state.snap.workspaces.find((w) => w.id === id);
@@ -503,6 +507,14 @@ function navItem({ view, label, icon, badge, active, sub, dim }) {
   )}'>${icon || ""}<span class="grow">${esc(label)}</span>${badge || ""}</button>`;
 }
 
+const ICON_PAUSED = '<svg viewBox="0 0 20 20" aria-hidden="true"><path d="M7.5 5.5v9m5-9v9" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"/></svg>';
+
+/// A manager's sidebar badge: its update count, or a pause mark when it isn't checked.
+function mgrBadge(m) {
+  if (!isUnchecked(m.id)) return countBadge(cached(m.id, null, "outdated"));
+  return `<span class="badge paused" title="Not checked for updates: right-click (or long-press) to include it again">${ICON_PAUSED}</span>`;
+}
+
 function countBadge(entry) {
   if (!entry) return "";
   if (entry.status === "loading" && !entry.data?.length) return spinner;
@@ -522,9 +534,9 @@ function renderNav() {
   const apps = state.snap.apps;
   const appUpdates = apps.filter((a) => a.updateAvailable).length;
   let total = appUpdates;
-  for (const m of visibleManagers()) total += cached(m.id, null, "outdated")?.data?.length || 0;
+  for (const m of checkedManagers()) total += cached(m.id, null, "outdated")?.data?.length || 0;
 
-  const parts = [["apps", appUpdates], ...visibleManagers().map((m) => [m.id, cached(m.id, null, "outdated")?.data?.length || 0])].filter(([, n]) => n > 0);
+  const parts = [["apps", appUpdates], ...checkedManagers().map((m) => [m.id, cached(m.id, null, "outdated")?.data?.length || 0])].filter(([, n]) => n > 0);
   const sig = `${total}|${JSON.stringify(parts)}`;
   if (sig !== state.lastCount) {
     state.lastCount = sig;
@@ -575,7 +587,7 @@ function renderNav() {
         view: { kind: "manager", id: m.id, tab: "updates" },
         label: m.name,
         icon: glyph(m.id),
-        badge: countBadge(cached(m.id, null, "outdated")),
+        badge: mgrBadge(m),
         active: v.kind === "manager" && v.id === m.id && !v.ws,
       });
     }
@@ -589,7 +601,7 @@ function renderNav() {
         view: { kind: "manager", id: m.id },
         label: m.name,
         icon: glyph(m.id),
-        badge: countBadge(cached(m.id, null, "outdated")),
+        badge: mgrBadge(m),
         active: v.kind === "manager" && v.id === m.id && !v.ws,
       });
     }
@@ -644,10 +656,110 @@ function renderNav() {
   $("#nav").innerHTML = html;
   $("#nav-settings").classList.toggle("active", v.kind === "settings");
   for (const b of $("#nav").querySelectorAll("[data-nav]")) b.onclick = () => go(JSON.parse(b.dataset.nav));
+  $("#nav").oncontextmenu = navMenu;
   for (const id of ["add-project", "add-project-2"]) {
     const b = document.getElementById(id);
     if (b) b.onclick = addProject;
   }
+}
+
+// ── Right-click menus ───────────────────────────────────────────────────────────────
+/// A small menu at the pointer. Items: { label, checked?, danger?, onClick } or "-".
+function contextMenu(x, y, items) {
+  closeMenu();
+  const el = document.createElement("div");
+  el.className = "ctx-menu";
+  el.setAttribute("role", "menu");
+  for (const it of items) {
+    if (it === "-") {
+      el.insertAdjacentHTML("beforeend", '<div class="ctx-sep"></div>');
+      continue;
+    }
+    const b = document.createElement("button");
+    b.className = "ctx-item" + (it.danger ? " danger" : "");
+    b.setAttribute("role", it.checked === undefined ? "menuitem" : "menuitemcheckbox");
+    if (it.checked !== undefined) b.setAttribute("aria-checked", String(!!it.checked));
+    b.innerHTML = `<span class="ctx-check">${it.checked ? "✓" : ""}</span><span>${esc(it.label)}</span>`;
+    b.onclick = () => { closeMenu(); it.onClick(); };
+    el.appendChild(b);
+  }
+  document.body.appendChild(el);
+  // Keep it on screen.
+  const r = el.getBoundingClientRect();
+  el.style.left = `${Math.max(6, Math.min(x, innerWidth - r.width - 6))}px`;
+  el.style.top = `${Math.max(6, Math.min(y, innerHeight - r.height - 6))}px`;
+  el.querySelector("button")?.focus();
+  setTimeout(() => {
+    document.addEventListener("pointerdown", outside, true);
+    document.addEventListener("keydown", onKey, true);
+    window.addEventListener("blur", closeMenu);
+    window.addEventListener("resize", closeMenu);
+  });
+}
+function outside(e) {
+  if (!e.target.closest(".ctx-menu")) closeMenu();
+}
+function onKey(e) {
+  const m = $(".ctx-menu");
+  if (!m) return;
+  if (e.key === "Escape") { e.preventDefault(); closeMenu(); return; }
+  if (e.key === "ArrowDown" || e.key === "ArrowUp") {
+    e.preventDefault();
+    const bs = [...m.querySelectorAll("button")];
+    const i = bs.indexOf(document.activeElement);
+    bs[(i + (e.key === "ArrowDown" ? 1 : bs.length - 1)) % bs.length]?.focus();
+  }
+}
+function closeMenu() {
+  $(".ctx-menu")?.remove();
+  document.removeEventListener("pointerdown", outside, true);
+  document.removeEventListener("keydown", onKey, true);
+  window.removeEventListener("blur", closeMenu);
+  window.removeEventListener("resize", closeMenu);
+}
+
+/// Right-click (or long-press) on a package manager in the sidebar.
+function navMenu(e) {
+  const b = e.target.closest("[data-nav]");
+  if (!b) return;
+  const view = JSON.parse(b.dataset.nav);
+  if (!["manager", "missing"].includes(view.kind) || view.ws) return;
+  const m = mgrMeta(view.id);
+  if (!m) return;
+  e.preventDefault();
+  const items = view.kind === "missing"
+    ? [{ label: "Hide from the list", onClick: () => hideManager(m) }]
+    : [
+        { label: `Open ${m.name}`, onClick: () => go(view) },
+        { label: "Check for updates now", onClick: () => { load(m.id, null, "outdated", { force: true }); toast(`Checking ${m.name}…`); } },
+        "-",
+        { label: "Include in update checks", checked: !isUnchecked(m.id), onClick: () => setChecked(m, isUnchecked(m.id)) },
+        { label: "Hide from the sidebar", onClick: () => hideManager(m) },
+      ];
+  contextMenu(e.clientX, e.clientY, items);
+}
+
+/// Hidden: out of the sidebar and every check. Settings → Package managers brings it back.
+async function hideManager(m) {
+  const s = state.snap.settings;
+  if (!s.hiddenManagers.includes(m.id)) s.hiddenManagers.push(m.id);
+  await saveSettings();
+  if (state.view.id === m.id && ["manager", "missing"].includes(state.view.kind) && !state.view.ws) go({ kind: "updates" });
+  renderNav();
+  rerender();
+  toast(`${m.name} is hidden. Settings → Package managers shows it again.`);
+}
+
+/// In or out of Check again, the schedule and the Updates page (it stays in the sidebar).
+async function setChecked(m, on) {
+  const s = state.snap.settings;
+  s.uncheckedManagers = (s.uncheckedManagers || []).filter((x) => x !== m.id);
+  if (!on) s.uncheckedManagers.push(m.id);
+  await saveSettings();
+  if (on) load(m.id, null, "outdated");
+  renderNav();
+  rerender();
+  toast(on ? `${m.name} is checked for updates again` : `${m.name} won't be checked for updates. Its page still checks when you open it.`);
 }
 
 function go(view) {
@@ -1141,7 +1253,7 @@ function listBlock(entry, rows, emptyMsg) {
 // ── Updates (everything) ────────────────────────────────────────────────────────────
 function renderUpdates() {
   const apps = state.snap.apps.filter((a) => a.updateAvailable);
-  const mgrs = visibleManagers();
+  const mgrs = checkedManagers();
   let anyLoading = false;
   let total = apps.length;
   let html = "";
@@ -1184,6 +1296,10 @@ function renderUpdates() {
     <p class="iokig-line">Pakyard is free, from <a href="#" data-href="https://iokig.com">iokig</a>. <a href="#" data-href="https://ko-fi.com/slastrina">Buy us a coffee</a> if it helps.</p></div>`;
   }
   if (state.self?.waiting) html = `<div class="notice restart-note"><span>Pakyard ${esc(state.self.waiting)} is installed. Restart to use it.</span><button class="btn small primary" data-self-restart>Restart</button></div>` + html;
+  const paused = visibleManagers().filter((m) => isUnchecked(m.id));
+  if (paused.length && html) {
+    html += `<p class="meta paused-note">${ICON_PAUSED} Not checked for updates: ${paused.map((m) => esc(m.name)).join(", ")}. ${isMobile() ? "Long-press" : "Right-click"} one in the sidebar, or use Settings → Package managers, to include it again.</p>`;
+  }
   if (selItems.size) html = `<div class="toolbar sel-tools">${selToolbar()}</div>` + html + selBar();
   const pending = scopes
     .map((sc) => ({ ...sc, pkgs: cached(sc.m.id, sc.dir, "outdated")?.data || [] }))
@@ -1251,7 +1367,7 @@ async function refreshEverything() {
   // Installed lists too, so something removed outside Pakyard drops off.
   for (const k of [...state.cache.keys()]) if (k.endsWith("|outdated") || k.endsWith("|list")) state.cache.delete(k);
   rerender();
-  const managers = Promise.all(visibleManagers().map((m) => load(m.id, null, "outdated")));
+  const managers = Promise.all(checkedManagers().map((m) => load(m.id, null, "outdated")));
   try {
     const apps = await invoke("apps_check", { ids: null });
     state.snap.apps = apps;
@@ -1975,11 +2091,17 @@ function renderSettings(soft) {
   header("Settings", `Pakyard ${state.snap.version} · ${state.snap.platform.os} ${state.snap.platform.arch}`);
   if (soft && $("#settings-form")) return; // don't clobber what's being typed
   const s = state.snap.settings;
-  const togg = state.managers
-    .map(
-      (m) => `<label class="check"><input type="checkbox" data-mgr="${esc(m.id)}" ${s.hiddenManagers.includes(m.id) ? "" : "checked"}>
-      ${glyph(m.id)} ${esc(m.name)}${m.available ? "" : ' <span class="tag">not found</span>'}</label>`
-    )
+  // Hidden ones first, so they're easy to bring back.
+  const mgrOrder = [...state.managers].sort((a, b) => s.hiddenManagers.includes(b.id) - s.hiddenManagers.includes(a.id) || a.system - b.system || a.name.localeCompare(b.name));
+  const togg = mgrOrder
+    .map((m) => {
+      const hidden = s.hiddenManagers.includes(m.id);
+      return `<div class="mgr-row${hidden ? " is-hidden" : ""}">
+        <span class="mgr-name">${glyph(m.id)} ${esc(m.name)}${m.available ? "" : ' <span class="tag">not found</span>'}${hidden ? ' <span class="tag">hidden</span>' : ""}</span>
+        <label class="check" title="Show it in the sidebar"><input type="checkbox" data-mgr="${esc(m.id)}" ${hidden ? "" : "checked"}> Sidebar</label>
+        <label class="check" title="Include it in Check again, the scheduled checks and the Updates page"><input type="checkbox" data-mgr-check="${esc(m.id)}" ${isUnchecked(m.id) ? "" : "checked"} ${hidden || !m.available ? "disabled" : ""}> Update checks</label>
+      </div>`;
+    })
     .join("");
   $("#content").innerHTML = `<form class="settings" id="settings-form">
     <fieldset><legend>Updates</legend>
@@ -2059,7 +2181,7 @@ function renderSettings(soft) {
     </fieldset>
     ${
       state.managers.length
-        ? `<fieldset><legend>Package managers in the sources pane</legend><div class="mgr-toggles">${togg}</div></fieldset>`
+        ? `<fieldset><legend>Package managers</legend><p class="meta" style="margin:0 0 6px">Hide one from the sidebar, or keep it there but leave it out of update checks. Right-click one in the sidebar for the same.${s.hiddenManagers.length ? ` <b>${s.hiddenManagers.length} hidden</b>, listed first.` : ""}</p><div class="mgr-list">${togg}</div></fieldset>`
         : ""
     }
     ${
@@ -2119,6 +2241,7 @@ function renderSettings(soft) {
     }
     if ($("#s-trayapps")) s.trayApps = $("#s-trayapps").checked;
     s.hiddenManagers = [...f.querySelectorAll("[data-mgr]")].filter((c) => !c.checked).map((c) => c.dataset.mgr);
+    s.uncheckedManagers = [...f.querySelectorAll("[data-mgr-check]")].filter((c) => !c.checked).map((c) => c.dataset.mgrCheck);
     saveSettings();
     renderNav();
   };
@@ -2672,7 +2795,7 @@ async function start() {
     renderNav();
     render();
     // Warm the update counts for the sources pane, a few managers at a time.
-    const queue = visibleManagers().map((m) => () => load(m.id, null, "outdated"));
+    const queue = checkedManagers().map((m) => () => load(m.id, null, "outdated"));
     const worker = async () => { while (queue.length) await queue.shift()(); };
     await Promise.all([worker(), worker(), worker()]);
   }

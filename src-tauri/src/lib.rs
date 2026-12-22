@@ -1340,7 +1340,7 @@ fn spawn_background_checks(handle: AppHandle, state: Arc<AppState>) {
             merge_inbox(&handle, &state).await;
             let (hours, notify_on, managers_on, hidden) = {
                 let s = &state.store.lock().await.data.settings;
-                (s.check_every_hours, s.notify, s.check_managers, s.hidden_managers.clone())
+                (s.check_every_hours, s.notify, s.check_managers, s.hidden_managers.iter().chain(&s.unchecked_managers).cloned().collect::<Vec<_>>())
             };
             let due = hours > 0 && store::now().saturating_sub(last_run) >= hours as u64 * 3600;
             if due {

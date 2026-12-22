@@ -68,6 +68,9 @@ pub struct Settings {
     /// Dual-screen devices: show the update list on the second screen.
     pub second_screen: bool,
     pub hidden_managers: Vec<String>,
+    /// Shown, but left out of "Check again", the scheduled checks and `pls outdated`: their
+    /// page still checks when it's opened.
+    pub unchecked_managers: Vec<String>,
     pub theme: String,
     /// Check GitHub once a day for a newer Pakyard.
     pub update_check: bool,
@@ -134,6 +137,7 @@ impl Default for Settings {
             background_android: true,
             second_screen: true,
             hidden_managers: vec![],
+            unchecked_managers: vec![],
             theme: "system".into(),
             update_check: true,
             update_last_check: 0,

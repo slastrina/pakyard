@@ -182,6 +182,10 @@ Pakyard tells you and lets you pick a different name, like `please`.
 - **Gems your Ruby can run**: RubyGems offers the newest release even when it needs a newer
   Ruby (macOS's own is 2.6). Pakyard checks each gem's Ruby requirement on rubygems.org and
   offers the newest version that runs on the Ruby in use, then installs exactly that one.
+- **Hide a package manager, or stop checking it**: right-click one in the sidebar to hide
+  it, or keep it there but leave it out of Check again, the scheduled
+  checks and the Updates page. Settings → Package managers lists every one, hidden ones first,
+  with both switches, so anything hidden can be brought back.
 - **Pull to refresh** on touch screens, and the refresh button turns while a check runs.
   When GitHub (or another host) starts limiting requests, Pakyard stops asking it for the
   rest of that check, keeps each app's last result, and says once what a token would fix.
