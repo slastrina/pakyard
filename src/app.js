@@ -730,39 +730,62 @@ async function runRefresh(fn) {
   }
 }
 
-/// Pull the page down from the top to refresh it (touch screens).
+/// Pull the page down from the top to refresh it (touch screens): the page follows the
+/// finger, the gap above it says what letting go will do, and it holds open with a spinner
+/// while the refresh runs.
+const ICON_PULL = '<svg viewBox="0 0 20 20"><path d="M10 4v12m0 0-4.5-4.5M10 16l4.5-4.5" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"/></svg>';
+const ICON_RELEASE = '<svg viewBox="0 0 20 20"><path d="M10 16V4m0 0L5.5 8.5M10 4l4.5 4.5" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"/></svg>';
 function pullToRefresh() {
   const c = $("#content");
   const ind = document.createElement("div");
   ind.className = "ptr";
-  ind.innerHTML = ICON_REFRESH;
-  c.parentElement.appendChild(ind);
-  const FAR = 64;
+  ind.innerHTML = `<span class="ptr-icon">${ICON_PULL}</span><span class="ptr-text">Pull to refresh</span>`;
+  c.parentElement.insertBefore(ind, c);
+  const FAR = 56; // how far (after the drag's resistance) counts as "let go to refresh"
+  const HOLD = 52; // where the page waits while it refreshes
   let y0 = null;
   let pull = 0;
-  const reset = () => { ind.className = "ptr"; ind.style.transform = ""; ind.style.opacity = ""; };
+  let shown = "";
+  const say = (cls, text) => {
+    if (shown === cls) return;
+    shown = cls;
+    ind.className = `ptr ${cls}`;
+    ind.querySelector(".ptr-text").textContent = text;
+    // Down while pulling, up once letting go will refresh (swapped, not rotated: Android's
+    // WebView doesn't always repaint a rotation mid-drag).
+    ind.querySelector(".ptr-icon").innerHTML = cls === "ready" ? ICON_RELEASE : cls === "busy" ? "" : ICON_PULL;
+  };
+  const place = (px, animate) => {
+    c.style.transition = ind.style.transition = animate ? "transform 0.25s ease, height 0.25s ease" : "none";
+    c.style.transform = px ? `translateY(${px}px)` : "";
+    ind.style.height = `${px}px`;
+  };
+  ind.style.top = "0px";
   c.addEventListener("touchstart", (e) => {
     y0 = c.scrollTop <= 0 && state.pageRefresh && !$("#modal").open && !refreshing.has(viewScope()) ? e.touches[0].clientY : null;
     pull = 0;
-    ind.style.setProperty("--ptr-top", `${c.offsetTop}px`);
+    ind.style.top = `${c.offsetTop}px`;
   }, { passive: true });
   c.addEventListener("touchmove", (e) => {
     if (y0 == null) return;
-    if (c.scrollTop > 0) { y0 = null; reset(); return; }
-    pull = Math.min(Math.max(0, e.touches[0].clientY - y0) * 0.5, FAR + 30);
-    ind.classList.add("drag");
-    ind.classList.toggle("ready", pull >= FAR);
-    ind.style.opacity = String(Math.min(1, pull / FAR));
-    ind.style.transform = `translate(-50%, ${pull}px) rotate(${pull * 4}deg)`;
+    const dy = e.touches[0].clientY - y0;
+    if (c.scrollTop > 0 || dy < 0) { pull = 0; place(0, false); return; }
+    // Resistance: the further it goes, the harder it pulls.
+    pull = Math.min(dy * 0.5, FAR * 1.8);
+    place(pull, false);
+    if (pull >= FAR) say("ready", "Release to refresh");
+    else say("", "Pull to refresh");
   }, { passive: true });
   const end = () => {
     if (y0 == null) return;
     y0 = null;
-    if (pull < FAR) return reset();
-    ind.className = "ptr spin";
-    ind.style.opacity = "1";
-    ind.style.transform = `translate(-50%, ${FAR}px)`;
-    runRefresh(state.pageRefresh).finally(reset);
+    if (pull < FAR) { place(0, true); return; }
+    say("busy", "Checking…");
+    place(HOLD, true);
+    runRefresh(state.pageRefresh).finally(() => {
+      place(0, true);
+      setTimeout(() => say("", "Pull to refresh"), 260);
+    });
   };
   c.addEventListener("touchend", end);
   c.addEventListener("touchcancel", end);
