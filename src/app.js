@@ -274,6 +274,9 @@ function runTask({ manager, dir, action, pkg, source, title }) {
   const t = taskFor(id, title);
   t.scope = { manager, dir };
   t.rk = rk;
+  if (action === "upgradeall" && FOLLOW[manager]) {
+    t.follow = { done: new Set(), failed: new Set(), current: null, total: cached(manager, dir, "outdated")?.data?.length || 0 };
+  }
   const lane = `${manager}|${dir || ""}`;
   const before = lanes.get(lane);
   t.queued = !!before;
@@ -300,6 +303,12 @@ function runTask({ manager, dir, action, pkg, source, title }) {
       toast(`${title}: ${e}`, true);
     }
     state.running.delete(rk);
+    if (t.follow) {
+      // Take what got through off the list now, rather than waiting for the reload.
+      if (t.follow.current && ok) t.follow.done.add(t.follow.current);
+      const e = cached(manager, dir, "outdated");
+      if (e?.data) e.data = e.data.filter((p) => !t.follow.done.has(tail(p.id)));
+    }
     invalidate(manager, dir);
     rerender();
     renderNav();
@@ -329,6 +338,48 @@ function cancelTask(id) {
   t.cancelled = true;
   renderActivity();
   rerender();
+}
+
+// Following an "update everything" from its output, so each row moves from Update to done
+// as the manager gets through the list. Each follower reads one line and returns
+// ["start", name], ["done", name?] (the current one when no name), ["fail", name?] or nothing.
+const tail = (id) => String(id).toLowerCase().split("/").pop();
+const FOLLOW = {
+  brew(line) {
+    let m;
+    // "==> Upgrading git", "==> Upgrading firefox"; not "Upgrading 3 outdated packages:" or a dependency.
+    if ((m = line.match(/^==> Upgrading (\S+)$/))) return ["start", m[1]];
+    if ((m = line.match(/^🍺\s+(\S+) was successfully upgraded/))) return ["done", m[1]];
+    if ((m = line.match(/^🍺\s+\S*\/Cellar\/([^/]+)\//))) return ["done", m[1]];
+    if ((m = line.match(/^Error: (?:Cask '([^']+)'|([^\s:]+):)/))) return ["fail", m[1] || m[2]];
+    return null;
+  },
+};
+
+function follow(t, raw) {
+  const f = t.follow;
+  const read = f && FOLLOW[t.scope.manager]?.(raw.replace(/\x1b\[[0-9;]*m/g, "").trim());
+  if (!read) return false;
+  const [what, name] = read;
+  const n = name ? tail(name) : f.current;
+  if (what === "start") {
+    // The next one starting means the last one got through.
+    if (f.current && !f.failed.has(f.current)) f.done.add(f.current);
+    f.current = n;
+  } else if (n) {
+    (what === "done" ? f.done : f.failed).add(n);
+    if (what === "done") f.failed.delete(n);
+    if (n === f.current) f.current = null;
+  }
+  return true;
+}
+
+/// The running "update everything" being followed for this manager, if there is one.
+function following(manager, dir) {
+  for (const t of state.tasks.values()) {
+    if (t.follow && !t.done && !t.queued && t.scope.manager === manager && (t.scope.dir || "") === (dir || "")) return t.follow;
+  }
+  return null;
 }
 
 const isQueued = (manager, dir, pkgId) => [...queued.values()].some((q) => q.rk === runKey(manager, dir, pkgId));
@@ -370,7 +421,7 @@ function renderActivity() {
         : `
       <div class="task">
         <div class="task-head">${t.done ? (t.warn ? '<span class="tag warn" title="It finished without an error, but nothing changed">no change</span>' : t.ok ? '<span class="tag good">done</span>' : '<span class="tag bad">failed</span>') : spinner}
-          <span>${esc(t.title)}</span></div>
+          <span>${esc(t.title)}${t.follow && !t.done && t.follow.total ? ` · ${Math.min(t.follow.done.size + t.follow.failed.size, t.follow.total)} of ${t.follow.total}` : ""}</span></div>
         <pre id="log-${esc(id)}">${esc(t.lines.slice(-400).join("\n"))}</pre>
       </div>`
     )
@@ -640,7 +691,14 @@ function pkgRow(p, { manager, dir, mode, installedIds }) {
   let actions = "";
   const data = esc(JSON.stringify(p));
   const working = busy(manager, dir, p.id);
-  if (working && isQueued(manager, dir, p.id)) {
+  const f = mode !== "search" && working && following(manager, dir);
+  if (f) {
+    const n = tail(p.id);
+    actions = f.done.has(n) ? '<span class="tag good">updated</span>'
+      : f.failed.has(n) ? '<span class="tag bad">failed</span>'
+      : f.current === n ? `<span class="tag">updating</span><button class="btn small" disabled>${spinner}</button>`
+      : '<span class="tag">waiting</span>';
+  } else if (working && isQueued(manager, dir, p.id)) {
     actions = `<span class="tag">queued</span><button class="btn small ghost" data-unqueue='${esc(JSON.stringify({ manager, dir, id: p.id }))}'>Cancel</button>`;
   } else if (working) {
     actions = `<button class="btn small" disabled title="Running: see the activity drawer">${spinner}</button>`;
@@ -2118,7 +2176,10 @@ async function start() {
 
   await listen("task", ({ payload }) => {
     const t = taskFor(payload.task, payload.task.startsWith("app:") ? "Installing" : "Working");
-    if (payload.line != null) t.lines.push(payload.line);
+    if (payload.line != null) {
+      t.lines.push(payload.line);
+      if (follow(t, payload.line)) rerender();
+    }
     if (payload.done) {
       t.done = true;
       t.ok = payload.ok;

@@ -174,6 +174,8 @@ Pakyard tells you and lets you pick a different name, like `please`.
 - **Live activity drawer** streams each command's output as it runs. Changes queue up,
   one at a time per manager, and anything still waiting can be cancelled (pip has no
   "upgrade everything", so Update all queues each package).
+  While Homebrew updates everything, each row follows along: waiting, updating, then
+  updated (or failed), with a running count in the drawer.
 - **Checks that it worked**: an exit code of 0 isn't proof, so after an install or update
   Pakyard looks again. If nothing changed, the task is marked "no change" with the output
   kept, not "done". Cargo updates repeat the features a crate was first installed with, and
