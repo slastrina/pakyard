@@ -2760,7 +2760,7 @@ function uninstallDiscover(a) {
       await runTask({ manager, dir: null, action: "uninstall", pkg: routePkg(a, r), title: `Removing ${a.name} (${r.label})` });
       return;
     }
-    if (h.path && !isMobile()) {
+    if (h.path && h.exact && !isMobile()) {
       if (!(await confirmBox(`Move ${a.name} to the Trash?`, `It wasn't installed through Pakyard or a package manager, so Pakyard moves <code>${esc(h.path)}</code> to the Trash. You can put it back from there.`, "Move to Trash"))) return;
       try {
         await invoke("app_trash", { path: h.path });
@@ -2778,7 +2778,8 @@ function canUninstall(a) {
   if (!h) return false;
   if (h.via === "release") return !!h.appId;
   if (h.via && MGR_OF(h.via)) return true;
-  return !h.via && !!h.path && state.snap.platform.os === "macos" && /\.app$/.test(h.path);
+  // Only an app named exactly like this one: a near name could be a different app.
+  return !h.via && !!h.path && !!h.exact && state.snap.platform.os === "macos" && /\.app$/.test(h.path);
 }
 
 async function appDetailsDiscover(a) {

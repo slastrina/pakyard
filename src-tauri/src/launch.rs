@@ -123,6 +123,14 @@ fn walk(dir: &Path, depth: u8, f: &mut dyn FnMut(&Path)) {
     }
 }
 
+/// Is the app at `path` named exactly one of `names` ("OBS Studio.app" for "OBS Studio")?
+/// Finding an app to open can go by a near name; anything that would remove one can't:
+/// "android" must not mean Android Studio.
+pub fn named_exactly(path: &Path, names: &[&str]) -> bool {
+    let stem = norm(&path.file_stem().unwrap_or_default().to_string_lossy());
+    stem.len() >= 3 && names.iter().any(|n| norm(n) == stem)
+}
+
 /// Where an app with one of these names is installed, if anywhere.
 pub fn locate(names: &[&str]) -> Option<PathBuf> {
     if cfg!(any(target_os = "android", target_os = "ios")) {
@@ -317,6 +325,17 @@ pub fn trash(p: &str) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn removing_needs_the_exact_name() {
+        let studio = Path::new("/Users/x/Applications/Android Studio.app");
+        assert!(!named_exactly(studio, &["android"]));
+        assert!(!named_exactly(studio, &["retroshelf"]));
+        assert!(named_exactly(studio, &["Android Studio"]));
+        assert!(named_exactly(Path::new("/Applications/OBS Studio.app"), &["obs-studio"]));
+        // Opening can still go by a near name.
+        assert_eq!(score("Android Studio", &[norm("android")]), Some(2));
+    }
 
     #[test]
     fn names_match_sensibly() {

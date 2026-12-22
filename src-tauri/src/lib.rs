@@ -325,11 +325,16 @@ fn uninstall_plan(app: &store::TrackedApp) -> UninstallPlan {
     }
     // Only what Pakyard put there itself (an app bundle, an AppImage, a download): never a
     // file a package manager owns.
+    // Where Pakyard installed it is known for sure. Otherwise, only an app it believes is
+    // installed, and only one named exactly like it: a near name ("android" for Android
+    // Studio) or the repository's name (often just "android" or "desktop") isn't enough to
+    // move something to the Trash.
     let path = app.installed_path.clone().filter(|p| std::path::Path::new(p).exists());
     #[cfg(target_os = "macos")]
     let path = path.or_else(|| {
-        launch::locate(&[app.name.as_str(), app.repo.name()])
-            .filter(|p| p.extension().is_some_and(|x| x == "app"))
+        app.installed_version.as_ref()?;
+        launch::locate(&[app.name.as_str()])
+            .filter(|p| p.extension().is_some_and(|x| x == "app") && launch::named_exactly(p, &[app.name.as_str()]))
             .map(|p| p.to_string_lossy().into_owned())
     });
     match path {
@@ -1479,6 +1484,9 @@ struct Have {
     app_id: Option<String>,
     /// Android: its package, to open it.
     package: Option<String>,
+    /// The app found on disk is named exactly like this one (not just close), so it's safe
+    /// to offer moving it to the Trash.
+    exact: bool,
 }
 
 /// What's installed among the Discover apps, by app key: through which source, and where.
@@ -1555,6 +1563,7 @@ async fn catalog_status(handle: AppHandle, state: St<'_>) -> Res<std::collection
         #[cfg(desktop)]
         if h.path.is_none() {
             h.path = found.get(&a.key).cloned();
+            h.exact = h.path.as_deref().is_some_and(|p| launch::named_exactly(std::path::Path::new(p), &[a.name.as_str(), a.id.as_str()]));
         }
         if h.via.is_some() || h.path.is_some() || h.app_id.is_some() {
             out.insert(a.key.clone(), h);
