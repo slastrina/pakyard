@@ -58,6 +58,36 @@ an app out of the Launcher (command-line tools, and Pakyard itself).
 
 ## Your own lists
 
-The same format works anywhere: put an `index.json` like [this one](index.json) (or a single
-list file) in a repository, a web server or a folder, and add it in Pakyard under
-Settings → Discover. A repository is found at `catalog/index.json` or `index.json`.
+The same format works anywhere: a repository, a web server or a folder. The smallest list is
+two files. `catalog/index.json` names the lists:
+
+```json
+{
+  "schema": 1,
+  "name": "My lists",
+  "description": "What I install on every new machine.",
+  "lists": [{ "id": "picks", "file": "lists/picks.json" }]
+}
+```
+
+and `catalog/lists/picks.json` holds the apps, in the same form as above:
+
+```json
+{
+  "schema": 1,
+  "id": "picks",
+  "name": "My picks",
+  "description": "Apps I'd recommend.",
+  "apps": [
+    { "id": "localsend", "name": "LocalSend", "description": "Send files to nearby devices.", "sources": { "brew": "localsend", "release": "localsend/localsend" } }
+  ]
+}
+```
+
+Add it in Pakyard from Discover → Add a list → A list to browse (or Settings → Discover) as
+`owner/repo`: Pakyard looks for `catalog/index.json`, then `index.json`. A link to an
+`index.json` or to a single list file works too, and so does a folder on your computer. Share
+the `owner/repo` and anyone can add the same list.
+
+A list to browse is different from an exported app list (Settings → Export): that's the apps
+you track, for importing on another device.

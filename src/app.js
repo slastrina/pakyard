@@ -2875,7 +2875,7 @@ async function addListChoice() {
     title: "Add a list",
     sub: "Browse a list of apps, or bring in apps to keep up to date.",
     body: `<div class="choices">
-      <button class="choice" data-pick="browse"><b>A list to browse</b><span>Apps to look through in Discover: a repository with <code>catalog/index.json</code>, a link to a list, or a folder.</span></button>
+      <button class="choice" data-pick="browse"><b>A list to browse</b><span>Apps to look through in Discover: a repository with <code>catalog/index.json</code>, a link to a list, or a folder. How to make your own, or add an app to the lists everyone sees, is in the next step.</span></button>
       <button class="choice" data-pick="import"><b>Apps to track</b><span>A Pakyard export, another Android app updater's export, or repository links, from a file or a link. It merges with the apps you already track.</span></button>
     </div>`,
     actions: [{ label: "Cancel", value: null, kind: "ghost" }],
@@ -2909,11 +2909,27 @@ async function importTracked() {
   }
 }
 
+const CATALOG_DOCS = "https://github.com/slastrina/pakyard/blob/main/catalog/README.md";
+
 async function addCatalog() {
   const v = await modal({
     title: "Add an app list",
     sub: "A GitHub repository with a <code>catalog/index.json</code> (owner/repo), an https:// link to an index.json or a single list, or a folder on this computer.",
-    body: `<div class="form-grid"><label>Where is it?<input class="field" id="cat-in" placeholder="someone/app-lists" spellcheck="false" autocomplete="off"></label><p class="meta" id="cat-msg"></p></div>`,
+    body: `<div class="form-grid"><label>Where is it?<input class="field" id="cat-in" placeholder="someone/app-lists" spellcheck="false" autocomplete="off"></label><p class="meta" id="cat-msg"></p></div>
+      <details class="howto"><summary>Make your own list</summary>
+        <ol>
+          <li>Make a repository (or a folder, or any web server) with an <code>index.json</code> naming your lists, and a JSON file for each list: an app's name, a line about it, and where to get it (<code>brew</code>, <code>winget</code>, <code>flatpak</code>, <code>release</code> for <code>owner/repo</code>, <code>play</code>…).</li>
+          <li>Copy the layout of Pakyard's own lists: <a href="#" data-href="${CATALOG_DOCS}#your-own-lists">how lists are written</a>.</li>
+          <li>Add it here as <code>owner/repo</code>: Pakyard looks for <code>catalog/index.json</code> or <code>index.json</code>. Anyone you share it with can do the same.</li>
+        </ol>
+      </details>
+      <details class="howto"><summary>Add an app to the lists everyone sees</summary>
+        <p>The lists in Discover live in Pakyard's repository on GitHub. Add an entry to the list it belongs in, check it with <code>python3 catalog/check.py --online</code>, and open a pull request. Once it's merged, everyone gets it within a day, without a new release.</p>
+        <p><a href="#" data-href="${CATALOG_DOCS}#suggest-an-app">How to suggest an app</a> · <a href="#" data-href="https://github.com/slastrina/pakyard/tree/main/catalog/lists">The lists</a> · <a href="#" data-href="https://github.com/slastrina/pakyard/issues/new?title=Suggest%20an%20app">Suggest one in an issue instead</a></p>
+      </details>`,
+    onOpen: (dlg) => {
+      for (const l of dlg.querySelectorAll("[data-href]")) l.onclick = (e) => { e.preventDefault(); invoke("open_url", { url: l.dataset.href }).catch((er) => toast(String(er), true)); };
+    },
     actions: [
       ...(isMobile() ? [] : [{ label: "Folder…", value: "folder", kind: "ghost" }]),
       { label: "Cancel", value: "cancel", kind: "ghost" },
