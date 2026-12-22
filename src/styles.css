@@ -555,3 +555,8 @@ button.link:hover { text-decoration: underline; }
 /* Discover: the source an app is installed from. */
 .route.mine { background: color-mix(in srgb, var(--good) 7%, transparent); }
 .route .tag + .btn { margin-left: 6px; }
+
+/* What didn't update, in the failures dialog. */
+.fail-item + .fail-item { margin-top: 14px; }
+.fail-item .name { font-weight: 600; margin-bottom: 6px; }
+.fail-log { margin: 0; padding: 8px 10px; border-radius: 8px; background: var(--wash, rgba(127,127,127,.12)); font-size: 12px; white-space: pre-wrap; word-break: break-word; max-height: 220px; overflow: auto; }

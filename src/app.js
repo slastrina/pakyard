@@ -275,7 +275,9 @@ function runTask({ manager, dir, action, pkg, source, title }) {
   t.scope = { manager, dir };
   t.rk = rk;
   if (action === "upgradeall" && FOLLOW[manager]) {
-    t.follow = { done: new Set(), failed: new Set(), current: null, total: cached(manager, dir, "outdated")?.data?.length || 0 };
+    t.follow = { done: new Set(), failed: new Set(), errors: new Map(), telling: null, current: null, total: 0, names: new Map() };
+    for (const p of cached(manager, dir, "outdated")?.data || []) t.follow.names.set(tail(p.id), p.name);
+    t.follow.total = t.follow.names.size;
   }
   const lane = `${manager}|${dir || ""}`;
   const before = lanes.get(lane);
@@ -291,6 +293,7 @@ function runTask({ manager, dir, action, pkg, source, title }) {
     renderActivity();
     rerender();
     let ok = true;
+    let broke = false; // the command failed, as opposed to finishing without a change
     try {
       // A warning means it finished but nothing changed (an exit code of 0 isn't proof).
       const warning = await invoke("pm_run", { task: id, manager, dir: dir || null, action, package: source ? null : pkg || null, source: source || null });
@@ -300,6 +303,7 @@ function runTask({ manager, dir, action, pkg, source, title }) {
       } else toast(`${title}: done`);
     } catch (e) {
       ok = false;
+      broke = true;
       toast(`${title}: ${e}`, true);
     }
     state.running.delete(rk);
@@ -312,6 +316,7 @@ function runTask({ manager, dir, action, pkg, source, title }) {
     invalidate(manager, dir);
     rerender();
     renderNav();
+    if (action === "upgradeall" && (broke || t.follow?.failed.size)) reportFailures(title, failuresOf(t), id);
     // Refresh the counts quietly.
     load(manager, dir, "outdated");
     return ok;
@@ -352,14 +357,22 @@ const FOLLOW = {
     if ((m = line.match(/^🍺\s+(\S+) was successfully upgraded/))) return ["done", m[1]];
     if ((m = line.match(/^🍺\s+\S*\/Cellar\/([^/]+)\//))) return ["done", m[1]];
     if ((m = line.match(/^Error: (?:Cask '([^']+)'|([^\s:]+):)/))) return ["fail", m[1] || m[2]];
+    if (/^Error:/.test(line)) return ["fail"];
     return null;
   },
 };
 
 function follow(t, raw) {
   const f = t.follow;
-  const read = f && FOLLOW[t.scope.manager]?.(raw.replace(/\x1b\[[0-9;]*m/g, "").trim());
-  if (!read) return false;
+  if (!f) return false;
+  const line = raw.replace(/\x1b\[[0-9;]*m/g, "").trimEnd();
+  const read = FOLLOW[t.scope.manager]?.(line.trim());
+  // An error's message can run over the next few lines: keep them with it.
+  if (!read) {
+    if (f.telling && line.trim() && f.errors.get(f.telling).length < 15) f.errors.get(f.telling).push(line);
+    return false;
+  }
+  f.telling = null;
   const [what, name] = read;
   const n = name ? tail(name) : f.current;
   if (what === "start") {
@@ -367,6 +380,11 @@ function follow(t, raw) {
     if (f.current && !f.failed.has(f.current)) f.done.add(f.current);
     f.current = n;
   } else if (n) {
+    if (what === "fail") {
+      if (!f.errors.has(n)) f.errors.set(n, []);
+      f.errors.get(n).push(line.trim());
+      f.telling = n;
+    }
     (what === "done" ? f.done : f.failed).add(n);
     if (what === "done") f.failed.delete(n);
     if (n === f.current) f.current = null;
@@ -386,10 +404,52 @@ const isQueued = (manager, dir, pkgId) => [...queued.values()].some((q) => q.rk 
 
 /// "Update all" for one manager: one command when it has one, otherwise each package in turn
 /// (pip), every one queued so the rest can be cancelled.
-function updateAll(m, dir, label) {
+async function updateAll(m, dir, label) {
   if (m.upgradeAll !== false) return runTask({ manager: m.id, dir, action: "upgradeall", title: `Updating everything (${label})` });
   const pkgs = cached(m.id, dir, "outdated")?.data || [];
-  return Promise.all(pkgs.map((pkg) => runTask({ manager: m.id, dir, action: "upgrade", pkg, title: `Updating ${pkg.name} (${label})` })));
+  const since = Date.now();
+  const results = await Promise.all(pkgs.map((pkg) => runTask({ manager: m.id, dir, action: "upgrade", pkg, title: `Updating ${pkg.name} (${label})` })));
+  // One dialog for everything that didn't update, rather than a toast each.
+  const failed = [...state.tasks.entries()]
+    .filter(([, t]) => t.scope?.manager === m.id && (t.scope.dir || "") === (dir || "") && t.started >= since && t.done && !t.ok && !t.cancelled)
+    .map(([id, t]) => ({ name: t.title.replace(/^Updating (.*) \(.*\)$/, "$1"), lines: errorLines(t.lines), id }));
+  if (failed.length) reportFailures(`Updating everything (${label})`, failed);
+  return results.every(Boolean);
+}
+
+/// The part of a log that says what went wrong: from the first error line on, or the end.
+function errorLines(lines) {
+  const clean = lines.map((l) => l.replace(/\x1b\[[0-9;]*m/g, "")).filter((l) => l.trim() && !l.startsWith("$ "));
+  const at = clean.findIndex((l) => /^\s*(error|fatal|failed)\b/i.test(l) || /^Error:|^ERROR/.test(l));
+  return (at >= 0 ? clean.slice(at, at + 12) : clean.slice(-8));
+}
+
+/// What failed in a whole-manager update: each package Homebrew named, or the log's error.
+function failuresOf(t) {
+  const f = t.follow;
+  if (f?.failed.size) {
+    return [...f.failed].map((n) => ({ name: f.names.get(n) || n, lines: f.errors.get(n) || [] }));
+  }
+  return [{ name: null, lines: errorLines(t.lines) }];
+}
+
+/// Tell the user, in a dialog, what didn't update and why, with a way to the full log.
+function reportFailures(title, items, taskId) {
+  const named = items.filter((i) => i.name);
+  const body = items
+    .map((i) => `<div class="fail-item">${i.name ? `<div class="name">${esc(i.name)}</div>` : ""}${i.lines.length ? `<pre class="fail-log">${esc(i.lines.join("\n"))}</pre>` : '<p class="meta">No error message: see the full output.</p>'}</div>`)
+    .join("");
+  modal({
+    title: named.length ? `${named.length} didn't update` : "The update failed",
+    sub: esc(title.replace(/^Updating everything \((.*)\)$/, "$1")) + (named.length ? ". Everything else went through." : ""),
+    body,
+    actions: [{ label: "Show full output", value: "log", kind: "ghost" }, { label: "OK", value: true, kind: "primary" }],
+  }).then((v) => {
+    if (v !== "log") return;
+    openActivity(true);
+    const pre = taskId ? document.getElementById(`log-${taskId}`) : null;
+    pre?.scrollIntoView({ block: "nearest" });
+  });
 }
 
 function openActivity(open) {
