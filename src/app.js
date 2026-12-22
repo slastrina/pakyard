@@ -1802,7 +1802,7 @@ function renderSettings(soft) {
         .join("")}</select></div>
     </fieldset>
     <fieldset><legend>Your list</legend>
-      <div class="set"><div>Import<p>A Pakyard export, any JSON list of apps with a <code>url</code>, or repository links one per line.</p></div>
+      <div class="set"><div>Import<p>A Pakyard export, another Android app updater's export, any JSON list of apps with a <code>url</code>, or repository links one per line. It merges with what's here: new apps are added, ones you already track are filled in, nothing is removed. Exports are always Pakyard's own format.</p></div>
         <div class="toolbar" style="margin:0"><button class="btn" id="s-import">From a file…</button><button class="btn ghost" id="s-paste">Paste links…</button></div></div>
       <div class="set"><div>Export<p>Your tracked apps and projects, without tokens.</p></div>
         <div><button class="btn" id="s-export">Export…</button></div></div>
@@ -2182,7 +2182,7 @@ async function importFile() {
 async function importList() {
   const text = await modal({
     title: "Import apps",
-    sub: "Paste repository links (one per line) or an exported JSON list.",
+    sub: "Paste repository links (one per line) or an exported JSON list. It merges with what you already track.",
     body: `<textarea class="field" id="imp" rows="10" style="width:100%" placeholder="https://github.com/owner/app"></textarea>`,
     actions: [{ label: "Cancel", value: null, kind: "ghost" }, { label: "Import", kind: "primary", value: (d) => $("#imp", d).value }],
   });
@@ -2195,7 +2195,24 @@ async function importList() {
 }
 
 async function afterImport(r) {
-  toast(`Added ${r.added} app${r.added === 1 ? "" : "s"}${r.skipped ? `, skipped ${r.skipped}` : ""}`);
+  const n = (k, one, many = one + "s") => `${k} ${k === 1 ? one : many}`;
+  const parts = [
+    r.added ? `added ${n(r.added, "app")}` : "",
+    r.merged ? `filled in ${r.merged} you already track` : "",
+    r.unchanged ? `${r.unchanged} already here` : "",
+    r.workspaces ? n(r.workspaces, "project") : "",
+  ].filter(Boolean);
+  const said = parts.length ? parts.join(", ") : "Nothing new to import";
+  toast(said.charAt(0).toUpperCase() + said.slice(1));
+  // Links Pakyard can't follow (a store page rather than a repository): say which.
+  if (r.unsupported?.length) {
+    modal({
+      title: `${n(r.unsupported.length, "app")} not imported`,
+      sub: "Their links aren't a source Pakyard reads: GitHub, GitLab, Codeberg and other Forgejo or Gitea hosts. Find each one's repository and add it with its link.",
+      body: `<ul class="plain-list">${r.unsupported.map((x) => `<li>${esc(x)}</li>`).join("")}</ul>`,
+      actions: [{ label: "OK", value: true, kind: "primary" }],
+    });
+  }
   adoptSnapshot(await invoke("snapshot"));
   renderNav();
   render();

@@ -189,7 +189,11 @@ Pakyard tells you and lets you pick a different name, like `please`.
   (Homebrew's Ruby over macOS's own, say). Every command in the activity log names the
   program it ran, and `pls` uses the copy you picked. `pls managers` shows it all.
 - **Background checks** and notifications when a tracked app has a new release.
-- **Import and export** your list (JSON, or one repository link per line).
+- **Import and export** your list. Import reads a Pakyard export, another Android app
+  updater's export (its pre-release and APK filter settings come along), any JSON list of
+  `url`s, or one repository link per line. Importing over your list merges: new apps are
+  added, ones you already track are filled in, nothing is removed or overwritten. Exports are
+  always Pakyard's own format.
 - **Sources**: each manager's page has a tab for its Homebrew taps, APT repositories and
   PPAs, dnf repos and Copr projects, Flatpak remotes, Scoop buckets, winget and Chocolatey
   sources, npm registries, pip indexes and RubyGems sources: add and remove them there.

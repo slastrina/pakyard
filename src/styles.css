@@ -560,3 +560,7 @@ button.link:hover { text-decoration: underline; }
 .fail-item + .fail-item { margin-top: 14px; }
 .fail-item .name { font-weight: 600; margin-bottom: 6px; }
 .fail-log { margin: 0; padding: 8px 10px; border-radius: 8px; background: var(--wash, rgba(127,127,127,.12)); font-size: 12px; white-space: pre-wrap; word-break: break-word; max-height: 220px; overflow: auto; }
+
+/* A short list of names in a dialog (apps an import couldn't add). */
+.plain-list { margin: 0; padding-left: 18px; max-height: 260px; overflow: auto; }
+.plain-list li { margin: 3px 0; }

@@ -16,6 +16,7 @@ mod cli;
 #[cfg(desktop)]
 mod desktop;
 mod exec;
+mod import;
 mod install;
 #[cfg(desktop)]
 mod launch;
@@ -1020,69 +1021,72 @@ async fn export_data(state: St<'_>) -> Res<String> {
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
 struct ImportResult {
+    /// New apps tracked.
     added: usize,
-    skipped: usize,
+    /// Apps already tracked that the file filled in (an installed version, settings).
+    merged: usize,
+    /// Apps already tracked, with nothing new in the file.
+    unchanged: usize,
+    /// Entries whose link isn't a source Pakyard reads (a store page, say), by name.
+    unsupported: Vec<String>,
+    /// Projects added or extended.
+    workspaces: usize,
 }
 
-/// Accepts a Pakyard export, any JSON holding app entries with a `url`, or plain text with
-/// one repository link per line.
+/// Accepts a Pakyard export, another Android updater's export, any JSON list of apps with a
+/// `url`, or plain text with one repository link per line. Merges over what's tracked: new
+/// apps are added, known ones are filled in, nothing is removed or overwritten.
 #[tauri::command]
 async fn import_data(handle: AppHandle, state: St<'_>, text: String) -> Res<ImportResult> {
-    let mut entries: Vec<(String, Option<String>, Option<String>, AppOptions)> = vec![];
-    match serde_json::from_str::<serde_json::Value>(&text) {
-        Ok(v) => {
-            let list = v.get("apps").and_then(|a| a.as_array()).cloned().or_else(|| v.as_array().cloned()).unwrap_or_default();
-            for item in list {
-                if let Ok(app) = serde_json::from_value::<TrackedApp>(item.clone()) {
-                    entries.push((app.repo.web_url(), Some(app.name), app.installed_version, app.options));
-                } else if let Some(url) = item.get("url").and_then(|u| u.as_str()).or(item.as_str()) {
-                    let name = item.get("name").and_then(|n| n.as_str()).map(String::from);
-                    let installed = item.get("installedVersion").and_then(|n| n.as_str()).map(String::from);
-                    entries.push((url.to_string(), name, installed, AppOptions::default()));
-                }
-            }
-        }
-        Err(_) => {
-            for line in text.lines().map(str::trim).filter(|l| !l.is_empty() && !l.starts_with('#')) {
-                entries.push((line.to_string(), None, None, AppOptions::default()));
-            }
-        }
-    }
-    let (mut added, mut skipped) = (0, 0);
+    let parsed = import::parse(&text);
+    let mut r = ImportResult { added: 0, merged: 0, unchanged: 0, unsupported: vec![], workspaces: 0 };
     let mut new_ids = vec![];
+    let mut touched = std::collections::HashMap::<String, bool>::new();
     {
         let mut s = state.store.lock().await;
-        for (url, name, installed, options) in entries {
-            let Ok(repo) = sources::parse(&url) else {
-                skipped += 1;
+        for inc in parsed.apps {
+            let Ok(repo) = sources::parse(&inc.url) else {
+                r.unsupported.push(inc.name.clone().unwrap_or(inc.url.clone()));
                 continue;
             };
-            if s.data.apps.iter().any(|a| a.repo == repo) {
-                skipped += 1;
+            if let Some(app) = s.data.apps.iter_mut().find(|a| a.repo == repo) {
+                // Listed twice, or already tracked: fold it in. Only apps that were here
+                // before count as merged or unchanged.
+                let changed = import::merge_into(app, inc);
+                if !new_ids.contains(&app.id) {
+                    *touched.entry(app.id.clone()).or_insert(false) |= changed;
+                }
                 continue;
             }
             let id = store::new_id();
             new_ids.push(id.clone());
             s.data.apps.push(TrackedApp {
                 id,
-                name: name.unwrap_or_else(|| repo.name().to_string()),
+                name: inc.name.unwrap_or_else(|| repo.name().to_string()),
                 repo,
-                installed_version: installed,
+                installed_version: inc.installed,
                 latest: None,
-                options,
+                options: inc.options,
                 last_checked: None,
                 last_error: None,
                 installed_path: None,
                 added_at: store::now(),
             });
-            added += 1;
+            r.added += 1;
+        }
+        for w in parsed.workspaces {
+            if import::merge_workspace(&mut s.data.workspaces, w) {
+                r.workspaces += 1;
+            }
         }
         s.save().map_err(err)?;
     }
+    r.merged = touched.values().filter(|c| **c).count();
+    r.unchanged = touched.len() - r.merged;
     if !new_ids.is_empty() {
         let _ = check_apps(&handle, &state, Some(new_ids)).await;
     }
-    Ok(ImportResult { added, skipped })
+    Ok(r)
 }
 
 /// Settings → Test: does this token work, and how much rate limit is left?
