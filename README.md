@@ -180,6 +180,10 @@ Pakyard tells you and lets you pick a different name, like `please`.
 - **Gems your Ruby can run**: RubyGems offers the newest release even when it needs a newer
   Ruby (macOS's own is 2.6). Pakyard checks each gem's Ruby requirement on rubygems.org and
   offers the newest version that runs on the Ruby in use, then installs exactly that one.
+- **Select several at once**: Select above any list (apps from releases, a package
+  manager's installed packages, updates or search results, the Updates page) ticks rows
+  and offers what fits them all: install or update, uninstall or remove, stop tracking,
+  mark as updated, or switch track-only on or off.
 - **Checks that it worked**: an exit code of 0 isn't proof, so after an install or update
   Pakyard looks again. If nothing changed, the task is marked "no change" with the output
   kept, not "done". Cargo updates repeat the features a crate was first installed with, and

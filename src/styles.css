@@ -571,3 +571,15 @@ button.link:hover { text-decoration: underline; }
 .choice:hover, .choice:focus-visible { border-color: var(--accent); background: var(--accent-wash); outline: none; }
 .choice b { display: block; margin-bottom: 3px; }
 .choice span { color: var(--muted); font-size: 13px; }
+
+/* Picking several rows: a checkbox at each row's start, and a bar of what to do to them. */
+.grow { flex: 1; }
+.sel-tools { justify-content: flex-end; margin-bottom: 8px; }
+.row.picking { position: relative; padding-left: 46px; }
+.row .sel { position: absolute; left: 0; top: 0; bottom: 0; width: 42px; display: flex; align-items: center; justify-content: center; cursor: pointer; }
+.row .sel input { width: 17px; height: 17px; accent-color: var(--accent); cursor: pointer; }
+.sel-bar {
+  position: sticky; bottom: 0; z-index: 3; margin-top: 14px; display: flex; flex-wrap: wrap; gap: 8px; align-items: center;
+  padding: 10px 14px; border: 1px solid var(--line); border-radius: var(--radius); background: var(--panel);
+  box-shadow: 0 6px 24px rgba(0, 0, 0, 0.18);
+}

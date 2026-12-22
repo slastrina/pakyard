@@ -699,6 +699,176 @@ function header(title, subtitle, actions = []) {
 const ICON_REFRESH = '<svg viewBox="0 0 20 20"><path d="M16 10a6 6 0 1 1-1.8-4.3M16 4v3.5h-3.5" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"/></svg>';
 const ICON_UP = '<svg viewBox="0 0 20 20"><path d="M10 15V5m0 0-4 4m4-4 4 4" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"/></svg>';
 
+// ── Selecting several rows ──────────────────────────────────────────────────────────
+// Any list of apps or packages can switch to picking: a checkbox on each row, and a bar of
+// what can be done to all of them at once. Keys are "app:<id>" or "<manager>|<dir>|<id>",
+// so a page mixing managers (Updates) works too.
+const selItems = new Map(); // key → { type: "app", a } | { type: "pkg", manager, dir, p, mode, installed }
+const viewScope = () => [state.view.kind, state.view.id || "", state.view.ws || "", state.view.tab || ""].join("|");
+const selecting = () => state.sel?.scope === viewScope();
+
+/// The checkbox at the start of a row (only while picking); also registers what the row is.
+function selBox(key, item) {
+  selItems.set(key, item);
+  if (!selecting()) return "";
+  return `<label class="sel" title="Select"><input type="checkbox" data-sel="${esc(key)}" ${state.sel.keys.has(key) ? "checked" : ""}></label>`;
+}
+
+/// "Select" above a list, or while picking: how many, all, none, done.
+function selToolbar() {
+  if (!selecting()) return `<button class="btn small ghost" data-sel-start>Select</button>`;
+  const n = [...state.sel.keys].filter((k) => selItems.has(k)).length;
+  return `<span class="meta">${n} selected</span><button class="btn small ghost" data-sel-all>All</button><button class="btn small ghost" data-sel-none>None</button><button class="btn small" data-sel-start>Done</button>`;
+}
+
+function chosen() {
+  return selecting() ? [...state.sel.keys].map((k) => selItems.get(k)).filter(Boolean) : [];
+}
+
+/// What can be done to the selected rows, each with how many it applies to.
+function bulkActions(items) {
+  const store = state.snap.edition === "store";
+  const apps = items.filter((i) => i.type === "app").map((i) => i.a);
+  const pkgs = items.filter((i) => i.type === "pkg");
+  const can = {
+    install: [
+      ...apps.filter((a) => !store && !a.options.trackOnly && a.candidates.length && (!a.installedVersion || a.updateAvailable)),
+      ...pkgs.filter((i) => i.mode === "search" ? !i.installed : i.mode === "updates" || (i.p.latest && newer(i.p.latest, i.p.version))),
+    ],
+    mark: apps.filter((a) => a.options.trackOnly && a.latest && (!a.installedVersion || a.updateAvailable)),
+    remove: [...apps.filter((a) => a.installedVersion && !a.options.trackOnly && !store), ...pkgs.filter((i) => i.mode !== "search" && !mgrMeta(i.manager)?.system)],
+    untrack: apps,
+    trackOnly: apps.filter((a) => !a.options.trackOnly),
+    trackInstall: apps.filter((a) => a.options.trackOnly),
+  };
+  const anyUpdate = can.install.some((x) => (x.type === "pkg" ? x.mode !== "search" : !!x.installedVersion));
+  const anyNew = can.install.some((x) => (x.type === "pkg" ? x.mode === "search" : !x.installedVersion));
+  return [
+    ["install", anyUpdate && anyNew ? "Install or update" : anyNew ? "Install" : "Update", "primary"],
+    ["mark", "Mark as updated", ""],
+    ["remove", apps.length && !pkgs.length ? "Uninstall" : "Remove", "danger"],
+    ["untrack", "Stop tracking", "danger"],
+    ["trackOnly", "Track only", "ghost"],
+    ["trackInstall", "Let Pakyard install", "ghost"],
+  ]
+    .filter(([k]) => can[k].length)
+    .map(([k, label, kind]) => ({ k, label: `${label} (${can[k].length})`, kind, items: can[k] }));
+}
+
+/// The bar along the bottom while picking.
+function selBar() {
+  if (!selecting()) return "";
+  const items = chosen();
+  const acts = bulkActions(items);
+  return `<div class="sel-bar"><span><b>${items.length}</b> selected</span><span class="grow"></span>${
+    items.length ? acts.map((a) => `<button class="btn small ${a.kind}" data-bulk="${a.k}">${esc(a.label)}</button>`).join("") || '<span class="meta">Nothing to do to all of these</span>' : '<span class="meta">Tick the ones you want</span>'
+  }</div>`;
+}
+
+const plural = (n, one, many = one + "s") => `${n} ${n === 1 ? one : many}`;
+const nameOf = (x) => (x.type === "pkg" ? x.p.name : x.name);
+const namesList = (xs) => `<ul class="plain-list">${xs.slice(0, 30).map((x) => `<li>${esc(nameOf(x))}</li>`).join("")}${xs.length > 30 ? `<li>and ${xs.length - 30} more</li>` : ""}</ul>`;
+
+/// "Are you sure?" with the names it applies to listed underneath.
+const confirmList = (title, sub, xs, label) =>
+  modal({ title, sub, body: namesList(xs), actions: [{ label: "Cancel", value: "cancel", kind: "ghost" }, { label, value: true, kind: "primary" }] }).then((v) => v === true);
+
+async function runBulk(k) {
+  const act = bulkActions(chosen()).find((a) => a.k === k);
+  if (!act) return;
+  const xs = act.items;
+  const apps = xs.filter((x) => !x.type);
+  const pkgs = xs.filter((x) => x.type === "pkg");
+  const done = () => { state.sel = null; renderNav(); rerender(); };
+  if (k === "install") {
+    done();
+    // Packages queue up per manager (and can be cancelled from the activity drawer); apps
+    // from releases download one after another.
+    for (const i of pkgs) {
+      const m = mgrMeta(i.manager);
+      const how = i.mode === "search" ? "install" : "upgrade";
+      runTask({ manager: i.manager, dir: i.dir, action: how, pkg: i.p, title: `${how === "install" ? "Installing" : "Updating"} ${i.p.name} (${m?.name || i.manager})` });
+    }
+    for (const a of apps) await installApp(a.id);
+  } else if (k === "mark") {
+    for (const a of apps) await markUpdated(a.id);
+    done();
+  } else if (k === "remove") {
+    // Apps from releases go the way this system removes them; ones Pakyard can't remove
+    // itself (Windows Settings, or no known location) are left out and named.
+    const plans = await Promise.all(apps.map((a) => invoke("app_uninstall", { id: a.id, confirm: false }).catch(() => ({ how: "none" }))));
+    const ok = apps.filter((_, i) => ["trash", "android"].includes(plans[i].how));
+    const left = apps.filter((_, i) => !["trash", "android"].includes(plans[i].how));
+    const all = [...ok, ...pkgs];
+    if (!all.length) return toast("Pakyard can't uninstall these itself: remove them the usual way", true);
+    const how = [
+      ok.some((a) => plans[apps.indexOf(a)].how === "trash") ? "Apps go to the Trash, where you can put them back." : "",
+      ok.some((a) => plans[apps.indexOf(a)].how === "android") ? "Android asks you to confirm each one." : "",
+      pkgs.length ? "Packages are removed one at a time by their package manager." : "",
+      left.length ? `Left out, as Pakyard can't remove them itself: ${left.map((a) => esc(a.name)).join(", ")}.` : "",
+    ].filter(Boolean).join(" ");
+    const verb = pkgs.length ? "Remove" : "Uninstall";
+    const what = !pkgs.length ? plural(all.length, "app") : !ok.length ? plural(all.length, "package") : plural(all.length, "item");
+    if (!(await confirmList(`${verb} ${what}?`, how, all, `${verb} ${all.length}`))) return;
+    done();
+    for (const i of pkgs) {
+      const m = mgrMeta(i.manager);
+      runTask({ manager: i.manager, dir: i.dir, action: "uninstall", pkg: i.p, title: `Removing ${i.p.name} (${m?.name || i.manager})` });
+    }
+    for (const a of ok) {
+      try {
+        const r = await invoke("app_uninstall", { id: a.id, confirm: true });
+        if (r.how === "trash") state.snap.apps = state.snap.apps.filter((x) => x.id !== a.id);
+      } catch (e) {
+        toast(`${a.name}: ${e}`, true);
+      }
+    }
+    if (ok.length) toast(`Removed ${plural(ok.length, "app")}`);
+    renderNav();
+    rerender();
+    refreshHave?.();
+  } else if (k === "untrack") {
+    if (!(await confirmList(`Stop tracking ${plural(apps.length, "app")}?`, "They stay installed; Pakyard just stops watching them.", apps, "Stop tracking"))) return;
+    for (const a of apps) {
+      try {
+        await invoke("app_remove", { id: a.id });
+        state.snap.apps = state.snap.apps.filter((x) => x.id !== a.id);
+      } catch (e) {
+        toast(`${a.name}: ${e}`, true);
+      }
+    }
+    done();
+  } else if (k === "trackOnly" || k === "trackInstall") {
+    for (const a of apps) {
+      try {
+        replaceApp(await invoke("app_edit", { edit: { id: a.id, options: { ...a.options, trackOnly: k === "trackOnly" } } }));
+      } catch (e) {
+        toast(`${a.name}: ${e}`, true);
+      }
+    }
+    toast(`${plural(apps.length, "app")} ${k === "trackOnly" ? "set to track only" : "Pakyard can install again"}`);
+    done();
+  }
+}
+
+// One set of handlers for every page's checkboxes and bars.
+document.addEventListener("click", (e) => {
+  const t = e.target.closest("[data-sel-start],[data-sel-all],[data-sel-none],[data-bulk]");
+  if (!t) return;
+  if (t.matches("[data-sel-start]")) state.sel = selecting() ? null : { scope: viewScope(), keys: new Set() };
+  else if (t.matches("[data-sel-all]")) state.sel.keys = new Set(selItems.keys());
+  else if (t.matches("[data-sel-none]")) state.sel.keys.clear();
+  else return void runBulk(t.dataset.bulk);
+  rerender();
+});
+document.addEventListener("change", (e) => {
+  const t = e.target;
+  if (!t.matches?.("[data-sel]") || !state.sel) return;
+  if (t.checked) state.sel.keys.add(t.dataset.sel);
+  else state.sel.keys.delete(t.dataset.sel);
+  rerender();
+});
+
 // ── Rendering ───────────────────────────────────────────────────────────────────────
 let renderQueued = false;
 function rerender() {
@@ -723,6 +893,8 @@ function render(soft = false) {
     }
   }
   const v = state.view;
+  selItems.clear();
+  if (state.sel && state.sel.scope !== viewScope()) state.sel = null;
   if (v.kind === "updates") renderUpdates();
   else if (v.kind === "apps") renderApps();
   else if (v.kind === "manager") renderManager();
@@ -771,7 +943,8 @@ function pkgRow(p, { manager, dir, mode, installedIds }) {
     if (up) actions += `<button class="btn small primary" data-act="upgrade" data-pkg='${data}'>Update</button>`;
     if (mode !== "updates" && !mgrMeta(manager)?.system) actions += `<button class="btn small ghost danger" data-act="uninstall" data-pkg='${data}'>Remove</button>`;
   }
-  return `<div class="row" data-manager="${esc(manager)}" data-dir="${esc(dir || "")}">
+  const box = selBox(`${manager}|${dir || ""}|${p.id}`, { type: "pkg", manager, dir, p, mode, installed: !!installedIds?.has(p.id) });
+  return `<div class="row${box ? " picking" : ""}" data-manager="${esc(manager)}" data-dir="${esc(dir || "")}">${box}
     <div class="pkg-open" data-details='${data}' title="Details and what's changed"><div class="name">${esc(p.name)}${kindTag}</div>${meta ? `<div class="meta">${esc(meta)}</div>` : ""}</div>
     <span class="pkg-open" data-details='${data}' title="What's changed">${verCell(p.version, p.latest, mode !== "search")}</span>
     <div class="actions">${actions}</div>
@@ -915,6 +1088,7 @@ function renderUpdates() {
     }</p>${state.snap.apps.length ? "" : `<button class="btn primary" id="go-apps">Add an app</button>`}
     <p class="iokig-line">Pakyard is free, from <a href="#" data-href="https://iokig.com">iokig</a>. <a href="#" data-href="https://ko-fi.com/slastrina">Buy us a coffee</a> if it helps.</p></div>`;
   }
+  if (selItems.size) html = `<div class="toolbar sel-tools">${selToolbar()}</div>` + html + selBar();
   const pending = scopes
     .map((sc) => ({ ...sc, pkgs: cached(sc.m.id, sc.dir, "outdated")?.data || [] }))
     .filter((sc) => sc.pkgs.length);
@@ -1027,7 +1201,8 @@ function appRow(a) {
     const label = store ? "Download" : !a.installedVersion ? "Install" : a.updateAvailable ? "Update" : "Reinstall";
     action = `<button class="btn small ${label === "Reinstall" ? "ghost" : "primary"}" data-app-install="${esc(a.id)}">${label}</button>`;
   } else action = "";
-  return `<div class="row app-row" data-app="${esc(a.id)}">
+  const box = selBox(`app:${a.id}`, { type: "app", a });
+  return `<div class="row app-row${box ? " picking" : ""}" data-app="${esc(a.id)}">${box}
     ${avatar(a)}
     <div style="min-width:0"><div class="name">${esc(a.name)}${a.latest?.prerelease ? '<span class="tag">pre-release</span>' : ""}</div><div class="meta">${status}</div></div>
     ${verCell(a.installedVersion, latest, !!a.installedVersion && a.updateAvailable)}
@@ -1161,7 +1336,8 @@ function renderApps() {
       )}, installs it, and tells you when there's a new version.</p>
       <button class="btn" id="import-btn">Import a list…</button></div>`;
   } else if (apps.length) {
-    html += `<div class="list">${apps.map(appRow).join("")}</div>`;
+    const rows = apps.map(appRow).join("");
+    html += `<div class="toolbar sel-tools">${selToolbar()}</div><div class="list">${rows}</div>${selBar()}`;
   }
   const c = $("#content");
   const typed = $("#add-url")?.value || "";
@@ -1413,14 +1589,17 @@ function renderManager() {
     if (!showDeps) rows = rows.filter((p) => p.kind !== "dependency");
     if (f) rows = rows.filter((p) => `${p.id} ${p.name} ${p.description || ""}`.toLowerCase().includes(f));
     const shown = rows.slice(0, 400);
+    const list = listBlock(installed, shown.map((p) => pkgRow(p, { manager: m.id, dir, mode: "installed" })), f ? "Nothing matches that filter." : "Nothing installed yet.");
     html += `<div class="toolbar"><input class="field" id="filter" placeholder="Filter ${installed?.data?.length || ""} packages" value="${esc(state.filter)}" autocomplete="off" spellcheck="false">
-      ${deps ? `<label class="check"><input type="checkbox" id="show-deps" ${showDeps ? "checked" : ""}> Show ${deps} dependencies</label>` : ""}</div>`;
-    html += listBlock(installed, shown.map((p) => pkgRow(p, { manager: m.id, dir, mode: "installed" })), f ? "Nothing matches that filter." : "Nothing installed yet.");
+      ${deps ? `<label class="check"><input type="checkbox" id="show-deps" ${showDeps ? "checked" : ""}> Show ${deps} dependencies</label>` : ""}${shown.length ? `<span class="grow"></span>${selToolbar()}` : ""}</div>`;
+    html += list + selBar();
     if (rows.length > shown.length) html += `<p class="meta" style="margin-top:10px">Showing the first ${shown.length} of ${rows.length}: filter to find the rest.</p>`;
   } else if (v.tab === "sources") {
     html += sourcesTab(m, dir);
   } else if (v.tab === "updates") {
-    html += listBlock(outdated, (outdated?.data || []).map((p) => pkgRow(p, { manager: m.id, dir, mode: "updates" })), "Everything here is on its newest version.");
+    const list = listBlock(outdated, (outdated?.data || []).map((p) => pkgRow(p, { manager: m.id, dir, mode: "updates" })), "Everything here is on its newest version.");
+    if (outdated?.data?.length) html += `<div class="toolbar sel-tools">${selToolbar()}</div>`;
+    html += list + selBar();
   } else {
     const q = state.search.trim();
     const res = q ? cached(m.id, dir, "search", q) : null;
@@ -1428,7 +1607,11 @@ function renderManager() {
     html += `<form class="toolbar" id="search-form"><input class="field" id="search" placeholder="Search ${esc(m.name)}${
       ["pip", "pipx", "poetry", "uv"].includes(m.id) ? " (exact PyPI name)" : ""
     }" value="${esc(state.search)}" autocomplete="off" spellcheck="false"><button class="btn primary">Search</button></form>`;
-    if (q && res) html += listBlock(res, res.data.map((p) => pkgRow(p, { manager: m.id, dir, mode: "search", installedIds })), `No results for “${q}”.`);
+    if (q && res) {
+      const list = listBlock(res, res.data.map((p) => pkgRow(p, { manager: m.id, dir, mode: "search", installedIds })), `No results for “${q}”.`);
+      if (res.data?.length) html += `<div class="toolbar sel-tools">${selToolbar()}</div>`;
+      html += list + selBar();
+    }
   }
   const c = $("#content");
   c.innerHTML = html;
