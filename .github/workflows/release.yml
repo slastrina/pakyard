@@ -43,7 +43,7 @@ jobs:
             args: --bundles deb,rpm,appimage
             rust-targets: ''
     runs-on: ${{ matrix.os }}
-    steps:
+    steps: &desktop-steps
       - uses: actions/checkout@v4
       - uses: actions/setup-node@v4
         with:
@@ -145,6 +145,44 @@ jobs:
             src-tauri/target/**/release/bundle/appimage/*.AppImage
           if-no-files-found: warn
 
+  # GitHub's Apple silicon Macs sometimes have no capacity: the job waits, then is cancelled
+  # without running a step. When the release still has no Mac download after the builds
+  # above, build it again on an Intel Mac. It's the same universal app (Apple silicon and
+  # Intel); only the machine building it differs.
+  mac-check:
+    name: Mac download there?
+    needs: desktop
+    if: always() && github.ref_type == 'tag'
+    runs-on: ubuntu-latest
+    outputs:
+      missing: ${{ steps.look.outputs.missing }}
+    steps:
+      - id: look
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          names=$(gh release view "$GITHUB_REF_NAME" -R "$GITHUB_REPOSITORY" --json assets -q '.assets[].name' 2>/dev/null || true)
+          if grep -q '_universal\.dmg$' <<<"$names" && grep -q '^Pakyard_universal\.app\.tar\.gz$' <<<"$names"; then
+            echo "missing=false" >> "$GITHUB_OUTPUT"
+          else
+            echo "::warning::No Mac download in the release yet: building it on an Intel Mac instead."
+            echo "missing=true" >> "$GITHUB_OUTPUT"
+          fi
+
+  mac-intel:
+    name: Build (${{ matrix.name }})
+    needs: mac-check
+    if: always() && needs.mac-check.outputs.missing == 'true'
+    strategy:
+      matrix:
+        include:
+          - name: macOS universal, on Intel
+            os: macos-15-intel
+            args: --target universal-apple-darwin
+            rust-targets: aarch64-apple-darwin,x86_64-apple-darwin
+    runs-on: ${{ matrix.os }}
+    steps: *desktop-steps
+
   android:
     name: Build (Android)
     runs-on: ubuntu-latest
@@ -217,8 +255,10 @@ jobs:
   # from this release, and its notes. Every platform must be there, or the job fails.
   updater:
     name: Updater manifest
-    needs: desktop
-    if: github.ref_type == 'tag'
+    needs: [desktop, mac-intel]
+    # The Mac build may have come from the Intel fallback, so a failed desktop job alone
+    # doesn't stop this: the signature check below fails if anything is still missing.
+    if: always() && !cancelled() && github.ref_type == 'tag' && needs.mac-intel.result != 'failure'
     env:
       HAS_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY != '' }}
     runs-on: ubuntu-latest
