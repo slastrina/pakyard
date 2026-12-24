@@ -129,7 +129,9 @@ jobs:
             **Linux:** the `.AppImage` (`chmod +x` first), the `.deb` (Debian, Ubuntu) or the `.rpm` (Fedora, openSUSE).
             **Android 8+:** install the `.apk` (allow installs from your browser or file manager when asked).
           releaseDraft: false
-          prerelease: false
+          # Until every build is in, so a half-built release is never "latest": the Publish
+          # job turns this off.
+          prerelease: true
 
       - name: Upload installers as artifacts
         if: github.ref_type != 'tag'
@@ -258,7 +260,7 @@ jobs:
     needs: [desktop, mac-intel]
     # The Mac build may have come from the Intel fallback, so a failed desktop job alone
     # doesn't stop this: the signature check below fails if anything is still missing.
-    if: always() && !cancelled() && github.ref_type == 'tag' && needs.mac-intel.result != 'failure'
+    if: always() && !cancelled() && github.ref_type == 'tag' && needs.mac-intel.result != 'failure' && needs.mac-intel.result != 'cancelled'
     env:
       HAS_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY != '' }}
     runs-on: ubuntu-latest
@@ -298,6 +300,19 @@ jobs:
           json.dump({"version": v, "notes": notes, "pub_date": rel["publishedAt"], "platforms": platforms}, open("latest.json", "w"), indent=2)
           PY
           gh release upload "$TAG" latest.json -R "$GITHUB_REPOSITORY" --clobber
+
+  # Everything's there: add the downloads whose names never change (iokig.com links to those)
+  # and make this the latest release.
+  publish:
+    name: Publish as latest
+    needs: [updater, android]
+    if: always() && !cancelled() && needs.updater.result == 'success' && needs.android.result == 'success'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: scripts/publish-latest.sh "$GITHUB_REF_NAME"
 
 # The Homebrew cask (slastrina/homebrew-tap, Casks/pakyard.rb) updates itself: the tap's
 # "Sync Homebrew casks" workflow picks up each release's universal DMG.
