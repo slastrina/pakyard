@@ -1,0 +1,12 @@
+<?xml version="1.0" encoding="utf-8"?>
+<appwidget-provider xmlns:android="http://schemas.android.com/apk/res/android"
+    android:minWidth="40dp" android:minHeight="40dp"
+    android:minResizeWidth="40dp" android:minResizeHeight="40dp"
+    android:targetCellWidth="1" android:targetCellHeight="1"
+    android:resizeMode="horizontal"
+    android:updatePeriodMillis="0"
+    android:initialLayout="@layout/pakyard_widget"
+    android:previewLayout="@layout/pakyard_widget"
+    android:previewImage="@drawable/pakyard_widget_crate"
+    android:description="@string/pakyard_widget_about"
+    android:widgetCategory="home_screen" />

@@ -14,6 +14,11 @@ pub static UPDATE_COUNT: std::sync::atomic::AtomicUsize = std::sync::atomic::Ato
 
 pub fn show_main<R: Runtime>(app: &AppHandle<R>) {
     if let Some(w) = app.get_webview_window("main") {
+        if !w.is_visible().unwrap_or(true) {
+            if let Some(s) = app.try_state::<std::sync::Arc<crate::AppState>>() {
+                s.opened.notify_one();
+            }
+        }
         let _ = w.unminimize();
         let _ = w.show();
         let _ = w.set_focus();

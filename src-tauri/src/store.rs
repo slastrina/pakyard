@@ -60,6 +60,8 @@ pub struct Settings {
     pub host_tokens: std::collections::BTreeMap<String, String>,
     /// Hours between background update checks; 0 turns them off.
     pub check_every_hours: u32,
+    /// Also check when Pakyard is opened, on top of the schedule.
+    pub check_on_open: bool,
     pub notify: bool,
     /// Background checks include package managers and system updates, not just apps.
     pub check_managers: bool,
@@ -132,6 +134,7 @@ impl Default for Settings {
             gitlab_token: None,
             host_tokens: Default::default(),
             check_every_hours: 6,
+            check_on_open: true,
             notify: true,
             check_managers: true,
             background_android: true,
@@ -165,6 +168,8 @@ pub struct Data {
     pub apps: Vec<TrackedApp>,
     pub workspaces: Vec<Workspace>,
     pub settings: Settings,
+    /// When the last background check ran, so the schedule carries on across restarts.
+    pub last_check: u64,
 }
 
 pub struct Store {

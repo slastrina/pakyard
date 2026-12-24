@@ -52,6 +52,8 @@ fn err(e: impl std::fmt::Display) -> String {
 pub(crate) struct AppState {
     store: Mutex<Store>,
     http: reqwest::Client,
+    /// Pakyard was opened (its window shown, or brought back on Android).
+    opened: tokio::sync::Notify,
 }
 
 type St<'a> = State<'a, Arc<AppState>>;
@@ -276,6 +278,12 @@ async fn apps_check(handle: AppHandle, state: St<'_>, ids: Option<Vec<String>>) 
 }
 
 async fn check_apps(handle: &AppHandle, state: &AppState, ids: Option<Vec<String>>) -> Res<Vec<AppView>> {
+    Ok(check_apps_limited(handle, state, ids).await?.0)
+}
+
+/// The checked apps, and the hosts that were limiting requests with how many apps they left
+/// unchecked.
+async fn check_apps_limited(handle: &AppHandle, state: &AppState, ids: Option<Vec<String>>) -> Res<(Vec<AppView>, std::collections::BTreeMap<String, usize>)> {
     let mut apps: Vec<TrackedApp> = {
         let s = state.store.lock().await;
         s.data.apps.iter().filter(|a| ids.as_ref().is_none_or(|ids| ids.contains(&a.id))).cloned().collect()
@@ -301,8 +309,9 @@ async fn check_apps(handle: &AppHandle, state: &AppState, ids: Option<Vec<String
         .buffer_unordered(6)
         .collect()
         .await;
-    for (host, n) in limited.into_inner().unwrap_or_default() {
-        let _ = handle.emit("rate-limited", serde_json::json!({ "host": host, "count": n }));
+    let limited = limited.into_inner().unwrap_or_default();
+    for (host, n) in &limited {
+        let _ = handle.emit("rate-limited", serde_json::json!({ "host": host, "count": n, "help": token_help(state, host).await }));
     }
     let mut checked = checked;
     sync_android_versions(handle, &mut checked);
@@ -316,7 +325,46 @@ async fn check_apps(handle: &AppHandle, state: &AppState, ids: Option<Vec<String
         }
     }
     s.save().map_err(err)?;
-    Ok(s.data.apps.iter().map(view).collect())
+    push_widget(handle, &s.data.apps);
+    Ok((s.data.apps.iter().map(view).collect(), limited))
+}
+
+/// A host's page on making an access token, for when it limits requests. None when a token is
+/// in use already (another wouldn't help), or for a host whose page Pakyard doesn't know.
+async fn token_help(state: &AppState, host: &str) -> Option<&'static str> {
+    if state.tokens().await.has(host) {
+        return None;
+    }
+    match host {
+        "github.com" => Some("https://docs.github.com/en/authentication/keeping-your-account-and-data-secure/creating-a-personal-access-token"),
+        "gitlab.com" => Some("https://docs.gitlab.com/user/profile/personal_access_tokens/"),
+        "codeberg.org" => Some("https://docs.codeberg.org/advanced/access-token/"),
+        _ => None,
+    }
+}
+
+/// Android: tell the home screen widget which apps have an update waiting.
+fn push_widget(handle: &AppHandle, apps: &[TrackedApp]) {
+    #[cfg(target_os = "android")]
+    {
+        use tauri_plugin_apk::ApkExt;
+        let ids: Vec<String> = apps.iter().map(view).filter(|v| v.update_available).map(|v| v.app.id).collect();
+        let _ = handle.apk().set_waiting(&ids);
+    }
+    let _ = (handle, apps);
+}
+
+/// Android: the window came back to the front.
+#[tauri::command]
+fn app_opened(state: St<'_>) {
+    state.opened.notify_one();
+}
+
+/// Android: ask the launcher to put the widget on the home screen.
+#[tauri::command]
+async fn widget_add(handle: AppHandle) -> Res<bool> {
+    use tauri_plugin_apk::ApkExt;
+    handle.apk().add_widget().map_err(err)
 }
 
 use futures_util::StreamExt;
@@ -876,7 +924,8 @@ async fn android_schedule(app: &AppHandle, state: &AppState) {
         let _ = app.apk().schedule_checks(
             &s.watch_file().to_string_lossy(),
             set.check_every_hours,
-            set.background_android && set.notify,
+            set.background_android,
+            set.notify,
         );
     }
     let _ = (app, state);
@@ -925,6 +974,11 @@ async fn set_update_count(app: AppHandle, count: usize, parts: Option<Vec<(Strin
         desktop::UPDATE_COUNT.store(count, std::sync::atomic::Ordering::Relaxed);
         *popover::PARTS.lock().unwrap_or_else(|e| e.into_inner()) = parts.clone().unwrap_or_default();
         let _ = app.emit_to("popover", "popover-show", ());
+    }
+    {
+        let state = app.state::<Arc<AppState>>();
+        let s = state.store.lock().await;
+        push_widget(&app, &s.data.apps);
     }
     let _ = (count, parts);
     refresh_tray(&app).await;
@@ -1201,17 +1255,12 @@ async fn import_path(handle: AppHandle, state: St<'_>, path: String) -> Res<Impo
     import_data(handle, state, text).await
 }
 
-#[derive(Serialize)]
-struct Shared {
-    text: String,
-    name: Option<String>,
-}
-
-/// Android: a file opened with Pakyard ("Open with") or shared to it, handed over once.
+/// Android: what Pakyard was opened for, handed over once: a file opened with it ("Open
+/// with") or shared to it, or the page the widget or a notification leads to.
 #[tauri::command]
-async fn shared_take(handle: AppHandle) -> Option<Shared> {
+async fn shared_take(handle: AppHandle) -> Option<tauri_plugin_apk::Shared> {
     use tauri_plugin_apk::ApkExt;
-    handle.apk().take_shared().ok().flatten().map(|(text, name)| Shared { text, name })
+    handle.apk().take_shared().ok()
 }
 
 /// An app list shared as a link: a Pakyard export, another updater's export, or links.
@@ -1279,9 +1328,59 @@ struct BackgroundOutdated {
     packages: Vec<Package>,
 }
 
-fn notify_desktop(handle: &AppHandle, body: &str) {
+/// `open` is where a click goes: a page of Pakyard's ("updates", "settings") or a link.
+fn notify_desktop(handle: &AppHandle, title: &str, body: &str, open: &str) {
     use tauri_plugin_notification::NotificationExt;
-    let _ = handle.notification().builder().title("Pakyard").body(body).show();
+    let _ = handle.notification().builder().title(title).body(body).extra("open", open).show();
+}
+
+/// Clicking a notification goes where it was about.
+#[cfg(desktop)]
+fn follow_notification_clicks(app: &AppHandle) {
+    use tauri_plugin_notification::NotificationExt;
+    let handle = app.clone();
+    let _ = app.notification().on_action(move |a| {
+        let Some(open) = a.notification().and_then(|n| n.extra().get("open")).and_then(|v| v.as_str()).map(String::from) else { return };
+        let h = handle.clone();
+        let _ = handle.run_on_main_thread(move || {
+            desktop::show_main(&h);
+            if open.starts_with("https://") {
+                // The token gets pasted in Settings, so have that ready behind the browser.
+                use tauri_plugin_opener::OpenerExt;
+                let _ = h.emit("navigate", "tokens");
+                let _ = h.opener().open_url(open, None::<&str>);
+            } else {
+                let _ = h.emit("navigate", open);
+            }
+        });
+    });
+}
+
+/// A scheduled check was cut short by a host's request limit: say so (the caller keeps it to
+/// once a day for each host), with a click leading to how to fix it.
+async fn notify_limited(handle: &AppHandle, state: &AppState, host: &str, count: usize) {
+    #[cfg(target_os = "android")]
+    {
+        use tauri_plugin_apk::ApkExt;
+        let _ = handle.apk().notify_limited(host, count, state.tokens().await.has(host));
+    }
+    #[cfg(desktop)]
+    {
+        let who = match host {
+            "github.com" => "GitHub",
+            "gitlab.com" => "GitLab",
+            "codeberg.org" => "Codeberg",
+            h => h,
+        };
+        let apps = if count == 1 { "1 app wasn't checked".to_string() } else { format!("{count} apps weren't checked") };
+        let (body, open) = match token_help(state, host).await {
+            Some(link) => (format!("{apps}. A free access token fixes this: click to see how to make one."), link),
+            None if state.tokens().await.has(host) => (format!("{apps}. The limit resets by itself, and Pakyard tries again at the next check."), "tokens"),
+            None => (format!("{apps}. An access token in Settings raises the limit."), "tokens"),
+        };
+        notify_desktop(handle, &format!("{who} is limiting update checks"), &body, open);
+    }
+    let _ = (handle, state, host, count);
 }
 
 /// A notification, wherever Settings sends them: the desktop, a Rattleboard, or both (and the
@@ -1289,7 +1388,7 @@ fn notify_desktop(handle: &AppHandle, body: &str) {
 async fn notify(handle: &AppHandle, title: &str, items: String) {
     let (to, board) = read_settings(handle, |s| (s.notify_to.clone(), s.rattleboard.clone())).await;
     let body = format!("{title}: {items}");
-    rattleboard::deliver(&to, &board, title, &items, || notify_desktop(handle, &body)).await;
+    rattleboard::deliver(&to, &board, title, &items, || notify_desktop(handle, "Pakyard", &body, "updates")).await;
     let _ = handle.emit("rattleboard-status", ());
 }
 
@@ -1381,25 +1480,50 @@ fn rattleboard_status() -> Option<serde_json::Value> {
     rattleboard::status().map(|(at, text)| serde_json::json!({ "at": at, "text": text }))
 }
 
-/// Every `check_every_hours`: tracked apps, and (on desktop, when turned on) every package
+/// Opened again this soon after a check, Pakyard doesn't check again.
+const OPEN_CHECK_GAP: u64 = 15 * 60;
+
+/// Is a background check due? `hours` is the schedule (0 for never); `opened` is whether
+/// Pakyard has just been opened, with checking on open turned on.
+fn check_due(now: u64, last: u64, hours: u32, opened: bool) -> bool {
+    let since = now.saturating_sub(last);
+    (hours > 0 && since >= hours as u64 * 3600) || (opened && since >= OPEN_CHECK_GAP)
+}
+
+/// When Pakyard opens (if turned on) and every `check_every_hours`: tracked apps, and (on desktop, when turned on) every package
 /// manager and system updater. Anything new since the last notification gets one
 /// notification. The loop wakes every few minutes, so a changed interval applies quickly.
+fn started_hidden() -> bool {
+    #[cfg(desktop)]
+    return desktop::started_hidden();
+    #[allow(unreachable_code)]
+    false
+}
+
 fn spawn_background_checks(handle: AppHandle, state: Arc<AppState>) {
     tauri::async_runtime::spawn(async move {
         tokio::time::sleep(std::time::Duration::from_secs(8)).await;
         let mut announced: std::collections::HashSet<String> = Default::default();
-        let mut last_run: u64 = 0;
+        let mut limited_said: std::collections::HashMap<String, u64> = Default::default();
+        // Starting with a window counts as opening it; starting at login in the tray doesn't.
+        let mut opened = !started_hidden();
         loop {
             merge_inbox(&handle, &state).await;
-            let (hours, notify_on, managers_on, hidden) = {
-                let s = &state.store.lock().await.data.settings;
-                (s.check_every_hours, s.notify, s.check_managers, s.hidden_managers.iter().chain(&s.unchecked_managers).cloned().collect::<Vec<_>>())
+            let (hours, on_open, last_run, notify_on, managers_on, hidden) = {
+                let st = state.store.lock().await;
+                let s = &st.data.settings;
+                (s.check_every_hours, s.check_on_open, st.data.last_check, s.notify, s.check_managers, s.hidden_managers.iter().chain(&s.unchecked_managers).cloned().collect::<Vec<_>>())
             };
-            let due = hours > 0 && store::now().saturating_sub(last_run) >= hours as u64 * 3600;
-            if due {
-                last_run = store::now();
+            if check_due(store::now(), last_run, hours, opened && on_open) {
+                {
+                    let mut s = state.store.lock().await;
+                    s.data.last_check = store::now();
+                    let _ = s.save();
+                }
                 let mut fresh: Vec<String> = vec![];
-                if let Ok(views) = check_apps(&handle, &state, None).await {
+                let mut limited = Default::default();
+                if let Ok((views, l)) = check_apps_limited(&handle, &state, None).await {
+                    limited = l;
                     let _ = handle.emit("apps-changed", ());
                     for v in views.iter().filter(|v| v.update_available) {
                         let ver = v.app.latest.as_ref().map(|l| l.version.as_str()).unwrap_or("");
@@ -1433,8 +1557,17 @@ fn spawn_background_checks(handle: AppHandle, state: Arc<AppState>) {
                     let title = if fresh.len() == 1 { "Update ready" } else { "Updates ready" };
                     notify(&handle, title, fresh.join(", ")).await;
                 }
+                for (host, n) in limited {
+                    // In front of the user, the window says it.
+                    let seen = handle.get_webview_window("main").is_some_and(|w| cfg!(desktop) && w.is_focused().unwrap_or(false));
+                    let said = limited_said.get(&host).is_some_and(|t| store::now().saturating_sub(*t) < 24 * 3600);
+                    if notify_on && !seen && !said {
+                        limited_said.insert(host.clone(), store::now());
+                        notify_limited(&handle, &state, &host, n).await;
+                    }
+                }
             }
-            tokio::time::sleep(std::time::Duration::from_secs(300)).await;
+            opened = tokio::time::timeout(std::time::Duration::from_secs(300), state.opened.notified()).await.is_ok();
         }
     });
 }
@@ -1856,7 +1989,7 @@ pub fn run() {
             });
             let dir = app.path().app_data_dir()?;
             catalog::set_dir(dir.clone());
-            let state = Arc::new(AppState { store: Mutex::new(Store::load(dir)), http: sources::client() });
+            let state = Arc::new(AppState { store: Mutex::new(Store::load(dir)), http: sources::client(), opened: Default::default() });
             app.manage(state.clone());
             spawn_background_checks(app.handle().clone(), state.clone());
             spawn_catalog_refresh(app.handle().clone(), state.clone());
@@ -1867,6 +2000,7 @@ pub fn run() {
             }
             #[cfg(desktop)]
             {
+                follow_notification_clicks(app.handle());
                 agents::refresh_skills();
                 cli::setup::refresh();
                 let settings = state.store.blocking_lock().data.settings.clone();
@@ -1947,6 +2081,8 @@ pub fn run() {
             import_path,
             import_url,
             shared_take,
+            app_opened,
+            widget_add,
             github_status,
             export_to,
             open_url,
@@ -1982,6 +2118,24 @@ pub fn run() {
         ])
         .run(tauri::generate_context!())
         .expect("error while running Pakyard");
+}
+
+#[cfg(test)]
+mod check_tests {
+    use super::*;
+
+    #[test]
+    fn checks_on_schedule_and_on_open() {
+        let now = 1_000_000;
+        let ago = |secs: u64| now - secs;
+        assert!(check_due(now, 0, 6, false), "never checked");
+        assert!(check_due(now, ago(6 * 3600), 6, false));
+        assert!(!check_due(now, ago(3600), 6, false));
+        assert!(check_due(now, ago(3600), 6, true), "opened, an hour later");
+        assert!(!check_due(now, ago(60), 6, true), "opened again a minute later");
+        assert!(check_due(now, ago(3600), 0, true), "no schedule, but opened");
+        assert!(!check_due(now, ago(90 * 3600), 0, false), "no schedule");
+    }
 }
 
 #[cfg(test)]

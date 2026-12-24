@@ -27,3 +27,12 @@ pub struct PackageInfo {
     pub version_name: Option<String>,
     pub installed: bool,
 }
+
+/// What Pakyard was opened for: a shared file's text and name, or a page ("updates").
+#[derive(Debug, Clone, Default, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct Shared {
+    pub text: Option<String>,
+    pub name: Option<String>,
+    pub open: Option<String>,
+}

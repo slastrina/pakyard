@@ -37,6 +37,19 @@ class ScheduleArgs {
     var watchFile: String = ""
     var hours: Long = 6
     var enabled: Boolean = true
+    var notify: Boolean = true
+}
+
+@InvokeArg
+class WaitingArgs {
+    var ids: List<String> = emptyList()
+}
+
+@InvokeArg
+class LimitedArgs {
+    var host: String = ""
+    var count: Int = 0
+    var hasToken: Boolean = false
 }
 
 @InvokeArg
@@ -50,6 +63,12 @@ class ApkPlugin(private val activity: Activity) : Plugin(activity) {
 
     // A file opened with Pakyard ("Open with") or shared to it: kept until the page asks.
     private var shared: JSObject? = null
+    // The page the widget or a notification asked for, until the page asks.
+    private var page: String? = null
+    private var visible = true
+
+    override fun onResume() { visible = true }
+    override fun onPause() { visible = false }
 
     override fun load(webView: android.webkit.WebView) {
         catchShared(activity.intent)
@@ -61,6 +80,10 @@ class ApkPlugin(private val activity: Activity) : Plugin(activity) {
 
     private fun catchShared(intent: Intent?) {
         if (intent == null) return
+        intent.getStringExtra(UpdateWidget.OPEN)?.let {
+            page = it
+            intent.removeExtra(UpdateWidget.OPEN) // once: not again after a rotation
+        }
         val uri: Uri? = when (intent.action) {
             Intent.ACTION_VIEW -> intent.data
             Intent.ACTION_SEND -> if (Build.VERSION.SDK_INT >= 33) intent.getParcelableExtra(Intent.EXTRA_STREAM, Uri::class.java)
@@ -102,7 +125,36 @@ class ApkPlugin(private val activity: Activity) : Plugin(activity) {
     fun takeShared(invoke: Invoke) {
         val got = shared ?: JSObject()
         shared = null
+        got.put("open", page)
+        page = null
         invoke.resolve(got)
+    }
+
+    /** What the home screen widget counts: the apps with an update waiting. */
+    @Command
+    fun setWaiting(invoke: Invoke) {
+        val args = invoke.parseArgs(WaitingArgs::class.java)
+        UpdateWidget.save(activity.applicationContext, args.ids.toSet())
+        invoke.resolve()
+    }
+
+    /** A scheduled check hit a host's limit. On screen, the page says so itself. */
+    @Command
+    fun notifyLimited(invoke: Invoke) {
+        val args = invoke.parseArgs(LimitedArgs::class.java)
+        if (!visible) UpdateWorker.notifyLimited(activity.applicationContext, args.host, args.count, args.hasToken)
+        invoke.resolve()
+    }
+
+    /** Asks the launcher to add the widget. Resolves { value }: whether it can. */
+    @Command
+    fun addWidget(invoke: Invoke) {
+        val manager = android.appwidget.AppWidgetManager.getInstance(activity)
+        val ok = Build.VERSION.SDK_INT >= 26 && manager.isRequestPinAppWidgetSupported &&
+            manager.requestPinAppWidget(android.content.ComponentName(activity, UpdateWidget::class.java), null, null)
+        val ret = JSObject()
+        ret.put("value", ok)
+        invoke.resolve(ret)
     }
 
     // A file the system's picker chose comes as a content:// link, which only Android can read.
@@ -124,7 +176,7 @@ class ApkPlugin(private val activity: Activity) : Plugin(activity) {
         val args = invoke.parseArgs(ScheduleArgs::class.java)
         val wm = WorkManager.getInstance(activity.applicationContext)
         activity.getSharedPreferences(UpdateWorker.PREFS, android.content.Context.MODE_PRIVATE)
-            .edit().putString("watchFile", args.watchFile).apply()
+            .edit().putString("watchFile", args.watchFile).putBoolean("notify", args.notify).apply()
         if (!args.enabled || args.hours <= 0) {
             wm.cancelUniqueWork(UpdateWorker.WORK)
         } else {

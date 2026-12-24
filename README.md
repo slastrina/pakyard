@@ -201,7 +201,11 @@ Pakyard tells you and lets you pick a different name, like `please`.
   `uv` or `npm`), and any other copies further along your PATH: pick one with "Use this one"
   (Homebrew's Ruby over macOS's own, say). Every command in the activity log names the
   program it ran, and `pls` uses the copy you picked. `pls managers` shows it all.
-- **Background checks** and notifications when a tracked app has a new release.
+- **Background checks** and notifications when a tracked app has a new release: on a schedule,
+  and when Pakyard opens (a switch in Settings). If GitHub limits requests during one, the
+  notification says so, and clicking it opens GitHub's guide to making a token.
+- **Home screen widget** on Android: how many apps have an update. One cell shows the number;
+  stretched wider, it says it in words. Settings → Add the widget.
 - **Import and export** your list. Import reads a Pakyard export, another Android app
   updater's export (its pre-release and APK filter settings come along), any JSON list of
   `url`s, or one repository link per line. Importing over your list merges: new apps are

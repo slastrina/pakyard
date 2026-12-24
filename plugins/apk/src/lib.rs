@@ -33,10 +33,11 @@ mod android {
         pub fn archive_info(&self, path: &str) -> Result<PackageInfo> {
             Ok(self.0.run_mobile_plugin("archiveInfo", InstallRequest { path: path.into() })?)
         }
-        pub fn schedule_checks(&self, watch_file: &str, hours: u32, enabled: bool) -> Result<()> {
+        /// `notify`: whether the check may post notifications (the widget updates either way).
+        pub fn schedule_checks(&self, watch_file: &str, hours: u32, enabled: bool, notify: bool) -> Result<()> {
             self.0.run_mobile_plugin::<serde_json::Value>(
                 "scheduleChecks",
-                serde_json::json!({ "watchFile": watch_file, "hours": hours, "enabled": enabled }),
+                serde_json::json!({ "watchFile": watch_file, "hours": hours, "enabled": enabled, "notify": notify }),
             )?;
             Ok(())
         }
@@ -68,10 +69,25 @@ mod android {
             self.0.run_mobile_plugin::<serde_json::Value>("uninstall", serde_json::json!({ "packageName": package_name }))?;
             Ok(())
         }
-        /// A file opened with Pakyard or shared to it, once: (its text, its file name).
-        pub fn take_shared(&self) -> Result<Option<(String, Option<String>)>> {
-            let v: serde_json::Value = self.0.run_mobile_plugin("takeShared", serde_json::json!({}))?;
-            Ok(v["text"].as_str().map(|t| (t.to_string(), v["name"].as_str().map(String::from))))
+        /// What Pakyard was opened for, once: a file opened with it or shared to it, or the
+        /// page a widget or notification asked for.
+        pub fn take_shared(&self) -> Result<Shared> {
+            Ok(self.0.run_mobile_plugin("takeShared", serde_json::json!({}))?)
+        }
+        /// The apps with an update waiting, for the home screen widget.
+        pub fn set_waiting(&self, ids: &[String]) -> Result<()> {
+            self.0.run_mobile_plugin::<serde_json::Value>("setWaiting", serde_json::json!({ "ids": ids }))?;
+            Ok(())
+        }
+        /// Says a host is limiting requests (at most daily, and not while on screen).
+        pub fn notify_limited(&self, host: &str, count: usize, has_token: bool) -> Result<()> {
+            self.0.run_mobile_plugin::<serde_json::Value>("notifyLimited", serde_json::json!({ "host": host, "count": count, "hasToken": has_token }))?;
+            Ok(())
+        }
+        /// Asks the launcher to add the widget; false when it can't.
+        pub fn add_widget(&self) -> Result<bool> {
+            let v: serde_json::Value = self.0.run_mobile_plugin("addWidget", serde_json::json!({}))?;
+            Ok(v["value"].as_bool().unwrap_or(false))
         }
         /// The text of a content:// file (what the system's file picker returns).
         pub fn read_uri(&self, uri: &str) -> Result<String> {
@@ -98,7 +114,7 @@ mod android {
         pub fn archive_info(&self, _path: &str) -> Result<PackageInfo> {
             Err(Error::Unsupported)
         }
-        pub fn schedule_checks(&self, _watch_file: &str, _hours: u32, _enabled: bool) -> Result<()> {
+        pub fn schedule_checks(&self, _watch_file: &str, _hours: u32, _enabled: bool, _notify: bool) -> Result<()> {
             Err(Error::Unsupported)
         }
         pub fn show_secondary(&self, _json: &str) -> Result<bool> {
@@ -122,8 +138,17 @@ mod android {
         pub fn open_system_updates(&self) -> Result<()> {
             Err(Error::Unsupported)
         }
-        pub fn take_shared(&self) -> Result<Option<(String, Option<String>)>> {
-            Ok(None)
+        pub fn take_shared(&self) -> Result<Shared> {
+            Ok(Shared::default())
+        }
+        pub fn set_waiting(&self, _ids: &[String]) -> Result<()> {
+            Ok(())
+        }
+        pub fn notify_limited(&self, _host: &str, _count: usize, _has_token: bool) -> Result<()> {
+            Ok(())
+        }
+        pub fn add_widget(&self) -> Result<bool> {
+            Ok(false)
         }
         pub fn read_uri(&self, _uri: &str) -> Result<String> {
             Err(Error::Unsupported)

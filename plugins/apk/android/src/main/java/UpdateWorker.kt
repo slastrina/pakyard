@@ -4,7 +4,9 @@ import android.app.NotificationChannel
 import android.app.NotificationManager
 import android.app.PendingIntent
 import android.content.Context
+import android.content.Intent
 import android.content.pm.PackageManager
+import android.net.Uri
 import android.os.Build
 import androidx.core.app.NotificationCompat
 import androidx.core.app.NotificationManagerCompat
@@ -20,8 +22,8 @@ import java.net.URLEncoder
 /**
  * Checks the apps Pakyard tracks while Pakyard itself is closed. Pakyard writes the list to
  * watch.json (repo, installed version, package name); this asks each release site for the
- * newest version and posts one notification for anything it hasn't announced before. Nothing
- * goes anywhere but the release sites.
+ * newest version, posts one notification for anything it hasn't announced before, and keeps
+ * the widget's count current. Nothing goes anywhere but the release sites.
  */
 class UpdateWorker(context: Context, params: WorkerParameters) : Worker(context, params) {
 
@@ -35,10 +37,26 @@ class UpdateWorker(context: Context, params: WorkerParameters) : Worker(context,
         val tokens = watch.optJSONObject("tokens") ?: JSONObject()
         val announced = prefs.getStringSet("announced", emptySet())!!.toMutableSet()
         val fresh = mutableListOf<String>()
+        // An app that can't be checked now keeps its place in the widget's count.
+        val before = UpdateWidget.waiting(applicationContext)
+        val waiting = mutableSetOf<String>()
+        val limited = mutableMapOf<String, Int>() // host → apps not checked
 
         for (i in 0 until apps.length()) {
             val app = apps.getJSONObject(i)
-            val latest = try { newest(app, tokens) } catch (e: Exception) { null } ?: continue
+            val id = app.optString("id")
+            val host = app.getJSONObject("repo").optString("host")
+            val latest = if (host in limited) null else try {
+                newest(app, tokens)
+            } catch (e: RateLimited) {
+                limited[host] = 0
+                null
+            } catch (e: Exception) { null }
+            if (host in limited) limited[host] = limited[host]!! + 1
+            if (latest == null) {
+                if (id in before) waiting.add(id)
+                continue
+            }
             var installed = app.optString("installed", "")
             val pkg = app.optString("androidPackage", "")
             if (pkg.isNotEmpty()) {
@@ -49,13 +67,23 @@ class UpdateWorker(context: Context, params: WorkerParameters) : Worker(context,
                 }
             }
             if (installed.isEmpty() || !isNewer(latest, installed)) continue
-            val key = app.optString("id") + "@" + latest
+            waiting.add(id)
+            val key = "$id@$latest"
             if (announced.add(key)) fresh.add(app.optString("name") + " " + latest)
         }
         prefs.edit().putStringSet("announced", announced).apply()
-        if (fresh.isNotEmpty()) notify(fresh)
+        UpdateWidget.save(applicationContext, waiting)
+        if (prefs.getBoolean("notify", true)) {
+            if (fresh.isNotEmpty()) notify(fresh)
+            for ((host, n) in limited) {
+                val hasToken = tokens.optString(host, "").isNotEmpty()
+                notifyLimited(applicationContext, host, n, hasToken)
+            }
+        }
         return Result.success()
     }
+
+    private class RateLimited : Exception()
 
     /** Tokens go only to the host they belong to, in that host's own header. */
     private fun get(url: String, kind: String, token: String?): String {
@@ -72,6 +100,7 @@ class UpdateWorker(context: Context, params: WorkerParameters) : Worker(context,
             }
         }
         try {
+            if (c.responseCode == 403 || c.responseCode == 429) throw RateLimited()
             if (c.responseCode != 200) throw IllegalStateException("HTTP ${c.responseCode}")
             return c.inputStream.bufferedReader().readText()
         } finally {
@@ -105,18 +134,8 @@ class UpdateWorker(context: Context, params: WorkerParameters) : Worker(context,
 
     private fun notify(items: List<String>) {
         val ctx = applicationContext
-        val nm = ctx.getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-            nm.createNotificationChannel(
-                NotificationChannel(CHANNEL, "App updates", NotificationManager.IMPORTANCE_DEFAULT).apply {
-                    description = "New versions of the apps Pakyard watches"
-                }
-            )
-        }
-        val launch = ctx.packageManager.getLaunchIntentForPackage(ctx.packageName)
-        val tap = launch?.let {
-            PendingIntent.getActivity(ctx, 0, it, PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT)
-        }
+        channel(ctx)
+        val tap = UpdateWidget.open(ctx, "updates")
         val text = if (items.size == 1) "Update ready: ${items[0]}" else "Updates ready: ${items.joinToString(", ")}"
         val n = NotificationCompat.Builder(ctx, CHANNEL)
             .setSmallIcon(ctx.applicationInfo.icon)
@@ -137,7 +156,63 @@ class UpdateWorker(context: Context, params: WorkerParameters) : Worker(context,
         const val PREFS = "pakyard_background"
         const val CHANNEL = "pakyard_updates"
         const val NOTIFICATION_ID = 4107
+        const val LIMITED_ID = 4108
         const val WORK = "pakyard-update-check"
+        private const val DAY = 24 * 60 * 60 * 1000L
+
+        private fun channel(ctx: Context) {
+            if (Build.VERSION.SDK_INT < Build.VERSION_CODES.O) return
+            (ctx.getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager).createNotificationChannel(
+                NotificationChannel(CHANNEL, "App updates", NotificationManager.IMPORTANCE_DEFAULT).apply {
+                    description = "New versions of the apps Pakyard watches"
+                }
+            )
+        }
+
+        /** How to make a token for each host; none for hosts Pakyard has no page for. */
+        fun tokenHelp(host: String): String? = when (host) {
+            "github.com" -> "https://docs.github.com/en/authentication/keeping-your-account-and-data-secure/creating-a-personal-access-token"
+            "gitlab.com" -> "https://docs.gitlab.com/user/profile/personal_access_tokens/"
+            "codeberg.org" -> "https://docs.codeberg.org/advanced/access-token/"
+            else -> null
+        }
+
+        /**
+         * A host is limiting requests: at most one notification a day each. Without a token,
+         * a tap opens the host's page on making one; with one already, Pakyard's settings.
+         */
+        fun notifyLimited(ctx: Context, host: String, count: Int, hasToken: Boolean) {
+            val prefs = ctx.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
+            val now = System.currentTimeMillis()
+            if (now - prefs.getLong("limited:$host", 0) < DAY) return
+            prefs.edit().putLong("limited:$host", now).apply()
+            channel(ctx)
+            val who = when (host) { "github.com" -> "GitHub"; "gitlab.com" -> "GitLab"; "codeberg.org" -> "Codeberg"; else -> host }
+            val apps = if (count == 1) "1 app wasn't checked" else "$count apps weren't checked"
+            val help = if (hasToken) null else tokenHelp(host)
+            val text = when {
+                hasToken -> "$apps. The limit resets by itself, and Pakyard tries again at the next check."
+                help != null -> "$apps. A free access token fixes this: tap to see how to make one, then paste it in Pakyard's Settings, under Access tokens."
+                else -> "$apps. An access token for $host, in Pakyard's Settings, raises the limit."
+            }
+            val tap = if (help != null) {
+                PendingIntent.getActivity(ctx, host.hashCode(), Intent(Intent.ACTION_VIEW, Uri.parse(help)).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK),
+                    PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT)
+            } else UpdateWidget.open(ctx, "settings")
+            val n = NotificationCompat.Builder(ctx, CHANNEL)
+                .setSmallIcon(ctx.applicationInfo.icon)
+                .setContentTitle("$who is limiting update checks")
+                .setContentText(text)
+                .setStyle(NotificationCompat.BigTextStyle().bigText(text))
+                .setAutoCancel(true)
+                .setContentIntent(tap)
+                .build()
+            try {
+                NotificationManagerCompat.from(ctx).notify(host, LIMITED_ID, n)
+            } catch (e: SecurityException) {
+                // Notifications are turned off for Pakyard.
+            }
+        }
 
         private val NUM = Regex("""(\d+(?:\.\d+)*)""")
 

@@ -1,0 +1,12 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <color name="pakyard_widget_panel">#FBF8F1</color>
+    <color name="pakyard_widget_ink">#221D12</color>
+    <string name="pakyard_widget_name">Updates waiting</string>
+    <string name="pakyard_widget_about">How many of your apps have an update. Make it wider to see it in words.</string>
+    <string name="pakyard_widget_none">Up to date</string>
+    <plurals name="pakyard_widget_waiting">
+        <item quantity="one">%d update</item>
+        <item quantity="other">%d updates</item>
+    </plurals>
+</resources>

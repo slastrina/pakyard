@@ -1,0 +1,20 @@
+<?xml version="1.0" encoding="utf-8"?>
+<FrameLayout xmlns:android="http://schemas.android.com/apk/res/android"
+    xmlns:tools="http://schemas.android.com/tools"
+    android:id="@+id/pakyard_widget_root"
+    android:layout_width="match_parent" android:layout_height="match_parent">
+    <FrameLayout android:layout_width="64dp" android:layout_height="64dp" android:layout_gravity="center">
+        <!-- android:id/background with clipToOutline tells launchers the widget rounds its own
+             corners; otherwise they clip it, and the badge with it. -->
+        <FrameLayout android:id="@android:id/background" android:layout_width="56dp" android:layout_height="56dp"
+            android:layout_gravity="center" android:background="@drawable/pakyard_widget_bg"
+            android:clipToOutline="true" tools:targetApi="s">
+            <ImageView android:layout_width="34dp" android:layout_height="36dp" android:layout_gravity="center"
+                android:src="@drawable/pakyard_widget_crate" android:importantForAccessibility="no" />
+        </FrameLayout>
+        <TextView android:id="@+id/pakyard_widget_count" android:layout_width="wrap_content" android:layout_height="22dp"
+            android:layout_gravity="top|end" android:minWidth="22dp" android:paddingStart="5dp" android:paddingEnd="5dp"
+            android:gravity="center" android:background="@drawable/pakyard_widget_badge" android:includeFontPadding="false"
+            android:text="3" android:textColor="#16150F" android:textSize="13dp" android:textStyle="bold" />
+    </FrameLayout>
+</FrameLayout>

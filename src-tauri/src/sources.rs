@@ -119,6 +119,16 @@ impl Tokens {
         };
         t.filter(|t| !t.is_empty())
     }
+
+    /// Is a token in use for this host?
+    pub fn has(&self, host: &str) -> bool {
+        let own = match host {
+            "github.com" => self.github.as_deref(),
+            "gitlab.com" => self.gitlab.as_deref(),
+            _ => None,
+        };
+        own.or(self.hosts.get(host).map(|s| s.as_str())).is_some_and(|t| !t.is_empty())
+    }
 }
 
 pub fn client() -> reqwest::Client {

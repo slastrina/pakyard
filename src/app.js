@@ -70,10 +70,15 @@ const workspace = (id) => state.snap.workspaces.find((w) => w.id === id);
 const isMobile = () => state.snap?.platform.os === "android";
 
 // ── Small helpers ───────────────────────────────────────────────────────────────────
-function toast(msg, bad = false) {
+function toast(msg, bad = false, onClick = null) {
   const el = document.createElement("div");
   el.className = "toast" + (bad ? " bad" : "");
   el.textContent = msg;
+  if (onClick) {
+    el.classList.add("link");
+    el.setAttribute("role", "button");
+    el.onclick = () => { el.remove(); onClick(); };
+  }
   $("#toasts").appendChild(el);
   setTimeout(() => el.remove(), bad ? 7000 : 3500);
 }
@@ -2137,6 +2142,8 @@ function renderSettings(soft) {
         <select class="field" id="s-every">${[[0, "Never"], [1, "Every hour"], [6, "Every 6 hours"], [12, "Every 12 hours"], [24, "Daily"]]
           .map(([v, l]) => `<option value="${v}" ${s.checkEveryHours === v ? "selected" : ""}>${l}</option>`)
           .join("")}</select></div>
+      <div class="set"><div>Check when Pakyard opens<p>As well as the schedule above. Opened again within 15 minutes of a check, it doesn't check again.</p></div>
+        <label class="check"><input type="checkbox" id="s-onopen" ${s.checkOnOpen ? "checked" : ""}> Check on opening</label></div>
       ${
         isMobile() || state.snap.edition === "store"
           ? ""
@@ -2147,6 +2154,8 @@ function renderSettings(soft) {
         isMobile()
           ? `<div class="set"><div>When Pakyard is closed<p>Android checks your apps every few hours in the background and notifies you. Nothing is sent anywhere but the release sites.</p></div>
         <label class="check"><input type="checkbox" id="s-bg" ${s.backgroundAndroid ? "checked" : ""}> Keep checking</label></div>
+        <div class="set"><div>Home screen widget<p>How many apps have an update, on your home screen. Hold and stretch it wider to see it in words.</p></div>
+        <button class="btn small" type="button" id="s-widget">Add the widget</button></div>
         <div class="set"><div>Second screen<p>On dual-screen devices, show what needs updating on the other screen.</p></div>
         <label class="check"><input type="checkbox" id="s-second" ${s.secondScreen ? "checked" : ""}> Use the second screen</label></div>`
           : ""
@@ -2194,7 +2203,7 @@ function renderSettings(soft) {
       <div class="set"><div>Support Pakyard<p>Pakyard is free. If it saves you time, a coffee keeps it going.</p></div>
         <div><button class="btn kofi" id="s-kofi">♥ Support on Ko-fi</button></div></div>
     </fieldset>
-    <fieldset><legend>Access tokens</legend>
+    <fieldset id="tokens"><legend>Access tokens</legend>
       <div class="set"><div>GitHub token<p>Optional. Raises GitHub's limit from 60 to 5,000 checks an hour and reaches private repositories. Without one, Pakyard uses your GitHub CLI (gh) login if you have one.</p></div>
         <div class="token-row"><input class="field" type="password" id="s-gh" value="${esc(s.githubToken || "")}" placeholder="github_pat_…" autocomplete="off"><button class="btn small" type="button" data-test="github|github.com|s-gh">Test</button></div></div>
       <p class="gh-status" id="gh-status" aria-live="polite">${spinner} Checking what Pakyard uses for GitHub…</p>
@@ -2247,6 +2256,7 @@ function renderSettings(soft) {
   for (const b of f.querySelectorAll("button")) b.type = "button";
   const save = () => {
     s.checkEveryHours = Number($("#s-every").value);
+    s.checkOnOpen = $("#s-onopen").checked;
     s.notify = $("#s-notify").checked;
     if ($("#s-notify-to")) s.notifyTo = $("#s-notify-to").value;
     if ($("#s-managers")) s.checkManagers = $("#s-managers").checked;
@@ -2313,6 +2323,9 @@ function renderSettings(soft) {
   for (const a of f.querySelectorAll("a[data-href]")) a.onclick = (e) => { e.preventDefault(); invoke("open_url", { url: a.dataset.href }); };
   $("#s-kofi").onclick = () => invoke("open_url", { url: "https://ko-fi.com/slastrina" });
   $("#s-test-note").onclick = () => notifyTest();
+  if ($("#s-widget")) $("#s-widget").onclick = async () => {
+    if (!(await invoke("widget_add").catch(() => false))) toast("Your home screen can't add it from here: hold an empty spot on it, then Widgets → Pakyard", true);
+  };
   const now = $("#s-selfnow");
   if (now) now.onclick = selfCheck;
   wireSelfActions();
@@ -2655,12 +2668,21 @@ async function importList() {
   }
 }
 
+/// Settings, at Access tokens.
+function openTokens() {
+  go({ kind: "settings" });
+  setTimeout(() => $("#tokens")?.scrollIntoView({ block: "start" }), 60);
+}
+
 let sharedBusy = false;
 async function takeShared() {
   if (sharedBusy) return;
   sharedBusy = true;
   try {
     const got = await invoke("shared_take").catch(() => null);
+    // The widget or a notification, rather than a file.
+    if (got?.open === "settings") openTokens();
+    else if (got?.open === "updates") go({ kind: "updates" });
     const text = got?.text?.trim();
     if (!text) return;
     // A single link to a list (shared from a browser) is fetched; a repository link, or a
@@ -2754,7 +2776,7 @@ async function start() {
   // time Pakyard comes back to the front (a share while it's open arrives then).
   if (state.snap.platform.os === "android") {
     takeShared();
-    document.addEventListener("visibilitychange", () => { if (!document.hidden) takeShared(); });
+    document.addEventListener("visibilitychange", () => { if (!document.hidden) { takeShared(); invoke("app_opened"); } });
   }
 
   await listen("task", ({ payload }) => {
@@ -2777,8 +2799,10 @@ async function start() {
     if (Date.now() - (limitedAt.get(payload.host) || 0) < 60_000) return;
     limitedAt.set(payload.host, Date.now());
     const who = payload.host === "github.com" ? "GitHub" : payload.host;
-    const token = payload.host === "github.com" ? "A GitHub token in Settings raises the limit from 60 checks an hour to 5,000." : "A token for it in Settings raises the limit.";
-    toast(`${who} is limiting requests, so ${plural(payload.count, "app")} ${payload.count === 1 ? "wasn't" : "weren't"} checked this time. ${token}`, true);
+    const missed = `${who} is limiting requests, so ${plural(payload.count, "app")} ${payload.count === 1 ? "wasn't" : "weren't"} checked this time.`;
+    // `help` is the host's page on making a token: none when one is in use already.
+    if (payload.help) toast(`${missed} An access token raises the limit: ${isMobile() ? "tap" : "click"} to see how to make one.`, true, () => { openTokens(); invoke("open_url", { url: payload.help }); });
+    else toast(`${missed} See Access tokens in Settings.`, true, openTokens);
   });
   await listen("progress", ({ payload }) => {
     if (payload.stage === "done") state.progress.delete(payload.app);
@@ -2787,6 +2811,7 @@ async function start() {
   });
   await listen("navigate", ({ payload }) => {
     if (payload === "settings") go({ kind: "settings" });
+    else if (payload === "tokens") openTokens();
     else if (payload === "updates") go({ kind: "updates" });
     else if (payload === "launcher") go({ kind: "launcher" });
     else if (payload === "discover") go({ kind: "discover" });
@@ -2826,6 +2851,7 @@ async function start() {
     state.managers = await invoke("managers_detect");
     renderNav();
     render();
+    if (!state.snap.settings.checkOnOpen) return;
     // Warm the update counts for the sources pane, a few managers at a time.
     const queue = checkedManagers().map((m) => () => load(m.id, null, "outdated"));
     const worker = async () => { while (queue.length) await queue.shift()(); };
@@ -3503,6 +3529,7 @@ async function showWelcome(again = false) {
         <label class="wl-opt"><span><b>Check for new releases</b><small>Tracked apps are checked in the background.</small></span><select class="field" id="w-every">${[[0, "Never"], [1, "Every hour"], [6, "Every 6 hours"], [12, "Every 12 hours"], [24, "Daily"]]
           .map(([v, l]) => `<option value="${v}" ${draft.checkEveryHours === v ? "selected" : ""}>${l}</option>`)
           .join("")}</select></label>
+        <label class="wl-opt"><input type="checkbox" id="w-onopen" ${draft.checkOnOpen ? "checked" : ""}><span><b>Check when Pakyard opens too</b><small>So the list is fresh whenever you look.</small></span></label>
         ${mobile || store ? "" : `<label class="wl-opt"><input type="checkbox" id="w-mgr" ${draft.checkManagers ? "checked" : ""}><span><b>Package managers and system updates too</b><small>Homebrew, winget, apt, npm and the rest, in the same checks.</small></span></label>`}
         <label class="wl-opt"><input type="checkbox" id="w-notify" ${draft.notify ? "checked" : ""}><span><b>Notify me</b><small>A notification when something new is ready.</small></span></label>
         ${store ? "" : `<label class="wl-opt"><input type="checkbox" id="w-self" ${draft.updateCheck ? "checked" : ""}><span><b>Tell me about new versions of Pakyard</b><small>Checks GitHub once a day.</small></span></label>`}
@@ -3537,6 +3564,7 @@ async function showWelcome(again = false) {
     if (v("w-trayapps")) draft.trayApps = v("w-trayapps").checked;
     if (v("w-tray")) draft.tray = v("w-tray").checked;
     if (v("w-login")) draft.launchAtLogin = v("w-login").checked;
+    if (v("w-onopen")) draft.checkOnOpen = v("w-onopen").checked;
     if (v("w-every")) draft.checkEveryHours = Number(v("w-every").value);
     if (v("w-mgr")) draft.checkManagers = v("w-mgr").checked;
     if (v("w-notify")) draft.notify = v("w-notify").checked;

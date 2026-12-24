@@ -170,7 +170,7 @@ jobs:
           fi
 
   mac-intel:
-    name: Build (${{ matrix.name }})
+    name: Build (macOS universal, on Intel)
     needs: mac-check
     if: always() && needs.mac-check.outputs.missing == 'true'
     strategy:

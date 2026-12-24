@@ -304,6 +304,7 @@ dialog::backdrop { background: rgba(10, 9, 5, 0.55); backdrop-filter: blur(2px);
   animation: rise 0.18s ease-out;
 }
 .toast.bad { border-left-color: var(--bad); }
+.toast.link { cursor: pointer; }
 @keyframes rise { from { transform: translateY(8px); opacity: 0; } }
 
 /* ── Narrow screens and Android ────────────────────────────────────────── */
