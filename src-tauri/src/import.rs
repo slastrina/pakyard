@@ -46,8 +46,8 @@ fn foreign(item: &Value, url: String) -> Incoming {
     // any other link would otherwise pass for a self-hosted Forgejo.
     let host = url.split("://").nth(1).unwrap_or(&url).split('/').next().unwrap_or("").to_ascii_lowercase();
     let not_repo = match text(item, "overrideSource").map(|s| s.to_ascii_lowercase()) {
-        Some(src) => !["github", "gitlab", "codeberg", "forgejo", "gitea"].contains(&src.as_str()),
-        None => !(host.ends_with("github.com") || host.contains("gitlab") || host == "codeberg.org"),
+        Some(src) => !["github", "gitlab", "codeberg", "forgejo", "gitea", "fdroid", "izzyondroid"].contains(&src.as_str()),
+        None => !(host.ends_with("github.com") || host.contains("gitlab") || host == "codeberg.org" || crate::sources::parse(&url).is_ok_and(|r| r.kind == crate::sources::SourceKind::Fdroid)),
     };
     // A filter that picks files by leaving matches out can't be carried over as one that
     // picks them.
@@ -152,7 +152,7 @@ mod tests {
         assert_eq!(a.options.android_package.as_deref(), Some("com.example.app"));
         assert!(p.workspaces.is_empty());
         assert!(!a.not_repo);
-        assert!(p.apps[1].not_repo, "an f-droid page isn't a repository");
+        assert!(!p.apps[1].not_repo, "an app's f-droid page can be followed");
     }
 
     #[test]

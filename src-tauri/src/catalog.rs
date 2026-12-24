@@ -374,7 +374,7 @@ fn clean(mut l: RawList) -> Option<RawList> {
 // ── Exported app lists ──────────────────────────────────────────────────────────────
 
 /// Pages about an app rather than a repository with releases.
-const STORE_PAGES: &[&str] = &["f-droid.org", "apt.izzysoft.de", "play.google.com", "apps.apple.com", "www.apkmirror.com", "apkpure.com", "apkpure.net"];
+const STORE_PAGES: &[&str] = &["play.google.com", "apps.apple.com", "www.apkmirror.com", "apkpure.com", "apkpure.net"];
 
 /// "https://x.dev/my-apps.json?raw=1" → "my-apps".
 fn stem(base: &str) -> String {
@@ -411,6 +411,8 @@ fn from_export(text: &str, base: &str) -> Option<RawList> {
             name: inc.name.unwrap_or(name),
             description: about,
             homepage: Some(source.1.clone()),
+            // F-Droid's apps are Android's alone.
+            platforms: crate::sources::parse(&url).is_ok_and(|r| r.kind == crate::sources::SourceKind::Fdroid).then(|| vec!["android".into()]),
             sources: BTreeMap::from([(source.0.to_string(), SourceVal::Id(source.1))]),
             options: Some(inc.options),
             ..Default::default()
@@ -835,7 +837,9 @@ mod tests {
         assert_eq!(l.apps[0].sources["repo"].id(), "https://github.com/owner/example");
         assert!(l.apps[0].options.as_ref().unwrap().prereleases);
         assert_eq!(l.apps[1].sources["repo"].id(), "https://codeberg.org/c/d");
-        assert!(l.apps[2].sources.contains_key("web"), "a store page is a link, not something to install");
+        assert_eq!(l.apps[2].sources["repo"].id(), "https://f-droid.org/packages/org.fdroid.thing");
+        assert!(resolve("k", "l", &l.apps[2], Os::Android, &|_| true).supported);
+        assert!(!resolve("k", "l", &l.apps[2], Os::Macos, &|_| true).supported, "F-Droid's apps are for Android");
         let saved = serde_json::to_string(&l).unwrap();
         assert!(!saved.contains("secret"));
         // The saved copy reads back as an ordinary list.

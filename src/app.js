@@ -575,6 +575,13 @@ function renderNav() {
           })
         : ""
     }
+    ${phoneOn() ? navItem({
+      view: { kind: "phone" },
+      label: "On this phone",
+      icon: icon('<rect x="5.5" y="2.5" width="9" height="15" rx="2" fill="none" stroke="currentColor" stroke-width="1.4"/><path d="M9 15h2" stroke="currentColor" stroke-width="1.4" stroke-linecap="round"/>'),
+      badge: "",
+      active: v.kind === "phone",
+    }) : ""}
     ${navItem({
       view: { kind: "launcher" },
       label: "Launcher",
@@ -1114,6 +1121,7 @@ function render(soft = false) {
   else if (v.kind === "settings") renderSettings(soft);
   else if (v.kind === "discover") renderDiscover();
   else if (v.kind === "launcher") renderLauncher();
+  else if (v.kind === "phone") renderPhone();
   for (const [id, val] of typed) {
     const el = document.getElementById(id);
     if (!el) continue;
@@ -1386,6 +1394,7 @@ async function refreshEverything() {
 
 // ── Apps from releases ──────────────────────────────────────────────────────────────
 function hostLabel(repo) {
+  if (repo.kind === "fdroid") return repo.host === "f-droid.org" ? "F-Droid" : "IzzyOnDroid";
   return repo.kind === "github" ? "GitHub" : repo.kind === "gitlab" ? "GitLab" : repo.host;
 }
 
@@ -1506,7 +1515,7 @@ function replaceApp(updated) {
 
 function renderApps() {
   const apps = [...state.snap.apps].sort((a, b) => (b.updateAvailable - a.updateAvailable) || a.name.localeCompare(b.name));
-  header("Apps from releases", `${apps.length} tracked · GitHub, GitLab and Codeberg`, [
+  header("Apps from releases", `${apps.length} tracked · GitHub, GitLab, Codeberg${isMobile() ? " and F-Droid" : ""}`, [
     { label: "Import…", kind: "ghost", title: "Import apps to track, from a link or a file", onClick: importTracked },
     { label: "Check now", icon: ICON_REFRESH, onClick: refreshEverything },
   ]);
@@ -2728,7 +2737,7 @@ async function afterImport(r) {
   if (r.unsupported?.length) {
     modal({
       title: `${n(r.unsupported.length, "app")} not imported`,
-      sub: "Their links are download pages or stores, not repositories. Pakyard follows releases on GitHub, GitLab, Codeberg and other Forgejo or Gitea hosts: if one of these publishes there too, add it with that link.",
+      sub: "Their links are download pages or stores, not repositories. Pakyard follows releases on GitHub, GitLab, Codeberg, other Forgejo or Gitea hosts, F-Droid and IzzyOnDroid: if one of these publishes there too, add it with that link.",
       body: `<ul class="plain-list">${r.unsupported.map((x) => `<li>${esc(x)}</li>`).join("")}</ul>`,
       actions: [{ label: "OK", value: true, kind: "primary" }],
     });
@@ -2755,7 +2764,7 @@ async function start() {
   document.documentElement.dataset.os = state.snap.platform.os;
   try {
     const last = JSON.parse(localStorage.getItem("pakyard.view") || "null");
-    if (last && ["updates", "apps", "settings", "discover", "launcher"].includes(last.kind)) state.view = last;
+    if (last && ["updates", "apps", "settings", "discover", "launcher", ...(phoneOn() ? ["phone"] : [])].includes(last.kind)) state.view = last;
   } catch {}
   applyTheme();
   matchMedia("(prefers-color-scheme: light)").addEventListener("change", applyTheme);
@@ -3333,6 +3342,121 @@ async function removeCatalog(url) {
   renderNav();
   rerender();
   loadCatalog();
+}
+
+// ── On this phone (Android) ─────────────────────────────────────────────────────────
+// Apps installed some other way, and how Pakyard could keep them current. Opening the page
+// sends nothing anywhere: F-Droid is only asked about an app when its button is tapped.
+function phoneOn() { return isMobile() && state.snap.edition !== "store"; }
+state.phone = null; // { status, apps, error }
+state.phoneFound = new Map(); // package → "busy" | [{ url, label }]
+
+async function loadPhone() {
+  state.phone = { status: "loading", apps: state.phone?.apps || [] };
+  rerender();
+  try {
+    state.phone = { status: "ok", apps: await invoke("phone_apps") };
+  } catch (e) {
+    state.phone = { status: "error", apps: [], error: String(e) };
+  }
+  rerender();
+}
+
+function renderPhone() {
+  if (!state.phone) loadPhone();
+  const p = state.phone;
+  header("On this phone", "Apps you installed some other way", [{ label: "Refresh", icon: ICON_REFRESH, onClick: loadPhone }]);
+  const c = $("#content");
+  if (p.status === "error") return void (c.innerHTML = `<div class="notice bad selectable">${esc(p.error)}</div>`);
+  if (!p.apps.length && p.status === "loading") return void (c.innerHTML = `<div class="loading">${spinner} Reading this phone's apps…</div>`);
+  const left = p.apps.filter((a) => !a.tracked).sort((a, b) => a.label.localeCompare(b.label));
+  const fdroid = left.filter((a) => a.from === "fdroid");
+  const known = left.filter((a) => a.from === "other" && a.known);
+  const other = left.filter((a) => a.from === "other" && !a.known);
+  const play = left.filter((a) => a.from === "play");
+  const row = (a) => {
+    const f = state.phoneFound.get(a.packageName);
+    let act;
+    if (f === "busy") act = `<button class="btn small" disabled>${spinner}</button>`;
+    else if (f && !f.length) act = '<span class="tag">not found</span>';
+    else if (f || a.known || a.from === "fdroid") act = `<button class="btn small primary" data-ph-track="${esc(a.packageName)}">Track</button>`;
+    else act = `<button class="btn small" data-ph-find="${esc(a.packageName)}">Find</button>`;
+    const where = Array.isArray(f) && f.length ? ` · ${esc(f[0].label)}` : a.known ? ` · ${esc(a.known.replace("https://", ""))}` : "";
+    return `<div class="row two-col"><div style="min-width:0"><div class="name">${esc(a.label)}</div><div class="meta">${esc(a.versionName)}${where || ` · ${esc(a.packageName)}`}</div></div><div class="actions">${act}</div></div>`;
+  };
+  const section = (title, list, about, button = "") => list.length
+    ? `<div class="section"><div class="section-head"><h2>${title} <span class="count">${list.length}</span></h2>${button}</div><p class="meta">${about}</p><div class="list">${list.map(row).join("")}</div></div>`
+    : "";
+  c.innerHTML =
+    (play.length
+      ? `<div class="section"><div class="section-head"><h2>Google Play <span class="count">${play.length}</span></h2><button class="btn small" id="ph-play">Open Play updates</button></div><p class="meta">Android lets only Play see and install these updates, so Pakyard can take you there but can't count them.</p></div>`
+      : "") +
+    section("From F-Droid", fdroid, "Track one and Pakyard checks and installs its updates, straight from F-Droid or IzzyOnDroid.", fdroid.length > 1 ? `<button class="btn small" data-ph-all="fdroid">Track all</button>` : "") +
+    section("In Pakyard's lists", known, "Pakyard knows where these publish their releases.", known.length > 1 ? `<button class="btn small" data-ph-all="known">Track all</button>` : "") +
+    section("Installed by hand", other, "Find asks F-Droid and IzzyOnDroid about that app's package name, to see where it publishes. Not there? Add its repository link under Apps from releases.") +
+    (left.length ? "" : `<div class="empty"><h3>Nothing left to add</h3><p>Every app on this phone is one Pakyard tracks already, or part of the system.</p></div>`);
+  const by = (name) => p.apps.find((a) => a.packageName === name);
+  if ($("#ph-play")) $("#ph-play").onclick = () => invoke("play_open", { package: null }).catch((e) => toast(String(e), true));
+  for (const b of c.querySelectorAll("[data-ph-find]")) b.onclick = () => findPhone(by(b.dataset.phFind));
+  for (const b of c.querySelectorAll("[data-ph-track]")) b.onclick = () => trackPhone(by(b.dataset.phTrack));
+  for (const b of c.querySelectorAll("[data-ph-all]")) b.onclick = async () => {
+    let n = 0;
+    for (const a of b.dataset.phAll === "known" ? known : fdroid) if (await trackPhone(a, true)) n++;
+    toast(`Tracking ${plural(n, "more app")}`);
+  };
+}
+
+/// Where an app publishes, likeliest first. Says so when nowhere does.
+async function findPhone(a) {
+  if (Array.isArray(state.phoneFound.get(a.packageName))) return state.phoneFound.get(a.packageName);
+  state.phoneFound.set(a.packageName, "busy");
+  rerender();
+  try {
+    const found = await invoke("phone_find", { package: a.packageName, versionCode: a.versionCode, from: a.from });
+    state.phoneFound.set(a.packageName, found);
+    if (!found.length) toast(`${a.label} isn't on F-Droid or IzzyOnDroid`);
+    rerender();
+    return found;
+  } catch (e) {
+    state.phoneFound.delete(a.packageName);
+    toast(String(e), true);
+    rerender();
+    return [];
+  }
+}
+
+/// Track an installed app from where it publishes, asking which when there's a choice (`quiet`
+/// takes the likeliest). True when it's tracked.
+async function trackPhone(a, quiet = false) {
+  let url = a.known;
+  if (!url) {
+    const found = await findPhone(a);
+    if (!found.length) return false;
+    url = found[0].url;
+    if (found.length > 1 && !quiet && a.from !== "fdroid") {
+      url = await modal({
+        title: `Track ${a.label} from`,
+        sub: "Android only takes an update signed by whoever signed the copy you have. The first is the likeliest; if it's wrong, Pakyard says so before anything changes.",
+        body: `<div class="choices">${found.map((f, i) => `<button class="choice" data-from="${i}"><b>${esc(f.label)}</b><span>${esc(f.url.replace("https://", ""))}</span></button>`).join("")}</div>`,
+        actions: [{ label: "Cancel", value: null, kind: "ghost" }],
+        onOpen: (dlg, finish) => {
+          for (const b of dlg.querySelectorAll("[data-from]")) b.onclick = () => finish(found[b.dataset.from].url);
+        },
+      });
+      if (!url) return false;
+    }
+  }
+  try {
+    replaceApp(await invoke("app_add", { app: { url, name: a.label, installedVersion: a.versionName, options: { prereleases: false, assetFilter: null, androidPackage: a.packageName, trackOnly: false } } }));
+    a.tracked = true;
+    if (!quiet) toast(`Tracking ${a.label}`);
+    renderNav();
+    rerender();
+    return true;
+  } catch (e) {
+    toast(`${a.label}: ${e}`, true);
+    return false;
+  }
 }
 
 // ── Launcher ────────────────────────────────────────────────────────────────────────

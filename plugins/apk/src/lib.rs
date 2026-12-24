@@ -84,6 +84,16 @@ mod android {
             self.0.run_mobile_plugin::<serde_json::Value>("notifyLimited", serde_json::json!({ "host": host, "count": count, "hasToken": has_token }))?;
             Ok(())
         }
+        /// The apps people installed on this phone (updated system apps included).
+        pub fn installed_apps(&self) -> Result<Vec<InstalledApp>> {
+            let v: InstalledApps = self.0.run_mobile_plugin("installedApps", serde_json::json!({}))?;
+            Ok(v.apps)
+        }
+        /// Google Play's list of updates, or one app's page.
+        pub fn open_play(&self, package_name: Option<&str>) -> Result<()> {
+            self.0.run_mobile_plugin::<serde_json::Value>("openPlay", serde_json::json!({ "packageName": package_name.unwrap_or_default() }))?;
+            Ok(())
+        }
         /// Asks the launcher to add the widget; false when it can't.
         pub fn add_widget(&self) -> Result<bool> {
             let v: serde_json::Value = self.0.run_mobile_plugin("addWidget", serde_json::json!({}))?;
@@ -149,6 +159,12 @@ mod android {
         }
         pub fn add_widget(&self) -> Result<bool> {
             Ok(false)
+        }
+        pub fn installed_apps(&self) -> Result<Vec<InstalledApp>> {
+            Err(Error::Unsupported)
+        }
+        pub fn open_play(&self, _package_name: Option<&str>) -> Result<()> {
+            Err(Error::Unsupported)
         }
         pub fn read_uri(&self, _uri: &str) -> Result<String> {
             Err(Error::Unsupported)

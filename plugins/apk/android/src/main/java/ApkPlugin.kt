@@ -249,6 +249,15 @@ class ApkPlugin(private val activity: Activity) : Plugin(activity) {
             return
         }
         val archive = pm.getPackageArchiveInfo(file.path, 0)
+        // Android refuses an update signed by someone else with little more than "App not
+        // installed": say so first, and what can be done.
+        archive?.packageName?.let { name ->
+            if (signedByOthers(name, file.path)) {
+                val label = try { pm.getApplicationLabel(pm.getApplicationInfo(name, 0)) } catch (e: Exception) { name }
+                invoke.reject("The $label on this phone was signed by someone else (it came from a different store), so Android won't update it with this one. Keep updating it where it came from, or uninstall it first: that deletes its data.")
+                return
+            }
+        }
         val uri = FileProvider.getUriForFile(activity, "${activity.packageName}.apkprovider", file)
         val intent = Intent(Intent.ACTION_VIEW)
             .setDataAndType(uri, "application/vnd.android.package-archive")
@@ -297,6 +306,74 @@ class ApkPlugin(private val activity: Activity) : Plugin(activity) {
         }
         activity.startActivity(intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
         invoke.resolve()
+    }
+
+    /** Is the installed `name` signed with none of the keys that signed the APK at `path`? */
+    private fun signedByOthers(name: String, path: String): Boolean {
+        if (Build.VERSION.SDK_INT < 28) return false
+        val flag = PackageManager.GET_SIGNING_CERTIFICATES
+        val pm = activity.packageManager
+        fun keys(info: android.content.pm.PackageInfo?): Set<String> {
+            val s = info?.signingInfo ?: return emptySet()
+            val now = s.apkContentsSigners?.toList().orEmpty()
+            // A developer may have changed keys: the older ones count too.
+            val before = if (s.hasMultipleSigners()) emptyList() else s.signingCertificateHistory?.toList().orEmpty()
+            return (now + before).map { it.toCharsString() }.toSet()
+        }
+        val mine = keys(try { pm.getPackageInfo(name, flag) } catch (e: PackageManager.NameNotFoundException) { null })
+        val theirs = keys(pm.getPackageArchiveInfo(path, flag))
+        // Unreadable either way: let Android decide.
+        return mine.isNotEmpty() && theirs.isNotEmpty() && mine.intersect(theirs).isEmpty()
+    }
+
+    /** The apps people installed, with the store each came from. System apps only once updated. */
+    @Command
+    fun installedApps(invoke: Invoke) {
+        val pm = activity.packageManager
+        Thread {
+            val list = org.json.JSONArray()
+            for (info in pm.getInstalledPackages(0)) {
+                val app = info.applicationInfo ?: continue
+                val system = app.flags and android.content.pm.ApplicationInfo.FLAG_SYSTEM != 0
+                val updated = app.flags and android.content.pm.ApplicationInfo.FLAG_UPDATED_SYSTEM_APP != 0
+                if (system && !updated) continue
+                val installer = try {
+                    if (Build.VERSION.SDK_INT >= 30) {
+                        val s = pm.getInstallSourceInfo(info.packageName)
+                        s.installingPackageName ?: s.initiatingPackageName
+                    } else @Suppress("DEPRECATION") pm.getInstallerPackageName(info.packageName)
+                } catch (e: Exception) { null }
+                val code = if (Build.VERSION.SDK_INT >= 28) info.longVersionCode else @Suppress("DEPRECATION") info.versionCode.toLong()
+                list.put(JSONObject().put("packageName", info.packageName).put("label", app.loadLabel(pm).toString())
+                    .put("versionName", info.versionName ?: "").put("versionCode", code).put("installer", installer ?: ""))
+            }
+            val ret = JSObject()
+            ret.put("apps", list)
+            invoke.resolve(ret)
+        }.start()
+    }
+
+    /** Google Play's own list of updates (no other app may see or install those), or one app's page. */
+    @Command
+    fun openPlay(invoke: Invoke) {
+        val name = invoke.parseArgs(PackageArgs::class.java).packageName
+        val tries = if (name.isNotEmpty()) listOf(
+            Intent(Intent.ACTION_VIEW, Uri.parse("market://details?id=$name")).setPackage("com.android.vending"),
+            Intent(Intent.ACTION_VIEW, Uri.parse("https://play.google.com/store/apps/details?id=$name"))
+        ) else listOfNotNull(
+            Intent("com.google.android.finsky.VIEW_MY_DOWNLOADS").setPackage("com.android.vending"),
+            activity.packageManager.getLaunchIntentForPackage("com.android.vending")
+        )
+        for (i in tries) {
+            try {
+                activity.startActivity(i.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
+                invoke.resolve()
+                return
+            } catch (e: Exception) {
+                // The next way.
+            }
+        }
+        invoke.reject("Google Play isn't on this device")
     }
 
     @Command

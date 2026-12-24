@@ -643,3 +643,15 @@ button.link:hover { text-decoration: underline; }
 .gh-status.ok b { color: var(--good); }
 .gh-status.low { color: #d08a1e; }
 .gh-status code { font-size: 11.5px; }
+
+/* On this phone: a line under each section's heading. */
+.section-head + .meta { margin: -4px 0 10px; color: var(--muted); font-size: 12.5px; }
+.row.two-col .actions { grid-row: auto; }
+.row.two-col { grid-template-columns: minmax(0, 1fr) auto; }
+
+/* A few ways to go, as large buttons in a dialog. */
+.choices { display: grid; gap: 10px; }
+.choice { display: block; min-width: 0; text-align: left; padding: 12px 14px; border: 1px solid var(--line); border-radius: 12px; background: transparent; color: inherit; font: inherit; cursor: pointer; }
+.choice:hover, .choice:focus-visible { border-color: var(--accent); background: var(--accent-wash); outline: none; }
+.choice b { display: block; margin-bottom: 3px; }
+.choice span { color: var(--muted); font-size: 13px; overflow-wrap: anywhere; }

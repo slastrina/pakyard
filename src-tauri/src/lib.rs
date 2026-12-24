@@ -217,13 +217,15 @@ async fn app_add(state: St<'_>, app: AddApp) -> Res<AppView> {
             return Err(format!("{} is already in your yard", repo.path));
         }
     }
+    let mut options = app.options;
+    package_of(&repo, &mut options);
     let mut tracked = TrackedApp {
         id: store::new_id(),
         name: app.name.filter(|n| !n.trim().is_empty()).unwrap_or_else(|| repo.name().to_string()),
         repo,
         installed_version: app.installed_version.filter(|v| !v.trim().is_empty()),
         latest: None,
-        options: app.options,
+        options,
         last_checked: None,
         last_error: None,
         installed_path: None,
@@ -234,6 +236,134 @@ async fn app_add(state: St<'_>, app: AddApp) -> Res<AppView> {
     state.store.lock().await.data.apps.push(tracked);
     state.save().await?;
     Ok(v)
+}
+
+/// F-Droid's links are the package name itself, so the installed version can be read at once.
+fn package_of(repo: &Repo, options: &mut AppOptions) {
+    if repo.kind == sources::SourceKind::Fdroid && options.android_package.is_none() {
+        options.android_package = Some(repo.path.clone());
+    }
+}
+
+// ── Apps already on the phone (Android) ─────────────────────────────────────────────
+
+/// An app installed on this phone, and how Pakyard could follow it.
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct PhoneApp {
+    #[serde(flatten)]
+    app: tauri_plugin_apk::InstalledApp,
+    /// "fdroid" (an F-Droid client installed it), "play", or "other".
+    from: &'static str,
+    tracked: bool,
+    /// Its release page, for apps in Pakyard's own lists: known without asking anyone.
+    known: Option<String>,
+}
+
+/// Where an app came from, by the store that installed it.
+fn installer_kind(installer: &str) -> &'static str {
+    match installer {
+        "com.android.vending" => "play",
+        "org.fdroid.fdroid" | "org.fdroid.basic" | "org.fdroid.fdroid.privileged" | "com.looker.droidify" | "com.machiav3lli.fdroid" | "nya.kitsunyan.foxydroid" | "eu.bubu1.fdroidclassic" | "in.sunilpaulmathew.izzyondroid" => "fdroid",
+        _ => "other",
+    }
+}
+
+/// The apps on this phone (not the system's own). Reads only the phone: nothing is sent.
+#[tauri::command]
+async fn phone_apps(handle: AppHandle, state: St<'_>) -> Res<Vec<PhoneApp>> {
+    use tauri_plugin_apk::ApkExt;
+    let installed = handle.apk().installed_apps().map_err(err)?;
+    let (official, custom, tracked) = {
+        let s = state.store.lock().await;
+        (s.data.settings.catalogs_official, s.data.settings.catalogs.clone(), s.data.apps.clone())
+    };
+    let known = known_packages(&catalog::load(&state.http, official, &custom, false).await);
+    let mine: std::collections::HashSet<&str> = tracked.iter().filter_map(|a| a.options.android_package.as_deref()).collect();
+    let me = &handle.config().identifier;
+    Ok(installed
+        .into_iter()
+        .filter(|a| &a.package_name != me)
+        .map(|a| PhoneApp {
+            from: installer_kind(&a.installer),
+            tracked: mine.contains(a.package_name.as_str()),
+            known: known.get(&a.package_name).cloned(),
+            app: a,
+        })
+        .collect())
+}
+
+/// Android package → release page, for the listed apps that have both.
+fn known_packages(catalogs: &[catalog::Catalog]) -> std::collections::HashMap<String, String> {
+    let mut out = std::collections::HashMap::new();
+    for a in catalogs.iter().flat_map(|c| &c.lists).flat_map(|l| &l.apps) {
+        let id = |kind: &str| a.routes.iter().find(|r| r.kind == kind).map(|r| r.id.clone());
+        if let (Some(package), Some(repo)) = (id("play"), id("release")) {
+            out.insert(package, format!("https://github.com/{repo}"));
+        }
+    }
+    out
+}
+
+#[derive(Serialize)]
+struct Found {
+    url: String,
+    label: String,
+}
+
+/// Where one app can be followed: asks F-Droid and IzzyOnDroid about its package name (so
+/// only for an app the user asked about), and its page there for the developer's releases.
+/// The likeliest to match the installed copy comes first: Android only updates an app with
+/// one signed by the same people.
+#[tauri::command]
+async fn phone_find(state: St<'_>, package: String, version_code: u64, from: String) -> Res<Vec<Found>> {
+    if !sources::is_package(&package) {
+        return Err("That isn't a package name".into());
+    }
+    let (fd, izzy) = tokio::join!(
+        sources::fdroid_package(&state.http, sources::FDROID, &package),
+        sources::fdroid_package(&state.http, sources::IZZY, &package)
+    );
+    if let (Err(e), Err(_)) = (&fd, &izzy) {
+        return Err(e.to_string());
+    }
+    // (has this exact build, host): the store that has it is where it came from.
+    let mut stores: Vec<(bool, &str)> = [(fd, sources::FDROID), (izzy, sources::IZZY)]
+        .into_iter()
+        .filter_map(|(r, host)| Some((r.ok()??.has_code(version_code), host)))
+        .collect();
+    stores.sort_by_key(|(has, _)| !has);
+    let mut out: Vec<Found> = stores
+        .iter()
+        .map(|(_, host)| {
+            let repo = Repo { kind: sources::SourceKind::Fdroid, host: host.to_string(), path: package.clone() };
+            Found { url: repo.web_url(), label: if *host == sources::IZZY { "IzzyOnDroid".into() } else { "F-Droid".into() } }
+        })
+        .collect();
+    if from != "fdroid" {
+        if let Some((_, host)) = stores.first() {
+            let link = sources::fdroid_page(&state.http, host, &package).await.ok().and_then(|p| sources::fdroid_source_link(&p));
+            if let Some(repo) = link.and_then(|l| sources::parse(&l).ok()) {
+                let has_apk = match sources::releases(&state.http, &repo, &state.tokens().await).await {
+                    Ok(r) => r.iter().any(|x| x.assets.iter().any(|a| a.name.to_ascii_lowercase().ends_with(".apk"))),
+                    // Can't tell just now: still offer it.
+                    Err(e) => e.to_string().contains("rate-limiting"),
+                };
+                if has_apk {
+                    let label = format!("{} on {}", repo.path, if repo.host == "github.com" { "GitHub" } else { &repo.host });
+                    out.insert(0, Found { url: repo.web_url(), label });
+                }
+            }
+        }
+    }
+    Ok(out)
+}
+
+/// Opens Google Play's own list of updates, or one app's page there.
+#[tauri::command]
+async fn play_open(handle: AppHandle, package: Option<String>) -> Res<()> {
+    use tauri_plugin_apk::ApkExt;
+    handle.apk().open_play(package.as_deref()).map_err(err)
 }
 
 async fn check_one(state: &AppState, app: &mut TrackedApp) {
@@ -296,8 +426,9 @@ async fn check_apps_limited(handle: &AppHandle, state: &AppState, ids: Option<Ve
             let skip = limited_ref.lock().map(|l| l.contains_key(&a.repo.host)).unwrap_or(false);
             let hit = if skip { Some(a.repo.host.clone()) } else { check_one_limited(state, &mut a).await };
             if let Some(host) = hit {
-                // An older check may have saved the limit as the app's error: it isn't one.
-                if a.last_error.as_deref().is_some_and(|x| x.contains("rate-limiting")) {
+                // Neither the limit nor an earlier failure to reach the host (it just answered)
+                // is an error about this app.
+                if a.last_error.as_deref().is_some_and(|x| x.contains("rate-limiting") || x.starts_with("Couldn't reach")) {
                     a.last_error = None;
                 }
                 if let Ok(mut l) = limited_ref.lock() {
@@ -1150,13 +1281,15 @@ async fn import_data(handle: AppHandle, state: St<'_>, text: String) -> Res<Impo
             }
             let id = store::new_id();
             new_ids.push(id.clone());
+            let mut options = inc.options;
+            package_of(&repo, &mut options);
             s.data.apps.push(TrackedApp {
                 id,
                 name: inc.name.unwrap_or_else(|| repo.name().to_string()),
                 repo,
                 installed_version: inc.installed,
                 latest: None,
-                options: inc.options,
+                options,
                 last_checked: None,
                 last_error: None,
                 installed_path: None,
@@ -2082,6 +2215,9 @@ pub fn run() {
             import_url,
             shared_take,
             app_opened,
+            phone_apps,
+            phone_find,
+            play_open,
             widget_add,
             github_status,
             export_to,
@@ -2123,6 +2259,14 @@ pub fn run() {
 #[cfg(test)]
 mod check_tests {
     use super::*;
+
+    #[test]
+    fn stores_by_installer() {
+        assert_eq!(installer_kind("com.android.vending"), "play");
+        assert_eq!(installer_kind("org.fdroid.fdroid"), "fdroid");
+        assert_eq!(installer_kind("com.google.android.packageinstaller"), "other");
+        assert_eq!(installer_kind(""), "other");
+    }
 
     #[test]
     fn checks_on_schedule_and_on_open() {

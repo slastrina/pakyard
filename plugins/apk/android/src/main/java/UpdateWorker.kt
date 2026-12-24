@@ -115,6 +115,21 @@ class UpdateWorker(context: Context, params: WorkerParameters) : Worker(context,
         val kind = repo.getString("kind")
         val token = tokens.optString(if (kind == "github") "github.com" else host, "")
         val pre = app.optBoolean("prereleases", false)
+        if (kind == "fdroid") {
+            val base = if (host == "f-droid.org") "https://f-droid.org" else "https://$host/fdroid"
+            val pkg = JSONObject(get("$base/api/v1/packages/$path", kind, null))
+            val suggested = pkg.optString("suggestedVersionCode").toLongOrNull() ?: Long.MAX_VALUE
+            val builds = pkg.optJSONArray("packages") ?: return null
+            var newest: String? = null
+            for (i in 0 until builds.length()) {
+                val b = builds.getJSONObject(i)
+                // Newer than the store suggests: a beta.
+                if (!pre && (b.optString("versionCode").toLongOrNull() ?: 0) > suggested) continue
+                val v = versionOf(b.optString("versionName"))
+                if (newest == null || isNewer(v, newest)) newest = v
+            }
+            return newest
+        }
         val body = when (kind) {
             "github" -> get("https://api.github.com/repos/$path/releases?per_page=15", kind, token)
             "gitlab" -> get("https://$host/api/v4/projects/${URLEncoder.encode(path, "UTF-8")}/releases?per_page=15", kind, token)

@@ -36,3 +36,19 @@ pub struct Shared {
     pub name: Option<String>,
     pub open: Option<String>,
 }
+
+#[derive(Debug, Default, Deserialize)]
+pub struct InstalledApps {
+    pub apps: Vec<InstalledApp>,
+}
+
+/// An app on this phone, and the store that installed it ("" when Android doesn't say).
+#[derive(Debug, Clone, Default, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct InstalledApp {
+    pub package_name: String,
+    pub label: String,
+    pub version_name: String,
+    pub version_code: u64,
+    pub installer: String,
+}

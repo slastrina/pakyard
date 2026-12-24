@@ -204,6 +204,13 @@ Pakyard tells you and lets you pick a different name, like `please`.
 - **Background checks** and notifications when a tracked app has a new release: on a schedule,
   and when Pakyard opens (a switch in Settings). If GitHub limits requests during one, the
   notification says so, and clicking it opens GitHub's guide to making a token.
+- **F-Droid and IzzyOnDroid** apps, by their page's link: Pakyard picks the build for the
+  phone's processor, and installs and updates it like any release.
+- **On this phone** (Android) lists apps installed some other way, so Pakyard can take over
+  their updates: ones from F-Droid, ones in Pakyard's lists, and ones installed by hand (Find
+  asks F-Droid and IzzyOnDroid about that app, and only when tapped). Google Play's updates
+  can't be read by other apps, so there's a button that opens Play's own list. An update
+  signed by someone other than the installed copy is stopped with an explanation.
 - **Home screen widget** on Android: how many apps have an update. One cell shows the number;
   stretched wider, it says it in words. Settings → Add the widget.
 - **Import and export** your list. Import reads a Pakyard export, another Android app

@@ -1,5 +1,6 @@
 //! Release sources: GitHub, GitLab (gitlab.com or self-hosted) and Forgejo/Gitea hosts
-//! such as Codeberg. Each turns a repository URL into a list of releases with assets.
+//! such as Codeberg, plus the Android stores F-Droid and IzzyOnDroid. Each turns a link into
+//! a list of releases with assets.
 
 use anyhow::{anyhow, bail, Context, Result};
 use serde::{Deserialize, Serialize};
@@ -11,7 +12,13 @@ pub enum SourceKind {
     Github,
     Gitlab,
     Forgejo,
+    /// F-Droid or IzzyOnDroid (by host): the path is the app's package name.
+    Fdroid,
 }
+
+/// The F-Droid repositories Pakyard reads.
+pub const FDROID: &str = "f-droid.org";
+pub const IZZY: &str = "apt.izzysoft.de";
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Repo {
@@ -23,9 +30,19 @@ pub struct Repo {
 
 impl Repo {
     pub fn web_url(&self) -> String {
+        if self.kind == SourceKind::Fdroid {
+            return match self.host.as_str() {
+                IZZY => format!("https://{IZZY}/fdroid/index/apk/{}", self.path),
+                _ => format!("https://{FDROID}/packages/{}", self.path),
+            };
+        }
         format!("https://{}/{}", self.host, self.path)
     }
     pub fn name(&self) -> &str {
+        if self.kind == SourceKind::Fdroid {
+            // "com.looker.droidify": the last part is the nearest thing to a name.
+            return self.path.rsplit('.').next().unwrap_or(&self.path);
+        }
         self.path.rsplit('/').next().unwrap_or(&self.path)
     }
 }
@@ -72,6 +89,10 @@ pub fn parse(input: &str) -> Result<Repo> {
     let host = url.host_str().ok_or_else(|| anyhow!("The link has no host"))?.to_ascii_lowercase();
     let segs: Vec<&str> = url.path_segments().map(|s| s.filter(|p| !p.is_empty()).collect()).unwrap_or_default();
 
+    if let Some(repo) = fdroid_link(&host, &segs) {
+        return repo;
+    }
+
     let kind = if host == "github.com" || host == "www.github.com" {
         SourceKind::Github
     } else if host.contains("gitlab") {
@@ -96,8 +117,27 @@ pub fn parse(input: &str) -> Result<Repo> {
             }
             segs[..end].join("/")
         }
+        SourceKind::Fdroid => unreachable!("handled above"),
     };
     Ok(Repo { kind, host, path })
+}
+
+/// An app's page on F-Droid (in any language) or IzzyOnDroid.
+fn fdroid_link(host: &str, segs: &[&str]) -> Option<Result<Repo>> {
+    let package = match host.trim_start_matches("www.") {
+        FDROID => segs.iter().position(|s| *s == "packages").and_then(|i| segs.get(i + 1)),
+        IZZY => segs.iter().position(|s| *s == "apk" || *s == "packages").and_then(|i| segs.get(i + 1)),
+        _ => return None,
+    };
+    Some(match package.filter(|p| is_package(p)) {
+        Some(p) => Ok(Repo { kind: SourceKind::Fdroid, host: host.trim_start_matches("www.").into(), path: p.to_string() }),
+        None => Err(anyhow!("Link to the app's own page there, like https://{FDROID}/packages/org.videolan.vlc")),
+    })
+}
+
+/// "org.videolan.vlc": an Android package name.
+pub fn is_package(s: &str) -> bool {
+    s.contains('.') && !s.starts_with('.') && !s.ends_with('.') && s.chars().all(|c| c.is_ascii_alphanumeric() || c == '.' || c == '_')
 }
 
 #[derive(Default, Clone)]
@@ -144,7 +184,133 @@ pub async fn releases(http: &reqwest::Client, repo: &Repo, tokens: &Tokens) -> R
         SourceKind::Github => github(http, repo, tokens.for_repo(repo)).await,
         SourceKind::Gitlab => gitlab(http, repo, tokens.for_repo(repo)).await,
         SourceKind::Forgejo => forgejo(http, repo, tokens.for_repo(repo)).await,
+        SourceKind::Fdroid => fdroid(http, repo).await,
     }
+}
+
+/// F-Droid's answer about a package. IzzyOnDroid writes its numbers as text.
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct FdPackage {
+    suggested_version_code: serde_json::Value,
+    #[serde(default)]
+    packages: Vec<FdBuild>,
+}
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct FdBuild {
+    version_name: String,
+    version_code: serde_json::Value,
+}
+
+fn code(v: &serde_json::Value) -> u64 {
+    v.as_u64().or_else(|| v.as_str()?.parse().ok()).unwrap_or(0)
+}
+
+impl FdPackage {
+    pub fn has_code(&self, c: u64) -> bool {
+        self.packages.iter().any(|b| code(&b.version_code) == c)
+    }
+}
+
+fn fdroid_base(host: &str) -> String {
+    if host == IZZY { format!("https://{IZZY}/fdroid") } else { format!("https://{FDROID}") }
+}
+
+/// What a store knows about a package: None when it doesn't have it.
+pub async fn fdroid_package(http: &reqwest::Client, host: &str, package: &str) -> Result<Option<FdPackage>> {
+    let what = if host == IZZY { "IzzyOnDroid" } else { "F-Droid" };
+    let r = http.get(format!("{}/api/v1/packages/{package}", fdroid_base(host))).send().await.with_context(|| format!("Couldn't reach {what}"))?;
+    if r.status() == reqwest::StatusCode::NOT_FOUND {
+        return Ok(None);
+    }
+    if !r.status().is_success() {
+        bail!("{what} answered {}", r.status());
+    }
+    let v: serde_json::Value = r.json().await.with_context(|| format!("{what} sent something unexpected"))?;
+    // IzzyOnDroid says "not found" with a 200.
+    if v.get("packages").is_none() {
+        return Ok(None);
+    }
+    Ok(Some(serde_json::from_value(v)?))
+}
+
+/// The app's page on F-Droid or IzzyOnDroid.
+pub async fn fdroid_page(http: &reqwest::Client, host: &str, package: &str) -> Result<String> {
+    let url = if host == IZZY { format!("https://{IZZY}/fdroid/index/apk/{package}") } else { format!("https://{FDROID}/en/packages/{package}/") };
+    Ok(http.get(url).send().await?.error_for_status()?.text().await?)
+}
+
+/// The app's source repository, from its page: where its developer may publish releases.
+pub fn fdroid_source_link(page: &str) -> Option<String> {
+    let re = regex::Regex::new(r#"href=["'](https://[^"']+)["'][^>]*>\s*Source(?: Code)?\s*</a>"#).ok()?;
+    Some(re.captures(page)?.get(1)?.as_str().to_string())
+}
+
+/// Which processors each build is for, from the app's page: version code → "arm64-v8a", or
+/// "universal" for a build with several. Builds that run anywhere aren't listed.
+fn fdroid_abis(page: &str) -> std::collections::HashMap<u64, String> {
+    let abi = regex::Regex::new(r#"package-nativecode">\s*([\w-]+)"#).expect("abi pattern");
+    let apk = regex::Regex::new(r#"/repo/[\w.]+_(\d+)\.apk""#).expect("apk pattern");
+    page.split(r#"class="package-version""#)
+        .skip(1)
+        .filter_map(|part| {
+            let code = apk.captures(part)?.get(1)?.as_str().parse().ok()?;
+            let abis: Vec<&str> = abi.captures_iter(part).filter_map(|c| Some(c.get(1)?.as_str())).collect();
+            match abis.as_slice() {
+                [] => None,
+                [one] => Some((code, one.to_string())),
+                _ => Some((code, "universal".into())),
+            }
+        })
+        .collect()
+}
+
+/// Groups a package's builds into releases: F-Droid lists one build per processor for some
+/// apps, all with the same version name.
+fn fdroid_releases(repo: &Repo, p: &FdPackage, abis: &std::collections::HashMap<u64, String>) -> Vec<Release> {
+    let suggested = code(&p.suggested_version_code);
+    let mut out: Vec<Release> = vec![];
+    for b in &p.packages {
+        let c = code(&b.version_code);
+        let file = format!("{}_{c}", repo.path);
+        let asset = Asset {
+            name: format!("{file}{}.apk", abis.get(&c).map(|a| format!("-{a}")).unwrap_or_default()),
+            url: format!("{}/repo/{file}.apk", fdroid_base(&repo.host)),
+            size: 0,
+        };
+        // Newer than the build the store suggests: a beta.
+        let beta = suggested > 0 && c > suggested;
+        match out.iter_mut().find(|r| r.tag == b.version_name) {
+            Some(r) => {
+                r.assets.push(asset);
+                r.prerelease &= beta;
+            }
+            None => out.push(Release {
+                version: crate::version::from_tag(&b.version_name),
+                title: b.version_name.clone(),
+                tag: b.version_name.clone(),
+                notes: String::new(),
+                published_at: None,
+                prerelease: beta,
+                html_url: repo.web_url(),
+                assets: vec![asset],
+            }),
+        }
+    }
+    out
+}
+
+async fn fdroid(http: &reqwest::Client, repo: &Repo) -> Result<Vec<Release>> {
+    let what = if repo.host == IZZY { "IzzyOnDroid" } else { "F-Droid" };
+    let Some(p) = fdroid_package(http, &repo.host, &repo.path).await? else { bail!("{} isn't on {what}", repo.path) };
+    // Only apps with several builds of a version need the page that says which is which.
+    let plain = fdroid_releases(repo, &p, &Default::default());
+    if repo.host == IZZY || plain.iter().all(|r| r.assets.len() < 2) {
+        return Ok(plain);
+    }
+    let page = fdroid_page(http, &repo.host, &repo.path).await.with_context(|| format!("Couldn't read the app's page on {what}"))?;
+    Ok(fdroid_releases(repo, &p, &fdroid_abis(&page)))
 }
 
 async fn get_json<T: for<'de> Deserialize<'de>>(req: reqwest::RequestBuilder, what: &str) -> Result<T> {
@@ -328,12 +494,59 @@ pub async fn test_token(http: &reqwest::Client, kind: SourceKind, host: &str, to
             .await?;
             Ok(format!("Works: signed in to {host} as {}", v["login"].as_str().unwrap_or("?")))
         }
+        SourceKind::Fdroid => bail!("F-Droid doesn't use tokens"),
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn fdroid_links() {
+        let r = parse("https://f-droid.org/en/packages/org.videolan.vlc/").unwrap();
+        assert_eq!((r.kind, r.path.as_str(), r.name()), (SourceKind::Fdroid, "org.videolan.vlc", "vlc"));
+        assert_eq!(parse(&r.web_url()).unwrap(), r, "its own link reads back the same");
+        let i = parse("https://apt.izzysoft.de/fdroid/index/apk/com.aurora.store").unwrap();
+        assert_eq!((i.host.as_str(), i.path.as_str()), (IZZY, "com.aurora.store"));
+        assert_eq!(parse(&i.web_url()).unwrap(), i);
+        assert!(parse("https://f-droid.org/en/categories/").is_err());
+    }
+
+    #[test]
+    fn fdroid_builds_per_processor() {
+        let p: FdPackage = serde_json::from_str(
+            r#"{"packageName":"a.b","suggestedVersionCode":12,"packages":[{"versionName":"2.0-beta","versionCode":20},{"versionName":"1.1","versionCode":12},{"versionName":"1.1","versionCode":11},{"versionName":"1.0","versionCode":"2"}]}"#,
+        )
+        .unwrap();
+        let page = r#"<li class="package-version" id="latest"><code class="package-nativecode">x86_64</code><a href="https://f-droid.org/repo/a.b_12.apk">
+            <li class="package-version" ><code class="package-nativecode">arm64-v8a</code><a href="https://f-droid.org/repo/a.b_11.apk">
+            <li class="package-version" ><a href="https://f-droid.org/repo/a.b_2.apk"> <a href="https://github.com/x/y">Source Code</a>"#;
+        let repo = Repo { kind: SourceKind::Fdroid, host: FDROID.into(), path: "a.b".into() };
+        let r = fdroid_releases(&repo, &p, &fdroid_abis(page));
+        assert_eq!(r.iter().map(|x| (x.version.as_str(), x.prerelease, x.assets.len())).collect::<Vec<_>>(), [("2.0-beta", true, 1), ("1.1", false, 2), ("1.0", false, 1)]);
+        assert_eq!(r[1].assets[1].name, "a.b_11-arm64-v8a.apk");
+        assert_eq!(r[1].assets[1].url, "https://f-droid.org/repo/a.b_11.apk");
+        let phone = crate::platform::Platform { os: crate::platform::Os::Android, arch: crate::platform::Arch::Aarch64 };
+        assert_eq!(crate::assets::rank(phone, &r[1].assets, None)[0].0.name, "a.b_11-arm64-v8a.apk");
+        assert_eq!(fdroid_source_link(page).as_deref(), Some("https://github.com/x/y"));
+    }
+
+    /// `cargo test -- --ignored fdroid_live`: the real services.
+    #[tokio::test]
+    #[ignore]
+    async fn fdroid_live() {
+        let http = client();
+        for link in ["https://f-droid.org/packages/org.videolan.vlc", "https://f-droid.org/packages/com.looker.droidify", "https://apt.izzysoft.de/fdroid/index/apk/com.aurora.store"] {
+            let repo = parse(link).unwrap();
+            let r = releases(&http, &repo, &Tokens::default()).await.unwrap();
+            println!("{link}: {} {:?}", r[0].version, r[0].assets.iter().map(|a| &a.name).collect::<Vec<_>>());
+            let page = fdroid_page(&http, &repo.host, &repo.path).await.unwrap();
+            println!("  source {:?}", fdroid_source_link(&page));
+            assert!(http.head(&r[0].assets[0].url).send().await.unwrap().status().is_success());
+        }
+    }
+
 
     #[test]
     fn tokens_stay_on_their_host() {
