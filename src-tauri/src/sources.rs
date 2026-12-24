@@ -235,6 +235,42 @@ pub async fn fdroid_package(http: &reqwest::Client, host: &str, package: &str) -
     Ok(Some(serde_json::from_value(v)?))
 }
 
+/// An app found by searching F-Droid.
+#[derive(Debug, Clone, Serialize)]
+pub struct FdFound {
+    pub name: String,
+    pub summary: String,
+    pub icon: Option<String>,
+    pub url: String,
+    pub package: String,
+}
+
+/// Searches F-Droid by name and description, best matches first as F-Droid orders them.
+pub async fn fdroid_search(http: &reqwest::Client, q: &str) -> Result<Vec<FdFound>> {
+    let v: serde_json::Value = get_json(http.get("https://search.f-droid.org/api/search_apps").query(&[("q", q), ("lang", "en")]), "F-Droid's search").await?;
+    Ok(fdroid_found(&v))
+}
+
+fn fdroid_found(v: &serde_json::Value) -> Vec<FdFound> {
+    let text = |a: &serde_json::Value, k: &str| a[k].as_str().map(str::trim).filter(|s| !s.is_empty()).map(String::from);
+    v["apps"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|a| {
+            let repo = parse(a["url"].as_str()?).ok().filter(|r| r.kind == SourceKind::Fdroid)?;
+            Some(FdFound {
+                name: text(a, "name").unwrap_or_else(|| repo.name().to_string()),
+                summary: text(a, "summary").unwrap_or_default(),
+                icon: text(a, "icon").filter(|i| i.starts_with("https://")),
+                url: repo.web_url(),
+                package: repo.path,
+            })
+        })
+        .take(50)
+        .collect()
+}
+
 /// The app's page on F-Droid or IzzyOnDroid.
 pub async fn fdroid_page(http: &reqwest::Client, host: &str, package: &str) -> Result<String> {
     let url = if host == IZZY { format!("https://{IZZY}/fdroid/index/apk/{package}") } else { format!("https://{FDROID}/en/packages/{package}/") };
@@ -532,11 +568,25 @@ mod tests {
         assert_eq!(fdroid_source_link(page).as_deref(), Some("https://github.com/x/y"));
     }
 
+    #[test]
+    fn fdroid_search_results() {
+        let v = serde_json::json!({"apps": [
+            {"name": "Markor", "summary": "Text editor", "icon": "https://ftp.fau.de/i.png", "url": "https://f-droid.org/en/packages/net.gsantner.markor"},
+            {"name": "", "icon": "http://plain/i.png", "url": "https://f-droid.org/en/packages/a.b.thing"},
+            {"name": "Elsewhere", "url": "https://evil.example/packages/x.y"}]});
+        let r = fdroid_found(&v);
+        assert_eq!(r.len(), 2, "only links to F-Droid itself");
+        assert_eq!((r[0].package.as_str(), r[0].url.as_str()), ("net.gsantner.markor", "https://f-droid.org/packages/net.gsantner.markor"));
+        assert_eq!((r[1].name.as_str(), r[1].icon.as_ref()), ("thing", None));
+    }
+
     /// `cargo test -- --ignored fdroid_live`: the real services.
     #[tokio::test]
     #[ignore]
     async fn fdroid_live() {
         let http = client();
+        let found = fdroid_search(&http, "markor").await.unwrap();
+        assert!(found.iter().any(|f| f.package == "net.gsantner.markor"), "{found:?}");
         for link in ["https://f-droid.org/packages/org.videolan.vlc", "https://f-droid.org/packages/com.looker.droidify", "https://apt.izzysoft.de/fdroid/index/apk/com.aurora.store"] {
             let repo = parse(link).unwrap();
             let r = releases(&http, &repo, &Tokens::default()).await.unwrap();

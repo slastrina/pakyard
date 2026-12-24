@@ -655,3 +655,7 @@ button.link:hover { text-decoration: underline; }
 .choice:hover, .choice:focus-visible { border-color: var(--accent); background: var(--accent-wash); outline: none; }
 .choice b { display: block; margin-bottom: 3px; }
 .choice span { color: var(--muted); font-size: 13px; overflow-wrap: anywhere; }
+
+/* Discover's F-Droid results, under the lists' own. */
+.fd-section { margin-top: 22px; }
+.fd-section .dname .meta { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }

@@ -205,7 +205,8 @@ Pakyard tells you and lets you pick a different name, like `please`.
   and when Pakyard opens (a switch in Settings). If GitHub limits requests during one, the
   notification says so, and clicking it opens GitHub's guide to making a token.
 - **F-Droid and IzzyOnDroid** apps, by their page's link: Pakyard picks the build for the
-  phone's processor, and installs and updates it like any release.
+  phone's processor, and installs and updates it like any release. On Android, Discover's
+  search finds them too: F-Droid gets the words only when you tap Search F-Droid.
 - **On this phone** (Android) lists apps installed some other way, so Pakyard can take over
   their updates: ones from F-Droid, ones in Pakyard's lists, and ones installed by hand (Find
   asks F-Droid and IzzyOnDroid about that app, and only when tapped). Google Play's updates

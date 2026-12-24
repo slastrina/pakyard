@@ -209,7 +209,7 @@ struct AddApp {
 }
 
 #[tauri::command]
-async fn app_add(state: St<'_>, app: AddApp) -> Res<AppView> {
+async fn app_add(handle: AppHandle, state: St<'_>, app: AddApp) -> Res<AppView> {
     let repo = sources::parse(&app.url).map_err(err)?;
     {
         let s = state.store.lock().await;
@@ -232,6 +232,10 @@ async fn app_add(state: St<'_>, app: AddApp) -> Res<AppView> {
         added_at: store::now(),
     };
     check_one(&state, &mut tracked).await;
+    // On the phone already? Then say which version.
+    if tracked.options.android_package.is_some() {
+        sync_android_versions(&handle, std::slice::from_mut(&mut tracked));
+    }
     let v = view(&tracked);
     state.store.lock().await.data.apps.push(tracked);
     state.save().await?;
@@ -357,6 +361,12 @@ async fn phone_find(state: St<'_>, package: String, version_code: u64, from: Str
         }
     }
     Ok(out)
+}
+
+/// Discover's F-Droid search (Android).
+#[tauri::command]
+async fn fdroid_search(state: St<'_>, q: String) -> Res<Vec<sources::FdFound>> {
+    sources::fdroid_search(&state.http, q.trim()).await.map_err(err)
 }
 
 /// Opens Google Play's own list of updates, or one app's page there.
@@ -2218,6 +2228,7 @@ pub fn run() {
             phone_apps,
             phone_find,
             play_open,
+            fdroid_search,
             widget_add,
             github_status,
             export_to,

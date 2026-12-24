@@ -2985,11 +2985,11 @@ function renderDiscover() {
   if (!s.discoverAll) pool = pool.filter((a) => a.supported);
   pool.sort((a, b) => Number(b.supported) - Number(a.supported));
   const errs = cats.filter((c) => c.error);
-  let html = `<div class="toolbar discover-bar">
-      <input class="field" id="dq" placeholder="Search every list" value="${esc(state.discover.q)}" autocomplete="off" spellcheck="false">
+  const bar = `<div class="toolbar discover-bar">
+      <input class="field" id="dq" placeholder="${phoneOn() ? "Search every list and F-Droid" : "Search every list"}" enterkeyhint="search" value="${esc(state.discover.q)}" autocomplete="off" spellcheck="false">
       <label class="check"><input type="checkbox" id="d-all" ${s.discoverAll ? "checked" : ""}> Show apps for other systems</label>
-    </div>
-    <div class="list-chips">${lists
+    </div>`;
+  let html = `<div class="list-chips">${lists
       .map((l) => `<button class="lchip${!q && l.ref === current?.ref ? " active" : ""}" data-list="${esc(l.ref)}">${esc(l.name)}${l.catalog.official || l.catalog.name === l.name ? "" : ` <small>${esc(l.catalog.name)}</small>`}</button>`)
       .join("")}<button class="lchip add" id="d-addlist" title="Add a list of apps to browse here">+ Add a list</button></div>`;
   if (!cats.length && state.catalog?.status === "loading") html += `<div class="loading">${spinner} Getting the lists…</div>`;
@@ -2997,17 +2997,26 @@ function renderDiscover() {
   else {
     if (current && !q) html += `<p class="meta list-about">${esc(current.description)}${current.catalog.official ? ` · <a href="#" data-href="https://github.com/slastrina/pakyard/tree/main/catalog">Suggest an app</a>` : `${current.description ? " · " : ""}${current.apps.length} app${current.apps.length === 1 ? "" : "s"} · <a href="#" data-remove-cat="${esc(current.catalog.url)}">Remove this list</a>`}</p>`;
     html += `<div class="cards">${pool.map(card).join("")}</div>`;
-    if (!pool.length) html += `<div class="empty"><p>${q ? `Nothing matches “${esc(q)}”.` : "Nothing in this list runs here."}</p></div>`;
+    if (!pool.length && !(q && phoneOn())) html += `<div class="empty"><p>${q ? `Nothing matches “${esc(q)}”.` : "Nothing in this list runs here."}</p></div>`;
     if (!s.discoverAll && hidden) html += `<p class="meta" style="margin-top:12px">${hidden} more for other systems: <a href="#" id="d-show-all">show them</a>.</p>`;
   }
+  if (q && phoneOn()) html += fdroidSection();
   for (const c of errs) html += `<p class="meta warn-line">${esc(c.name)}: ${esc(c.error)}${c.fetchedAt ? " (showing the last copy)" : ""}${c.official ? "" : ` · <a href="#" data-remove-cat="${esc(c.url)}">Remove</a>`}</p>`;
   const el = $("#content");
-  el.innerHTML = html;
+  // The search box stays put while the results under it change: rebuilding it on each letter
+  // drops fast typing, and restarts a phone keyboard's word.
+  if ($("#dq", el) && $("#d-rest", el)) {
+    $("#d-rest", el).innerHTML = html;
+    $("#d-all", el).checked = s.discoverAll;
+    if ($("#dq", el).value !== state.discover.q) $("#dq", el).value = state.discover.q;
+  } else el.innerHTML = `${bar}<div id="d-rest">${html}</div>`;
   const dq = $("#dq", el);
   dq.oninput = (e) => {
     state.discover.q = e.target.value;
     rerender();
   };
+  dq.onkeydown = (e) => { if (e.key === "Enter" && phoneOn()) { dq.blur(); searchFdroid(); } };
+  wireFdroid(el);
   $("#d-all", el).onchange = (e) => {
     s.discoverAll = e.target.checked;
     saveSettings();
@@ -3020,6 +3029,91 @@ function renderDiscover() {
   for (const l of el.querySelectorAll("[data-remove-cat]")) l.onclick = (e) => { e.preventDefault(); removeCatalog(l.dataset.removeCat); };
   el.querySelector("[data-nav-settings]")?.addEventListener("click", () => go({ kind: "settings" }));
   wireCards(el, pool);
+}
+
+// ── F-Droid, from Discover's search (Android) ───────────────────────────────────────
+// Typing only filters Pakyard's lists: F-Droid is asked when its button (or Enter) is tapped.
+state.fd = null; // { q, status, apps, error }
+
+async function searchFdroid() {
+  const q = state.discover.q.trim();
+  if (q.length < 2 || (state.fd?.q === q && state.fd.status !== "error")) return;
+  const run = (state.fd = { q, status: "loading", apps: [] });
+  rerender();
+  try {
+    run.apps = await invoke("fdroid_search", { q });
+    run.status = "ok";
+  } catch (e) {
+    run.status = "error";
+    run.error = String(e);
+  }
+  rerender();
+}
+
+/// The tracked app for an F-Droid package: from F-Droid itself, or followed somewhere else.
+const trackedPackage = (pkg) => state.snap.apps.find((a) => (a.repo.kind === "fdroid" && a.repo.path === pkg) || a.options.androidPackage === pkg);
+
+function fdroidSection() {
+  const q = state.discover.q.trim();
+  const f = state.fd?.q === q ? state.fd : null;
+  const head = `<div class="section-head"><h2>On F-Droid${f?.status === "ok" ? ` <span class="count">${f.apps.length}</span>` : ""}</h2></div>`;
+  let body;
+  if (!f) body = `<button class="btn" id="fd-go" ${q.length < 2 ? "disabled" : ""}>Search F-Droid for “${esc(q)}”</button>`;
+  else if (f.status === "loading") body = `<div class="loading">${spinner} Searching F-Droid…</div>`;
+  else if (f.status === "error") body = `<div class="notice bad selectable">${esc(f.error)}</div><button class="btn" id="fd-go">Try again</button>`;
+  else if (!f.apps.length) body = `<p class="meta">Nothing on F-Droid matches “${esc(q)}”.</p>`;
+  else
+    body = `<div class="cards">${f.apps
+      .map((a) => {
+        const t = trackedPackage(a.package);
+        const working = state.progress.get(t?.id) || state.fdBusy.has(a.package);
+        const [label, primary] = working ? [`${spinner} Installing…`, false] : t?.updateAvailable ? ["Update", true] : t?.installedVersion ? ["Open", true] : ["Install", true];
+        return `<div class="dcard" data-fd="${esc(a.package)}">
+          <div class="dtop">${appTile({ key: `fd:${a.package}`, name: a.name, icon: a.icon })}<div class="dname"><b>${esc(a.name)}</b><div class="meta">${esc(a.package)}</div></div></div>
+          <p class="ddesc">${esc(a.summary)}</p>
+          <div class="dfoot">${t?.installedVersion ? `<span class="have">● Installed · ${esc(t.installedVersion)}</span>` : ""}<span class="grow"></span>
+            <button class="btn small ghost" data-fd-page>Details</button>
+            <button class="btn small${primary ? " primary" : ""}" data-fd-act ${working ? "disabled" : ""}>${label}</button></div>
+        </div>`;
+      })
+      .join("")}</div>`;
+  return `<div class="section fd-section">${head}${body}</div>`;
+}
+
+state.fdBusy = new Set();
+
+function wireFdroid(root) {
+  if ($("#fd-go", root)) $("#fd-go", root).onclick = searchFdroid;
+  for (const c of root.querySelectorAll("[data-fd]")) {
+    const a = state.fd.apps.find((x) => x.package === c.dataset.fd);
+    c.querySelector("[data-fd-page]").onclick = () => invoke("open_url", { url: a.url }).catch((e) => toast(String(e), true));
+    c.querySelector("[data-fd-act]").onclick = () => fdroidAct(a);
+  }
+}
+
+/// Open, update or install an app found on F-Droid. Installing tracks it, so it stays current.
+async function fdroidAct(a) {
+  let t = trackedPackage(a.package);
+  if (t?.installedVersion && !t.updateAvailable) {
+    return invoke("app_open", { path: null, names: [a.name], package: a.package }).catch((e) => toast(String(e), true));
+  }
+  state.fdBusy.add(a.package);
+  rerender();
+  try {
+    if (!t) {
+      t = await invoke("app_add", { app: { url: a.url, name: a.name, installedVersion: null, options: { prereleases: false, assetFilter: null, androidPackage: a.package, trackOnly: false } } });
+      replaceApp(t);
+      state.phone = null; // "On this phone" lists it no more
+      renderNav();
+      if (t.installedVersion && !t.updateAvailable) return toast(`${a.name} is on this phone already: Pakyard tracks it now`);
+    }
+    await installApp(t.id);
+  } catch (e) {
+    toast(`${a.name}: ${e}`, true);
+  } finally {
+    state.fdBusy.delete(a.package);
+    rerender();
+  }
 }
 
 function card(a) {
