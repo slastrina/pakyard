@@ -172,6 +172,11 @@ pub fn apps_only(text: &str) -> String {
     v.to_string()
 }
 
+/// A file or folder on some computer, whichever system it came from ("/Users/…", "C:\\…").
+fn is_local(s: &str) -> bool {
+    s.starts_with(['/', '\\', '~']) || (s.as_bytes().get(1) == Some(&b':') && s.as_bytes()[0].is_ascii_alphabetic())
+}
+
 /// The other computer's preferences over these, keeping what belongs to this one: tokens,
 /// picked program copies, and paths.
 pub fn merge_settings(mine: &Settings, theirs: &serde_json::Value) -> Settings {
@@ -181,7 +186,7 @@ pub fn merge_settings(mine: &Settings, theirs: &serde_json::Value) -> Settings {
     let mut launcher = mine.launcher.clone();
     launcher.extend(t.launcher.iter().filter(|l| !mine.launcher.iter().any(|m| m.key == l.key)).cloned());
     let mut catalogs = mine.catalogs.clone();
-    catalogs.extend(t.catalogs.iter().filter(|c| !mine.catalogs.contains(c) && !std::path::Path::new(c).is_absolute()).cloned());
+    catalogs.extend(t.catalogs.iter().filter(|c| !mine.catalogs.contains(c) && !is_local(c)).cloned());
     Settings {
         github_token: mine.github_token.clone(),
         gitlab_token: mine.gitlab_token.clone(),
@@ -216,9 +221,9 @@ mod tests {
     #[test]
     fn keeps_what_belongs_to_this_computer() {
         let mine = Settings { github_token: Some("mine".into()), theme: "dark".into(), welcome: 3, ..Default::default() };
-        let s = merge_settings(&mine, &serde_json::json!({ "theme": "light", "githubToken": "theirs", "catalogs": ["me/list", "/Users/them/list"], "welcome": 1 }));
+        let s = merge_settings(&mine, &serde_json::json!({ "theme": "light", "githubToken": "theirs", "catalogs": ["me/list", "/Users/them/list", "C:\\lists", "~/lists", "https://x.dev/l.json"], "welcome": 1 }));
         assert_eq!((s.theme.as_str(), s.github_token.as_deref(), s.welcome), ("light", Some("mine"), 3));
-        assert_eq!(s.catalogs, ["me/list"]);
+        assert_eq!(s.catalogs, ["me/list", "https://x.dev/l.json"]);
         let a = apps_only(r#"{"pakyard":1,"apps":[{"name":"x","installedVersion":"1","installedPath":"/A"}]}"#);
         assert!(!a.contains("\"1\"") && !a.contains("/A"));
     }
