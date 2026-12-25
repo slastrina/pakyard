@@ -24,6 +24,10 @@ macOS, Windows, Linux and Android (Tauri 2), identifier `com.iokig.pakyard`.
   with a `.desktop` entry, and installs deb/rpm via apt/dnf/zypper with pkexec. Android
   hands the APK to the system installer through `plugins/apk` and records the package name
   so the installed version is read back from Android.
+- Safety: a published SHA-256 (GitHub's digest, or a checksum file in the release) must match.
+  macOS stages the new bundle next to the old, requires the same signing team as the installed
+  copy, then swaps; the old one moves to `<app data>/previous/` for `app_go_back`.
+- Per app: `hold`, `skipVersion`, `autoUpdate` (background loop, never while it's running).
 - Installed version: what Pakyard installed, what the user entered, or (Android) what the OS
   reports.
 
@@ -39,7 +43,7 @@ streamed to the window as `task` events. Project scope = a folder; the manager r
 | brew | macOS, Linux | ✓ | | `brew outdated --json=v2` |
 | mas | macOS | ✓ | | `mas outdated` |
 | winget, choco, scoop | Windows | ✓ | | their upgrade/outdated/status output |
-| apt, dnf, pacman, flatpak, snap | Linux | ✓ | | their upgradable lists |
+| apt, dnf, zypper, pacman, flatpak, snap | Linux | ✓ | | their upgradable lists |
 | npm, pnpm | desktop | ✓ | ✓ | `outdated --json` |
 | yarn | desktop | | ✓ | npm registry |
 | pip | desktop | ✓ | ✓ (venv) | `pip list --outdated` |
@@ -47,6 +51,21 @@ streamed to the window as `task` events. Project scope = a folder; the manager r
 | poetry | desktop | | ✓ | `poetry show --outdated` |
 | uv | desktop | ✓ (tools) | ✓ | PyPI / `uv pip list --outdated` |
 | cargo, gem | desktop | ✓ | | crates.io / `gem outdated` |
+
+System managers (`system.rs`): softwareupdate, windowsupdate, msstore, fwupd, and `ubuntu`
+(`do-release-upgrade -c`), which "update everything" always leaves out (`on_its_own`).
+
+- **Holds**: `settings.held` (manager, id, dir, version). With anything held, "update all"
+  becomes one update at a time.
+- **Security** (`security.rs`, off by default): osv.dev `querybatch` for the installed and
+  newest versions; an update's fixes are the advisories only the installed one has, counted
+  once across aliases. `MAL-` advisories on the newest version hold it.
+- **History** (`history.rs`): `history.jsonl`, by "window", "pls", "agent" or "auto".
+- **Setup** (`setup.rs`): an export plus `packages` (each manager's `chosen()`, without
+  dependencies), `packageSources` (only brew, flatpak and scoop: others can carry passwords)
+  and shortcuts. `plan` compares it with this computer; the window or `pls setup` queues it.
+- **Clean up** (`cleanup.rs`): scanning only looks (dry runs and folder sizes). Cleaning runs
+  the manager's own command, or empties Pakyard's own folders and Cargo's download cache.
 
 Elevation: Linux system managers run through `pkexec`; Chocolatey runs through a UAC
 prompt (`Start-Process -Verb RunAs`).
@@ -63,6 +82,9 @@ shell for `$PATH` once (4 s timeout) and adds the usual install locations.
   packages, each section with Update all.
 - **Manager**: Installed (filter, hide dependencies), Updates, Search/Add.
 - **Activity drawer**: every running and finished command with its output.
+- **History** and **Clean up** pages. `i18n.js` translates text as it's added to the page
+  (English is the key, `src/i18n/`); `a11y.js` names controls and keeps the focus across
+  redraws. Both run from one MutationObserver in `app.js`.
 - Settings: check interval, notifications, GitHub/GitLab tokens, which managers show,
   theme, import/export.
 
@@ -150,4 +172,3 @@ Pakyard export, any JSON array of objects with `url`, or one link per line.
 
 - iOS (no sideloading).
 - Self-update of Pakyard via the Tauri updater (Homebrew and the release list cover it).
-- Non-release sources (direct web pages, F-Droid repos, APKMirror and the like).

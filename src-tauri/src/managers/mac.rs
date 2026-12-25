@@ -43,6 +43,8 @@ pub fn parse_brew_info(json: &str) -> Result<Vec<Package>> {
             latest: f["versions"]["stable"].as_str().map(Into::into),
             description: f["desc"].as_str().map(Into::into),
             kind: Some(if requested { "formula" } else { "dependency" }.into()),
+                held: false,
+                security: None,
         });
     }
     for c in v["casks"].as_array().into_iter().flatten() {
@@ -54,6 +56,8 @@ pub fn parse_brew_info(json: &str) -> Result<Vec<Package>> {
             latest: c["version"].as_str().map(Into::into),
             description: c["desc"].as_str().map(Into::into),
             kind: Some("cask".into()),
+                held: false,
+                security: None,
         });
     }
     Ok(out)
@@ -77,6 +81,8 @@ pub fn parse_brew_outdated(json: &str) -> Result<Vec<Package>> {
                 latest: f["current_version"].as_str().map(Into::into),
                 description: None,
                 kind: Some(kind.into()),
+                held: false,
+                security: None,
             });
         }
     }
@@ -176,7 +182,7 @@ pub fn parse_mas(text: &str) -> Vec<Package> {
                 None if !ver.is_empty() => (Some(ver.to_string()), None),
                 None => (None, None),
             };
-            Some(Package { id: id.into(), name: name.into(), version, latest, description: None, kind: None })
+            Some(Package { id: id.into(), name: name.into(), version, latest, description: None, kind: None, held: false, security: None })
         })
         .collect()
 }

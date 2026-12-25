@@ -36,6 +36,8 @@ pub fn parse_winget(text: &str) -> Vec<Package> {
                 description: cell(&r, "Source").map(|s| format!("from {s}")),
                 kind: None,
                 id,
+                held: false,
+                security: None,
             })
         })
         .collect()
@@ -59,9 +61,16 @@ impl Manager for Winget {
         let out = capture(&Cmd::new("winget", &["search", q]).args_if(true, WINGET_FLAGS)).await?;
         Ok(parse_winget(&out.stdout).into_iter().map(|p| Package { latest: p.version, version: None, ..p }).collect())
     }
+    async fn chosen(&self, s: &Scope) -> Result<Vec<Package>> {
+        // `winget list` also shows everything it can't install again (ARP\\…, MSIX\\…).
+        Ok(self.list(s).await?.into_iter().filter(|p| !p.id.contains('\\') && !p.id.contains('…')).collect())
+    }
     fn install(&self, _s: &Scope, p: &Package) -> Result<Cmd> {
         Ok(Cmd::new("winget", &["install", "--id", &p.id, "--exact", "--silent", "--accept-package-agreements"])
             .args_if(true, WINGET_FLAGS))
+    }
+    fn install_version(&self, _s: &Scope, p: &Package, v: &str) -> Result<Cmd> {
+        Ok(Cmd::new("winget", &["install", "--id", &p.id, "--exact", "--version", v, "--silent", "--force", "--accept-package-agreements"]).args_if(true, WINGET_FLAGS))
     }
     fn uninstall(&self, _s: &Scope, p: &Package) -> Result<Cmd> {
         Ok(Cmd::new("winget", &["uninstall", "--id", &p.id, "--exact", "--silent"]).args_if(true, WINGET_FLAGS))
@@ -129,6 +138,9 @@ impl Manager for Choco {
     }
     fn install(&self, _s: &Scope, p: &Package) -> Result<Cmd> {
         Ok(Cmd::new("choco", &["install", &p.id, "-y"]).elevated())
+    }
+    fn install_version(&self, _s: &Scope, p: &Package, v: &str) -> Result<Cmd> {
+        Ok(Cmd::new("choco", &["install", &p.id, "--version", v, "--allow-downgrade", "-y"]).elevated())
     }
     fn uninstall(&self, _s: &Scope, p: &Package) -> Result<Cmd> {
         Ok(Cmd::new("choco", &["uninstall", &p.id, "-y"]).elevated())

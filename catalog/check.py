@@ -18,7 +18,7 @@ from concurrent.futures import ThreadPoolExecutor
 ROOT = os.path.dirname(os.path.abspath(__file__))
 OSES = {"macos", "windows", "linux", "android"}
 # Keys a source can have: Pakyard's package managers, and the places that aren't one.
-MANAGERS = {"brew", "formula", "mas", "winget", "choco", "scoop", "msstore", "apt", "dnf", "pacman",
+MANAGERS = {"brew", "formula", "mas", "winget", "choco", "scoop", "msstore", "apt", "dnf", "zypper", "pacman",
             "flatpak", "snap", "npm", "pnpm", "yarn", "pip", "pipx", "uv", "cargo", "gem"}
 OTHER = {"release", "appstore", "play", "chrome", "web"}
 ID = re.compile(r"^[a-z0-9][a-z0-9.-]{0,63}$")

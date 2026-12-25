@@ -169,6 +169,13 @@ impl Manager for Dnf {
             })
             .collect())
     }
+    async fn chosen(&self, _s: &Scope) -> Result<Vec<Package>> {
+        let out = capture(&Cmd::new("dnf", &["repoquery", "-q", "--userinstalled", "--qf", "%{name}\n"])).await?.stdout_or_err()?;
+        let mut names: Vec<&str> = out.lines().map(str::trim).filter(|l| !l.is_empty()).collect();
+        names.sort_unstable();
+        names.dedup();
+        Ok(names.into_iter().map(|n| Package::new(n, None)).collect())
+    }
     fn install(&self, _s: &Scope, p: &Package) -> Result<Cmd> {
         Ok(Cmd::new("dnf", &["install", "-y", &p.id]).elevated())
     }
@@ -184,6 +191,101 @@ impl Manager for Dnf {
     }
     fn refresh(&self) -> Option<Cmd> {
         Some(Cmd::new("dnf", &["makecache"]).elevated())
+    }
+}
+
+pub struct Zypper;
+
+static ZYPPER: Meta = Meta {
+    id: "zypper",
+    name: "Zypper",
+    program: "zypper",
+    platforms: LINUX,
+    project: false,
+    global: true,
+    markers: &[],
+    homepage: "https://en.opensuse.org/Portal:Zypper",
+    blurb: "openSUSE and SUSE packages",
+    refresh: true,
+    system: false,
+    search: true,
+};
+
+/// Zypper's tables: a header row, a "--+--" rule, then rows, with " | " between columns.
+pub fn zypper_table(text: &str) -> Vec<Vec<(String, String)>> {
+    let mut head: Vec<String> = vec![];
+    let mut last: Vec<String> = vec![];
+    let mut rows = vec![];
+    for l in text.lines() {
+        let cells: Vec<String> = l.split('|').map(|c| c.trim().to_string()).collect();
+        if l.starts_with('-') && l.contains("-+-") {
+            head = std::mem::take(&mut last);
+        } else if !head.is_empty() && cells.len() == head.len() {
+            rows.push(head.iter().cloned().zip(cells).collect());
+        } else {
+            last = cells;
+        }
+    }
+    rows
+}
+
+fn zypper(args: &[&str]) -> Cmd {
+    Cmd::new("zypper", &["--non-interactive", "--quiet"]).args_if(true, args)
+}
+
+/// Tumbleweed and Slowroll move as a whole: `dup`, not `update`.
+fn rolling(os_release: &str) -> bool {
+    os_release.lines().any(|l| l.starts_with("ID=") && (l.contains("tumbleweed") || l.contains("slowroll")))
+}
+
+#[async_trait]
+impl Manager for Zypper {
+    fn meta(&self) -> &'static Meta {
+        &ZYPPER
+    }
+    async fn list(&self, s: &Scope) -> Result<Vec<Package>> {
+        Dnf.list(s).await
+    }
+    async fn chosen(&self, _s: &Scope) -> Result<Vec<Package>> {
+        let out = capture(&zypper(&["packages", "--userinstalled"])).await?.stdout_or_err()?;
+        Ok(zypper_table(&out).iter().filter(|r| cell(r, "S").is_some_and(|s| s.starts_with('i'))).filter_map(|r| Some(Package::new(cell(r, "Name")?, cell(r, "Version").map(Into::into)))).collect())
+    }
+    async fn outdated(&self, _s: &Scope) -> Result<Vec<Package>> {
+        let out = capture(&zypper(&["list-updates"])).await?.stdout_or_err()?;
+        Ok(zypper_table(&out)
+            .iter()
+            .filter_map(|r| {
+                Some(Package {
+                    latest: cell(r, "Available Version").map(Into::into),
+                    ..Package::new(cell(r, "Name")?, cell(r, "Current Version").map(Into::into))
+                })
+            })
+            .collect())
+    }
+    async fn search(&self, _s: &Scope, q: &str) -> Result<Vec<Package>> {
+        // Exit code 104 means nothing matched.
+        let out = capture(&zypper(&["search", "--type", "package", q])).await?;
+        Ok(zypper_table(&out.stdout)
+            .iter()
+            .filter_map(|r| Some(Package { description: cell(r, "Summary").map(Into::into), ..Package::new(cell(r, "Name")?, None) }))
+            .collect())
+    }
+    fn install(&self, _s: &Scope, p: &Package) -> Result<Cmd> {
+        Ok(Cmd::new("zypper", &["--non-interactive", "install", &p.id]).elevated())
+    }
+    fn uninstall(&self, _s: &Scope, p: &Package) -> Result<Cmd> {
+        Ok(Cmd::new("zypper", &["--non-interactive", "remove", &p.id]).elevated())
+    }
+    fn upgrade(&self, _s: &Scope, p: Option<&Package>) -> Result<Cmd> {
+        let whole = if rolling(&std::fs::read_to_string("/etc/os-release").unwrap_or_default()) { "dup" } else { "update" };
+        Ok(match p {
+            Some(p) => Cmd::new("zypper", &["--non-interactive", "update", &p.id]),
+            None => Cmd::new("zypper", &["--non-interactive", whole]),
+        }
+        .elevated())
+    }
+    fn refresh(&self) -> Option<Cmd> {
+        Some(Cmd::new("zypper", &["--non-interactive", "refresh"]).elevated())
     }
 }
 
@@ -419,6 +521,20 @@ impl Manager for Snap {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn zypper_tables() {
+        // Leap 15.5 and Tumbleweed, with the warnings zypper prints first.
+        let up = "Warning: Repository 'Main Update Repository' metadata expired since 2025-08-30 08:17:31 UTC.\n\n\nS  | Repository | Name     | Current Version | Available Version | Arch\n---+------------+----------+-----------------+-------------------+-------\nv  | Update     | aaa_base | 84.87-150300.10.20.1 | 84.87-150300.10.23.1 | x86_64\n";
+        let r = zypper_table(up);
+        assert_eq!(r.len(), 1);
+        assert_eq!((cell(&r[0], "Name"), cell(&r[0], "Available Version")), (Some("aaa_base"), Some("84.87-150300.10.23.1")));
+        let se = "\nS  | Name    | Summary                                  | Type\n---+---------+------------------------------------------+--------\n   | ripgrep | A search tool that combines ag with grep | package\n";
+        assert_eq!(cell(&zypper_table(se)[0], "Summary"), Some("A search tool that combines ag with grep"));
+        assert!(zypper_table("No matching items found.\n").is_empty());
+        assert!(rolling("NAME=\"openSUSE Tumbleweed\"\n# VERSION=\"20261223\"\nID=\"opensuse-tumbleweed\"\n"));
+        assert!(!rolling("ID=\"opensuse-leap\"\n"));
+    }
 
     #[test]
     fn apt_upgradable() {

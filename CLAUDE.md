@@ -11,6 +11,8 @@ in `plugins/apk`. Read SPEC.md first.
   add a glyph colour in `src/app.js` (`GLYPHS`), and a parser test with real output.
 - `pls` CLI: `src-tauri/src/cli.rs` (commands), `shortcuts.rs` (`pls run`), entry in `main.rs`.
   Try it with `ln -s src-tauri/target/debug/pakyard /tmp/pls && /tmp/pls help`.
+- Window text is written in English in `src/`; add translations for new strings to every file in
+  `src/i18n/` and run `node scripts/check-i18n.mjs`.
 - Discover lists: `catalog/` (README there); run `python3 catalog/check.py --online` after
   editing, and add new list files to `BUNDLED` in `catalog.rs`.
 - Never name other apps in the same space in code or docs.

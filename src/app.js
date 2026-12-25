@@ -1,6 +1,9 @@
 // Pakyard's window: the sources pane on the left, the selected source on the right, and an
 // activity drawer that follows every command as it runs.
 
+import { LANGUAGES, locale, setLanguage, tr, translate } from "./i18n.js";
+import { keepFocus, polish } from "./a11y.js";
+
 const T = window.__TAURI__;
 const invoke = T.core.invoke;
 const listen = T.event.listen;
@@ -9,6 +12,20 @@ const dialog = T.dialog;
 const $ = (sel, root = document) => root.querySelector(sel);
 const esc = (s) =>
   String(s ?? "").replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" })[c]);
+
+// Everything drawn passes through here before it's painted: translated, then named for
+// screen readers.
+new MutationObserver((changes) => {
+  const roots = new Set();
+  for (const c of changes) {
+    if (c.type === "characterData") translate(c.target);
+    else for (const n of c.addedNodes) if (n.isConnected) roots.add(n);
+  }
+  for (const n of roots) {
+    translate(n);
+    polish(n);
+  }
+}).observe(document.body, { childList: true, subtree: true, characterData: true });
 
 // ── State ───────────────────────────────────────────────────────────────────────────
 const state = {
@@ -30,6 +47,8 @@ const GLYPHS = {
   windowsupdate: ["", "#0078d4"],
   msstore: ["MS", "#5a4fcf"],
   fwupd: ["FW", "#5f6b7a"],
+  ubuntu: ["Ub", "#e95420"],
+  zypper: ["zy", "#5a9e2f"],
   brew: ["Hb", "#c4813a"],
   mas: ["AS", "#3b82f6"],
   winget: ["wg", "#2f6fcf"],
@@ -74,6 +93,7 @@ function toast(msg, bad = false, onClick = null) {
   const el = document.createElement("div");
   el.className = "toast" + (bad ? " bad" : "");
   el.textContent = msg;
+  if (bad) el.setAttribute("role", "alert");
   if (onClick) {
     el.classList.add("link");
     el.setAttribute("role", "button");
@@ -158,9 +178,10 @@ function modal(opts) {
 
 function openModal({ title, sub = "", body = "", actions = [], onOpen }, release) {
   const dlg = $("#modal");
+  const back = document.activeElement; // where the keyboard was
   dlg.innerHTML = `
     <button class="modal-x" aria-label="Close" title="Close">×</button>
-    <div class="modal-head"><h3>${esc(title)}</h3>${sub ? `<p>${sub}</p>` : ""}</div>
+    <div class="modal-head"><h3 id="modal-title">${esc(title)}</h3>${sub ? `<p>${sub}</p>` : ""}</div>
     <div class="modal-body">${body}</div>
     <div class="modal-foot"></div>`;
   return new Promise((resolve) => {
@@ -174,6 +195,7 @@ function openModal({ title, sub = "", body = "", actions = [], onOpen }, release
       delete dlg.close; // back to the real one
       if (modalFinish === finish) modalFinish = null;
       if (dlg.open) HTMLDialogElement.prototype.close.call(dlg);
+      if (back?.isConnected) back.focus?.({ preventScroll: true });
       if (!popped) {
         modalPops++; // our own history.back(), not the user's
         // The next dialog waits for this to land, so its own history entry isn't undone.
@@ -236,7 +258,9 @@ async function load(id, dir, what, { force = false, query = "" } = {}) {
   entry.promise = new Promise((r) => (done = r));
   try {
     const cmd = { list: "pm_list", outdated: "pm_outdated", search: "pm_search", sources: "pm_sources" }[what];
-    entry.data = await invoke(cmd, { manager: id, dir: dir || null, query });
+    const got = await invoke(cmd, { manager: id, dir: dir || null, query });
+    entry.data = got.filter((p) => !p.held).sort((a, b) => urgency(b) - urgency(a));
+    entry.held = got.filter((p) => p.held);
     entry.status = "ok";
   } catch (e) {
     entry.status = "error";
@@ -274,7 +298,9 @@ function busy(manager, dir, pkgId) {
 const lanes = new Map(); // lane → Promise of the last task in it
 const queued = new Map(); // task id → { rk, cancel }
 
-function runTask({ manager, dir, action, pkg, source, title }) {
+/// `call` runs something other than a package change in the manager's lane; `quiet` says
+/// nothing when it works (one of many).
+function runTask({ manager, dir, action, pkg, source, title, call, quiet }) {
   const whole = action === "upgradeall" || action === "refresh";
   if (source) pkg = { id: `source:${source.name}` };
   const rk = runKey(manager, dir, whole ? null : pkg?.id);
@@ -309,11 +335,11 @@ function runTask({ manager, dir, action, pkg, source, title }) {
     let broke = false; // the command failed, as opposed to finishing without a change
     try {
       // A warning means it finished but nothing changed (an exit code of 0 isn't proof).
-      const warning = await invoke("pm_run", { task: id, manager, dir: dir || null, action, package: source ? null : pkg || null, source: source || null });
+      const warning = await (call ? call(id) : invoke("pm_run", { task: id, manager, dir: dir || null, action, package: source ? null : pkg || null, source: source || null }));
       if (warning) {
         ok = false;
         toast(`${title}: ${warning}`, true);
-      } else toast(`${title}: done`);
+      } else if (!quiet) toast(`${title}: done`);
     } catch (e) {
       ok = false;
       broke = true;
@@ -326,12 +352,12 @@ function runTask({ manager, dir, action, pkg, source, title }) {
       const e = cached(manager, dir, "outdated");
       if (e?.data) e.data = e.data.filter((p) => !t.follow.done.has(tail(p.id)));
     }
-    invalidate(manager, dir);
+    if (!call) invalidate(manager, dir);
     rerender();
     renderNav();
     if (action === "upgradeall" && (broke || t.follow?.failed.size)) reportFailures(title, failuresOf(t), id);
     // Refresh the counts quietly.
-    load(manager, dir, "outdated");
+    if (!call) load(manager, dir, "outdated");
     return ok;
   })();
   lanes.set(lane, run);
@@ -418,7 +444,9 @@ const isQueued = (manager, dir, pkgId) => [...queued.values()].some((q) => q.rk 
 /// "Update all" for one manager: one command when it has one, otherwise each package in turn
 /// (pip), every one queued so the rest can be cancelled.
 async function updateAll(m, dir, label) {
-  if (m.upgradeAll !== false) return runTask({ manager: m.id, dir, action: "upgradeall", title: `Updating everything (${label})` });
+  // With something held, "update everything" would move it: the rest go one by one.
+  const held = state.snap.settings.held.some((h) => h.manager === m.id && (h.dir || "") === (dir || "")) || !!cached(m.id, dir, "outdated")?.held?.length;
+  if (m.upgradeAll !== false && !held) return runTask({ manager: m.id, dir, action: "upgradeall", title: `Updating everything (${label})` });
   const pkgs = cached(m.id, dir, "outdated")?.data || [];
   const since = Date.now();
   const results = await Promise.all(pkgs.map((pkg) => runTask({ manager: m.id, dir, action: "upgrade", pkg, title: `Updating ${pkg.name} (${label})` })));
@@ -469,6 +497,7 @@ function openActivity(open) {
   const el = $("#activity");
   el.hidden = state.tasks.size === 0;
   if (open !== undefined) el.classList.toggle("open", open);
+  $("#activity-bar").setAttribute("aria-expanded", String(el.classList.contains("open")));
 }
 
 function renderActivity() {
@@ -507,7 +536,7 @@ function renderActivity() {
 
 // ── Sources pane ────────────────────────────────────────────────────────────────────
 function navItem({ view, label, icon, badge, active, sub, dim }) {
-  return `<button class="nav-item${active ? " active" : ""}${sub ? " sub" : ""}${dim ? " dim" : ""}" data-nav='${esc(
+  return `<button${active ? ' aria-current="page"' : ""} class="nav-item${active ? " active" : ""}${sub ? " sub" : ""}${dim ? " dim" : ""}" data-nav='${esc(
     JSON.stringify(view)
   )}'>${icon || ""}<span class="grow">${esc(label)}</span>${badge || ""}</button>`;
 }
@@ -589,8 +618,24 @@ function renderNav() {
       badge: state.snap.settings.launcher.length ? `<span class="badge quiet">${state.snap.settings.launcher.length}</span>` : "",
       active: v.kind === "launcher",
     })}
+    ${navItem({
+      view: { kind: "history" },
+      label: "History",
+      icon: icon('<path d="M3.2 10a6.8 6.8 0 1 0 2-4.8M5 2.8v2.9h2.9M10 6.4V10l2.6 1.6" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round"/>'),
+      badge: "",
+      active: v.kind === "history",
+    })}
   </div>`;
 
+  if (canCleanUp()) {
+    html = html.replace(/<\/div>$/, `${navItem({
+      view: { kind: "cleanup" },
+      label: "Clean up",
+      icon: icon('<path d="M4 6h12M8 6V4.2h4V6m-6.6 0 .8 10.2h7.6L14.6 6M8.6 9v4.6M11.4 9v4.6" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round"/>'),
+      badge: "",
+      active: v.kind === "cleanup",
+    })}</div>`);
+  }
   const sys = systemManagers();
   if (sys.length) {
     html += `<div class="nav-group"><div class="nav-label">System</div>`;
@@ -665,8 +710,9 @@ function renderNav() {
   } else if (state.self?.newer) {
     html += `<button class="self-update" data-nav='${esc(JSON.stringify({ kind: "settings" }))}'>Pakyard ${esc(state.self.latest)} is out<span>See what's new →</span></button>`;
   }
-  $("#nav").innerHTML = html;
+  keepFocus($("#nav"), () => ($("#nav").innerHTML = html));
   $("#nav-settings").classList.toggle("active", v.kind === "settings");
+  $("#nav-settings").toggleAttribute("aria-current", v.kind === "settings");
   for (const b of $("#nav").querySelectorAll("[data-nav]")) b.onclick = () => go(JSON.parse(b.dataset.nav));
   $("#nav").oncontextmenu = navMenu;
   for (const id of ["add-project", "add-project-2"]) {
@@ -774,6 +820,11 @@ async function setChecked(m, on) {
   toast(on ? `${m.name} is checked for updates again` : `${m.name} won't be checked for updates. Its page still checks when you open it.`);
 }
 
+function drawer(open) {
+  const was = $("#shell").classList.toggle("drawer", open);
+  $("#menu-btn").setAttribute("aria-expanded", String(was));
+}
+
 function go(view) {
   if (view.kind === "manager" && !view.tab) view.tab = state.view.kind === "updates" ? "updates" : "installed";
   state.view = view;
@@ -781,7 +832,7 @@ function go(view) {
   try {
     localStorage.setItem("pakyard.view", JSON.stringify(view));
   } catch {}
-  $("#shell").classList.remove("drawer");
+  drawer(false);
   renderNav();
   render();
   $("#content").scrollTop = 0;
@@ -957,6 +1008,7 @@ function bulkActions(items) {
     mark: apps.filter((a) => a.options.trackOnly && a.latest && (!a.installedVersion || a.updateAvailable)),
     remove: [...apps.filter((a) => a.installedVersion && !a.options.trackOnly && !store), ...pkgs.filter((i) => i.mode !== "search" && !mgrMeta(i.manager)?.system)],
     untrack: apps,
+    hold: [...apps.filter((a) => a.installedVersion && !a.held), ...pkgs.filter((i) => i.mode !== "search" && !mgrMeta(i.manager)?.system && !isHeld(i.manager, i.dir, i.p.id))],
     trackOnly: apps.filter((a) => !a.options.trackOnly),
     trackInstall: apps.filter((a) => a.options.trackOnly),
   };
@@ -965,6 +1017,7 @@ function bulkActions(items) {
   return [
     ["install", anyUpdate && anyNew ? "Install or update" : anyNew ? "Install" : "Update", "primary"],
     ["mark", "Mark as updated", ""],
+    ["hold", "Hold", "ghost"],
     ["remove", apps.length && !pkgs.length ? "Uninstall" : "Remove", "danger"],
     ["untrack", "Stop tracking", "danger"],
     ["trackOnly", "Track only", "ghost"],
@@ -1009,6 +1062,11 @@ async function runBulk(k) {
       runTask({ manager: i.manager, dir: i.dir, action: how, pkg: i.p, title: `${how === "install" ? "Installing" : "Updating"} ${i.p.name} (${m?.name || i.manager})` });
     }
     for (const a of apps) await installApp(a.id);
+  } else if (k === "hold") {
+    for (const a of apps) await holdApp(a, { hold: true }, true);
+    for (const i of pkgs) await holdPkg(i.manager, i.dir, i.p, null, true);
+    toast(`${plural(xs.length, "item")} held: they stay as they are until you let them update again`);
+    done();
   } else if (k === "mark") {
     for (const a of apps) await markUpdated(a.id);
     done();
@@ -1070,6 +1128,149 @@ async function runBulk(k) {
   }
 }
 
+// ── Holding things at their version ─────────────────────────────────────────────────
+// An app or package can stay put (hold), or pass over one version (skip). Held ones leave
+// every count and "Update all", and are listed at the end of the Updates page.
+const heldAt = (manager, dir, id) => state.snap.settings.held.find((h) => h.manager === manager && h.id === id && (h.dir || "") === (dir || ""));
+const isHeld = (manager, dir, id) => !!heldAt(manager, dir, id);
+
+async function holdApp(a, change, quiet = false) {
+  try {
+    const app = await invoke("app_edit", { edit: { id: a.id, options: { ...a.options, ...change } } });
+    replaceApp(app);
+    if (!quiet) toast(change.hold ? `${a.name} stays on ${a.installedVersion || "its version"}` : change.skipVersion ? `${a.name} ${change.skipVersion} won't be offered. The next one will.` : `${a.name} updates again`);
+  } catch (e) {
+    toast(String(e), true);
+  }
+  renderNav();
+  rerender();
+}
+
+/// Hold a package: at its version (`version` null), or just past one version. `on` false lets
+/// it go.
+async function holdPkg(manager, dir, p, version, quiet = false, on = true) {
+  const s = state.snap.settings;
+  s.held = s.held.filter((h) => h !== heldAt(manager, dir, p.id));
+  if (on) s.held.push({ manager, id: p.id, dir: dir || null, version: version || null });
+  await saveSettings();
+  const e = cached(manager, dir, "outdated");
+  if (e?.data) {
+    const all = [...e.data, ...(e.held || [])];
+    const held = (x) => { const h = heldAt(manager, dir, x.id); return !!h && (!h.version || h.version === x.latest); };
+    e.data = all.filter((x) => !held(x));
+    e.held = all.filter(held);
+  }
+  if (!quiet) toast(!on ? `${p.name} updates again` : version ? `${p.name} ${short(version)} won't be offered. The next one will.` : `${p.name} stays on ${short(p.version) || "its version"}`);
+  renderNav();
+  rerender();
+}
+
+/// Right-click (or long-press) on an app or a package, in any list.
+document.addEventListener("contextmenu", (e) => {
+  const row = e.target.closest?.("#content .row");
+  if (!row || e.target.closest("input, .selectable, a")) return;
+  const items = row.dataset.app ? appMenu(state.snap.apps.find((a) => a.id === row.dataset.app)) : row.dataset.manager ? pkgMenu(row) : null;
+  if (!items?.length) return;
+  e.preventDefault();
+  contextMenu(e.clientX, e.clientY, items);
+});
+
+function appMenu(a) {
+  if (!a) return null;
+  const items = [{ label: "Details…", onClick: () => appDetails(a.id) }];
+  if (a.updateAvailable) items.push("-", { label: `Skip ${a.latest.version}`, onClick: () => holdApp(a, { skipVersion: a.latest.version }) });
+  if (a.installedVersion) {
+    if (!a.updateAvailable) items.push("-");
+    items.push({ label: a.held === "skip" ? `Offer ${a.latest.version} again` : `Hold at ${a.installedVersion}`, checked: a.held === "hold" || undefined, onClick: () => holdApp(a, a.held ? { hold: false, skipVersion: null } : { hold: true }) });
+  }
+  if (a.backTo) items.push({ label: `Go back to ${a.backTo}…`, onClick: () => goBack(a) });
+  if (canPickVersion(a)) items.push({ label: "Install another version…", onClick: () => pickVersion(a) });
+  return items;
+}
+
+function pkgMenu(row) {
+  const { manager, dir } = row.dataset;
+  const data = row.querySelector("[data-details]")?.dataset.details;
+  if (!data) return null;
+  const p = JSON.parse(data);
+  const m = mgrMeta(manager);
+  const items = [{ label: "Details…", onClick: () => pkgDetails(manager, dir || null, p) }];
+  if (m?.system || !p.version) return items;
+  items.push("-");
+  const h = heldAt(manager, dir, p.id);
+  if (h) items.push({ label: h.version ? `Offer ${short(h.version)} again` : "Let it update again", onClick: () => holdPkg(manager, dir || null, p, null, false, false) });
+  else {
+    if (p.latest && p.latest !== p.version) items.push({ label: `Skip ${short(p.latest)}`, onClick: () => holdPkg(manager, dir || null, p, p.latest) });
+    items.push({ label: `Hold at ${short(p.version)}`, onClick: () => holdPkg(manager, dir || null, p, null) });
+  }
+  return items;
+}
+
+/// Everything held that has something newer waiting, at the end of the Updates page.
+function heldSection(scopes) {
+  const apps = state.snap.apps.filter((a) => a.held && a.latest && a.installedVersion && a.latest.version !== a.installedVersion);
+  const pkgs = scopes.flatMap(({ m, dir, label }) => (cached(m.id, dir, "outdated")?.held || []).map((p) => ({ m, dir, label, p })));
+  if (!apps.length && !pkgs.length) return "";
+  const row = (name, meta, from, to, attrs) => `<div class="row held-row"><div><div class="name">${esc(name)}</div><div class="meta">${esc(meta)}</div></div>${verCell(from, to, true)}<div class="actions"><button class="btn small ghost" ${attrs}>${attrs.startsWith("data-why") ? "Why?" : "Let it update"}</button></div></div>`;
+  return `<details class="section held"${state.heldOpen ? " open" : ""}><summary>Held <span class="count">${apps.length + pkgs.length}</span><span class="meta">not updated until you say so</span></summary><div class="list">${
+    apps.map((a) => row(a.name, a.held === "skip" ? "This version is skipped" : "Held at its version", a.installedVersion, a.latest.version, `data-unhold-app="${esc(a.id)}"`)).join("")
+  }${pkgs.map(({ m, dir, label, p }) => row(p.name, p.security?.malicious ? `${label} · The newest version is reported as malicious` : `${label} · ${heldAt(m.id, dir, p.id)?.version ? "This version is skipped" : "Held at its version"}`, p.version, p.latest, p.security?.malicious ? `data-why='${esc(JSON.stringify({ manager: m.id, dir, p }))}'` : `data-unhold='${esc(JSON.stringify({ manager: m.id, dir, p }))}'`)).join("")}</div></details>`;
+}
+document.addEventListener("click", (e) => {
+  const b = e.target.closest?.("[data-unhold-app],[data-unhold],[data-why]");
+  if (!b) return;
+  if (b.dataset.why) {
+    const { manager, dir, p } = JSON.parse(b.dataset.why);
+    return pkgDetails(manager, dir, p);
+  }
+  if (b.dataset.unholdApp) {
+    const a = state.snap.apps.find((x) => x.id === b.dataset.unholdApp);
+    if (a) holdApp(a, { hold: false, skipVersion: null });
+  } else {
+    const { manager, dir, p } = JSON.parse(b.dataset.unhold);
+    holdPkg(manager, dir, p, null, false, false);
+  }
+});
+document.addEventListener("toggle", (e) => { if (e.target.matches?.("details.held")) state.heldOpen = e.target.open; }, true);
+
+// ── Going back to an earlier version ────────────────────────────────────────────────
+const canPickVersion = (a) => state.snap.edition !== "store" && !isMobile() && !a.options.trackOnly && !!a.latest && !!a.candidates.length;
+
+/// Put back the copy the last update replaced.
+async function goBack(a) {
+  if (!(await confirmBox(`Go back to ${a.name} ${a.backTo}?`, `Pakyard kept the copy that ${esc(a.installedVersion || "the update")} replaced, and puts it back. ${esc(a.latest?.version || "The update")} won't be offered again; the one after it will. If ${esc(a.name)} is open, quit it first.`, "Go back"))) return;
+  try {
+    replaceApp(await invoke("app_go_back", { id: a.id }));
+    toast(`${a.name} is ${a.backTo} again`);
+  } catch (e) {
+    toast(`${a.name}: ${e}`, true);
+  }
+  renderNav();
+  rerender();
+}
+
+/// Any release that installs here, older ones included.
+async function pickVersion(a) {
+  const asked = modal({
+    title: `${a.name}: other versions`,
+    sub: "An older version may not read data a newer one has saved. Pakyard won't offer the newest again until there's one after it.",
+    body: `<div id="pv-list" class="loading">${spinner} Looking up its releases…</div>`,
+    actions: [{ label: "Cancel", value: null, kind: "ghost" }, { label: "Install", kind: "primary", value: (d) => $('input[name="ver"]:checked', d)?.value || null }],
+  });
+  invoke("app_versions", { id: a.id })
+    .then((list) => {
+      const el = $("#pv-list");
+      if (!el) return;
+      el.className = "asset-pick";
+      el.innerHTML = list.length
+        ? list.map((v) => `<label><input type="radio" name="ver" value="${esc(v.version)}" ${v.version === a.installedVersion ? "disabled" : ""}><span>${esc(v.version)}${v.prerelease ? ' <span class="tag">pre-release</span>' : ""}${v.version === a.installedVersion ? ' <span class="tag good">installed</span>' : ""}<br><small>${esc(v.file)}</small></span><small>${esc(v.date || "")}</small></label>`).join("")
+        : "<p>No release has a download for this device.</p>";
+    })
+    .catch((e) => { const el = $("#pv-list"); if (el) el.outerHTML = `<div class="notice bad selectable">${esc(String(e))}</div>`; });
+  const v = await asked;
+  if (v && typeof v === "string") installApp(a.id, null, v);
+}
+
 // One set of handlers for every page's checkboxes and bars.
 document.addEventListener("click", (e) => {
   const t = e.target.closest("[data-sel-start],[data-sel-all],[data-sel-none],[data-bulk]");
@@ -1114,14 +1315,7 @@ function render(soft = false) {
   const v = state.view;
   selItems.clear();
   if (state.sel && state.sel.scope !== viewScope()) state.sel = null;
-  if (v.kind === "updates") renderUpdates();
-  else if (v.kind === "apps") renderApps();
-  else if (v.kind === "manager") renderManager();
-  else if (v.kind === "missing") renderMissing();
-  else if (v.kind === "settings") renderSettings(soft);
-  else if (v.kind === "discover") renderDiscover();
-  else if (v.kind === "launcher") renderLauncher();
-  else if (v.kind === "phone") renderPhone();
+  keepFocus($("#content"), () => page(v, soft));
   for (const [id, val] of typed) {
     const el = document.getElementById(id);
     if (!el) continue;
@@ -1135,6 +1329,40 @@ function render(soft = false) {
       if (caret != null && el.setSelectionRange) el.setSelectionRange(caret, caret);
     }
   }
+}
+
+function page(v, soft) {
+  if (v.kind === "updates") renderUpdates();
+  else if (v.kind === "apps") renderApps();
+  else if (v.kind === "manager") renderManager();
+  else if (v.kind === "missing") renderMissing();
+  else if (v.kind === "settings") renderSettings(soft);
+  else if (v.kind === "discover") renderDiscover();
+  else if (v.kind === "launcher") renderLauncher();
+  else if (v.kind === "phone") renderPhone();
+  else if (v.kind === "history") renderHistory();
+  else if (v.kind === "cleanup") renderCleanup();
+}
+
+const SEVERITY = { critical: 4, high: 3, moderate: 2, medium: 2, low: 1 };
+const urgency = (p) => (!p.security ? -1 : p.security.malicious ? 9 : SEVERITY[p.security.severity] || 0);
+
+/// What a security check found: the update fixes something, or shouldn't be installed.
+function securityTag(p) {
+  const s = p.security;
+  if (!s) return "";
+  if (s.malicious) return `<span class="tag bad" title="The newest version is reported as malicious: don't install it">malicious version</span>`;
+  const word = SEVERITY[s.severity] >= 3 ? `security fix: ${s.severity}` : "security fix";
+  return `<span class="tag ${SEVERITY[s.severity] >= 3 ? "bad" : "warn"}" title="${esc(plural(s.fixes.length, "known vulnerability", "known vulnerabilities"))} fixed by this update">${word}</span>`;
+}
+
+function securityNote(p) {
+  const s = p.security;
+  if (!s) return "";
+  const link = (v) => `<a href="#" data-href="https://osv.dev/vulnerability/${encodeURIComponent(v.id)}">${esc(v.id)}</a>`;
+  return `${s.malicious ? `<div class="notice bad"><b>Don't install the newest version.</b> <span>It's reported as malicious on osv.dev.</span></div>` : ""}${
+    s.fixes.length ? `<h4>This update fixes</h4><ul class="vulns">${s.fixes.slice(0, 12).map((v) => `<li>${v.severity ? `<span class="tag ${SEVERITY[v.severity] >= 3 ? "bad" : "warn"}">${esc(v.severity)}</span> ` : ""}<span translate="no">${esc(v.summary || "")}</span> ${link(v)}</li>`).join("")}</ul>${s.fixes.length > 12 ? `<p class="meta">and ${s.fixes.length - 12} more</p>` : ""}` : ""
+  }`;
 }
 
 function pkgRow(p, { manager, dir, mode, installedIds }) {
@@ -1165,7 +1393,7 @@ function pkgRow(p, { manager, dir, mode, installedIds }) {
   }
   const box = selBox(`${manager}|${dir || ""}|${p.id}`, { type: "pkg", manager, dir, p, mode, installed: !!installedIds?.has(p.id) });
   return `<div class="row${box ? " picking" : ""}" data-manager="${esc(manager)}" data-dir="${esc(dir || "")}">${box}
-    <div class="pkg-open" data-details='${data}' title="Details and what's changed"><div class="name">${esc(p.name)}${kindTag}</div>${meta ? `<div class="meta">${esc(meta)}</div>` : ""}</div>
+    <div class="pkg-open" data-details='${data}' title="Details and what's changed"><div class="name">${esc(p.name)}${kindTag}${securityTag(p)}</div>${meta ? `<div class="meta">${esc(meta)}</div>` : ""}</div>
     <span class="pkg-open" data-details='${data}' title="What's changed">${verCell(p.version, p.latest, mode !== "search")}</span>
     <div class="actions">${actions}</div>
   </div>`;
@@ -1204,7 +1432,7 @@ function wirePkgActions(root) {
 // A package's details: what's changed since the installed version, and where it lives.
 async function pkgDetails(manager, dir, p) {
   const m = mgrMeta(manager);
-  const up = p.latest && p.latest !== p.version;
+  const up = p.latest && p.latest !== p.version && !p.security?.malicious;
   const ver = up ? `${esc(short(p.version) || "–")} → <b>${esc(short(p.latest))}</b>` : esc(short(p.version || p.latest || ""));
   const shown = modal({
     title: p.name,
@@ -1213,6 +1441,7 @@ async function pkgDetails(manager, dir, p) {
     actions: [
       ...(up ? [{ label: "Update", value: "upgrade", kind: "primary" }] : []),
       ...(p.version && !m?.system ? [{ label: "Remove", value: "uninstall", kind: "ghost danger" }] : []),
+      ...(p.version && !m?.system ? (isHeld(manager, dir, p.id) ? [{ label: "Let it update again", value: "unhold", kind: "ghost" }] : [...(up ? [{ label: "Skip this version", value: "skip", kind: "ghost" }] : []), { label: "Hold", value: "hold", kind: "ghost" }]) : []),
       { label: "Close", value: "close", kind: up ? "ghost" : "primary" },
     ],
   });
@@ -1224,7 +1453,7 @@ async function pkgDetails(manager, dir, p) {
       const L = d.links;
       const link = (label, url) => (url ? `<a href="#" data-href="${esc(url)}">${label}</a>` : "");
       const links = [link("Homepage", L.homepage), link("Source", L.repository), link(manager === "brew" && /Homebrew\/homebrew-/.test(L.changelog || "") ? "Homebrew history" : "Changelog", L.changelog)].filter(Boolean).join(" · ");
-      let html = "";
+      let html = securityNote(p);
       // 9.1 → 9.1_1: Homebrew rebuilt the same version (a new dependency, a packaging fix).
       const base = (v) => String(v || "").split(",")[0].replace(/_\d+$/, "");
       if (manager === "brew" && up && base(p.version) === base(p.latest)) html += `<p class="notice">Same ${esc(p.name)} ${esc(base(p.latest))}, rebuilt by Homebrew (usually because something it depends on changed).</p>`;
@@ -1249,6 +1478,7 @@ async function pkgDetails(manager, dir, p) {
       if (el) el.outerHTML = `<div class="notice bad selectable">${esc(String(e))}</div>`;
     });
   const v = await shown;
+  if (v === "hold" || v === "skip" || v === "unhold") return holdPkg(manager, dir, p, v === "skip" ? p.latest : null, false, v !== "unhold");
   if (v === "upgrade" || v === "uninstall") {
     if (v === "uninstall" && !(await confirmBox(`Remove ${p.name}?`, `${esc(m?.name || manager)} will uninstall it${dir ? ` from ${esc(dir)}` : ""}.`))) return;
     const verb = v === "upgrade" ? "Updating" : "Removing";
@@ -1300,6 +1530,7 @@ function renderUpdates() {
     const waiting = scopes.filter(({ m, dir }) => cached(m.id, dir, "outdated")?.status !== "ok" && cached(m.id, dir, "outdated")?.status !== "error");
     html += `<div class="loading">${spinner} Checking ${esc(waiting.map((s) => s.label).join(", "))}…</div>`;
   }
+  const heldHtml = heldSection(scopes);
   if (!html) {
     html = `<div class="empty"><img src="mark.svg" alt=""><h3>All caught up</h3><p>${
       state.snap.apps.length || mgrs.length
@@ -1309,6 +1540,7 @@ function renderUpdates() {
     <p class="iokig-line">Pakyard is free, from <a href="#" data-href="https://iokig.com">iokig</a>. <a href="#" data-href="https://ko-fi.com/slastrina">Buy us a coffee</a> if it helps.</p></div>`;
   }
   if (state.self?.waiting) html = `<div class="notice restart-note"><span>Pakyard ${esc(state.self.waiting)} is installed. Restart to use it.</span><button class="btn small primary" data-self-restart>Restart</button></div>` + html;
+  html += heldHtml;
   const paused = visibleManagers().filter((m) => isUnchecked(m.id));
   if (paused.length && html) {
     html += `<p class="meta paused-note">${ICON_PAUSED} Not checked for updates: ${paused.map((m) => esc(m.name)).join(", ")}. ${isMobile() ? "Long-press" : "Right-click"} one in the sidebar, or use Settings → Package managers, to include it again.</p>`;
@@ -1345,6 +1577,9 @@ function renderUpdates() {
 /// or want a restart). One at a time so package managers don't fight over their locks.
 async function updateEverything(apps, pending) {
   const installable = state.snap.edition === "store" ? [] : apps.filter((a) => a.candidates.length && !a.options.trackOnly);
+  // A new release of the whole system is its own decision, not one of many updates.
+  const release = pending.filter((p) => p.m.id === "ubuntu");
+  pending = pending.filter((p) => p.m.id !== "ubuntu");
   const system = pending.filter((p) => p.m.system);
   const packages = pending.filter((p) => !p.m.system);
   const lines = [
@@ -1357,7 +1592,7 @@ async function updateEverything(apps, pending) {
     sub: "Pakyard runs these one after another. Follow along in the activity drawer.",
     body: `<ul class="notes" style="margin:0;padding-left:18px">${lines}</ul>${
       system.length ? `<p class="meta" style="margin-top:12px">System updates may ask for your password and will wait for a restart rather than restart on their own.</p>` : ""
-    }`,
+    }${release.length ? `<p class="meta" style="margin-top:12px">Left out: the new Ubuntu release. Start that one from its own row.</p>` : ""}`,
     actions: [{ label: "Cancel", value: false, kind: "ghost" }, { label: "Update all", value: true, kind: "primary" }],
   });
   if (ok !== true) return;
@@ -1414,12 +1649,14 @@ function appRow(a) {
   if (a.lastError) status = `<span class="error-text">${esc(a.lastError)}</span>`;
   else if (!a.latest) status += " · no releases yet";
   else if (a.options.trackOnly) status += ` · <span class="tag">track only</span>`;
+  else if (a.held) status += ` · <span class="tag" title="Not updated until you say so">${a.held === "skip" ? `skipping ${esc(a.latest.version)}` : "held"}</span>`;
+  else if (a.options.autoUpdate) status += ` · <span class="tag" title="Installs its updates by itself">auto</span>`;
   else if (!a.candidates.length) status += ` · <span class="error-text">no download for this device</span>`;
   let action;
   if (prog) {
     const pct = prog.total ? Math.round((prog.received / prog.total) * 100) : 0;
     action = `<div><div class="meta">${prog.stage === "download" ? `Downloading ${pct ? pct + "%" : ""}` : "Installing…"}</div>
-      <div class="progress${prog.stage !== "download" || !pct ? " indeterminate" : ""}"><i style="width:${pct}%"></i></div></div>`;
+      <div role="progressbar" aria-valuemin="0" aria-valuemax="100"${pct ? ` aria-valuenow="${pct}"` : ""} aria-label="${esc(a.name)}" class="progress${prog.stage !== "download" || !pct ? " indeterminate" : ""}"><i style="width:${pct}%"></i></div></div>`;
   } else if (a.options.trackOnly) {
     action = a.latest && (!a.installedVersion || a.updateAvailable)
       ? `<button class="btn small" data-app-mark="${esc(a.id)}" title="Record ${esc(a.latest.version)} as the version you have">Mark as updated</button>`
@@ -1448,12 +1685,12 @@ function wireAppRows(root) {
   for (const b of root.querySelectorAll("[data-app-mark]")) b.onclick = () => markUpdated(b.dataset.appMark);
 }
 
-async function installApp(id, asset = null) {
+async function installApp(id, asset = null, version = null) {
   const a = state.snap.apps.find((x) => x.id === id);
   if (!a || installing.has(id)) return;
   installing.add(id);
   try {
-    await installAppOnce(a, id, asset);
+    await installAppOnce(a, id, asset, version);
   } finally {
     installing.delete(id);
   }
@@ -1461,7 +1698,7 @@ async function installApp(id, asset = null) {
 
 const installing = new Set();
 
-async function installAppOnce(a, id, asset) {
+async function installAppOnce(a, id, asset, version) {
   if (state.snap.edition === "store") {
     // Store builds open the download; "I've installed it" records the version.
     try {
@@ -1483,7 +1720,7 @@ async function installAppOnce(a, id, asset) {
   state.progress.set(id, { stage: "download", received: 0, total: 0 });
   rerender();
   try {
-    const updated = await invoke("app_install", { id, asset });
+    const updated = await invoke("app_install", { id, asset, version });
     replaceApp(updated);
     toast(`${a.name} ${updated.installedVersion || ""} is ready`);
   } catch (e) {
@@ -1644,7 +1881,10 @@ async function appDetails(id) {
       ${isMobile() ? `<label>Android package<input class="field" id="d-pkg" value="${esc(a.options.androidPackage || "")}" placeholder="read from the APK on install"></label>` : ""}
       <label class="check"><input type="checkbox" id="d-pre" ${a.options.prereleases ? "checked" : ""}> Include pre-releases</label>
       <label class="check"><input type="checkbox" id="d-track" ${a.options.trackOnly ? "checked" : ""}> Track only: notify me, don't install</label>
+      <label class="check"><input type="checkbox" id="d-hold" ${a.held ? "checked" : ""}> ${a.held === "skip" ? `Skip ${esc(a.latest.version)}` : `Hold${a.installedVersion ? ` at ${esc(a.installedVersion)}` : ""}: don't offer updates`}</label>
+      ${a.canAuto ? `<label class="check" title="After a background check, while the app is closed. It must be signed by the same developer as the copy you have."><input type="checkbox" id="d-auto" ${a.options.autoUpdate ? "checked" : ""}> Install updates by itself</label>` : ""}
     </div>
+    ${a.backTo || canPickVersion(a) ? `<div class="toolbar" style="margin:14px 0 0">${a.backTo ? `<button type="button" class="btn small" id="d-back">Go back to ${esc(a.backTo)}…</button>` : ""}${canPickVersion(a) ? '<button type="button" class="btn small ghost" id="d-versions">Other versions…</button>' : ""}</div>` : ""}
     ${
       cands.length > 1
         ? `<h4 style="margin:18px 0 8px">Downloads that fit this device</h4><div class="asset-pick">${cands
@@ -1661,6 +1901,10 @@ async function appDetails(id) {
     title: a.name,
     sub: `${esc(a.repo.path)} · checked ${ago(a.lastChecked)}${a.installedPath ? ` · ${esc(a.installedPath)}` : ""}`,
     body,
+    onOpen: (d, finish) => {
+      if ($("#d-back", d)) $("#d-back", d).onclick = () => finish("back");
+      if ($("#d-versions", d)) $("#d-versions", d).onclick = () => finish("versions");
+    },
     actions: [
       ...(plan.how !== "none" ? [{ label: "Uninstall…", value: "uninstall", kind: "ghost danger" }] : []),
       { label: "Stop tracking", value: "remove", kind: "ghost danger" },
@@ -1678,6 +1922,9 @@ async function appDetails(id) {
             assetFilter: $("#d-filter", d).value || null,
             androidPackage: $("#d-pkg", d)?.value || a.options.androidPackage || null,
             trackOnly: $("#d-track", d).checked,
+            hold: a.held === "skip" ? false : $("#d-hold", d).checked,
+            skipVersion: a.held === "skip" && $("#d-hold", d).checked ? a.options.skipVersion : null,
+            autoUpdate: $("#d-auto", d)?.checked ?? a.options.autoUpdate,
           },
         }),
       },
@@ -1696,6 +1943,10 @@ async function appDetails(id) {
     }
   } else if (choice === "open") {
     invoke("open_url", { url: r?.htmlUrl || `https://${a.repo.host}/${a.repo.path}` }).catch((e) => toast(String(e), true));
+  } else if (choice === "back") {
+    goBack(a);
+  } else if (choice === "versions") {
+    pickVersion(a);
   } else if (choice === "reveal") {
     invoke("app_reveal", { id }).catch((e) => toast(String(e), true));
   } else if (typeof choice === "string" && choice.startsWith("install:")) {
@@ -1805,8 +2056,8 @@ function renderManager() {
   if (m.system && m.id !== "msstore") actions.splice(1, 0, { label: "Open system settings", kind: "ghost", onClick: () => invoke("open_system_updates").catch((e) => toast(String(e), true)) });
   header(`${glyph(m.id)} ${esc(ws ? `${ws.name} · ${m.name}` : m.name)}`, sub, actions);
 
-  let html = where + `<div class="tabs">${tabs
-    .map(([id, label, badge]) => `<button class="tab${v.tab === id ? " active" : ""}" data-tab="${id}">${label}${badge}</button>`)
+  let html = where + `<div class="tabs" role="tablist">${tabs
+    .map(([id, label, badge]) => `<button role="tab" aria-selected="${v.tab === id}" class="tab${v.tab === id ? " active" : ""}" data-tab="${id}">${label}${badge}</button>`)
     .join("")}</div>`;
 
   if (v.tab === "installed") {
@@ -1828,7 +2079,7 @@ function renderManager() {
   } else if (v.tab === "updates") {
     const list = listBlock(outdated, (outdated?.data || []).map((p) => pkgRow(p, { manager: m.id, dir, mode: "updates" })), "Everything here is on its newest version.");
     if (outdated?.data?.length) html += `<div class="toolbar sel-tools">${selToolbar()}</div>`;
-    html += list + selBar();
+    html += list + heldSection([{ m, dir, label: m.name }].filter(() => outdated?.held?.length)) + selBar();
   } else {
     const q = state.search.trim();
     const res = q ? cached(m.id, dir, "search", q) : null;
@@ -1927,13 +2178,13 @@ const BOOTSTRAP = {
   poetry: [["pipx", "poetry"], ["brew", "poetry", "formula"]],
   pnpm: [["brew", "pnpm", "formula"], ["winget", "pnpm.pnpm"], ["npm", "pnpm"]],
   yarn: [["brew", "yarn", "formula"], ["npm", "yarn"]],
-  npm: [["brew", "node", "formula"], ["winget", "OpenJS.NodeJS.LTS"], ["dnf", "nodejs"], ["apt", "npm"]],
-  pip: [["brew", "python", "formula"], ["winget", "Python.Python.3.13"], ["apt", "python3-pip"], ["dnf", "python3-pip"]],
+  npm: [["brew", "node", "formula"], ["winget", "OpenJS.NodeJS.LTS"], ["dnf", "nodejs"], ["zypper", "nodejs-default"], ["apt", "npm"]],
+  pip: [["brew", "python", "formula"], ["winget", "Python.Python.3.13"], ["apt", "python3-pip"], ["dnf", "python3-pip"], ["zypper", "python3-pip"]],
   cargo: [["brew", "rustup", "formula"], ["winget", "Rustlang.Rustup"]],
   gem: [["brew", "ruby", "formula"], ["winget", "RubyInstallerTeam.Ruby.3.4"]],
-  flatpak: [["apt", "flatpak"], ["dnf", "flatpak"], ["pacman", "flatpak"]],
+  flatpak: [["apt", "flatpak"], ["dnf", "flatpak"], ["zypper", "flatpak"], ["pacman", "flatpak"]],
   snap: [["apt", "snapd"], ["dnf", "snapd"]],
-  fwupd: [["apt", "fwupd"], ["dnf", "fwupd"]],
+  fwupd: [["apt", "fwupd"], ["dnf", "fwupd"], ["zypper", "fwupd"]],
   scoop: [],
 };
 
@@ -1987,7 +2238,7 @@ async function loadRattleboard() {
   const s = state.snap.settings;
   const b = s.rattleboard || { mode: "off" };
   const st = await invoke("rattleboard_status").catch(() => null);
-  const when = st ? new Date(st.at).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" }) : "";
+  const when = st ? new Date(st.at).toLocaleTimeString(locale(), { hour: "2-digit", minute: "2-digit" }) : "";
   const line = st ? `<p class="meta rb-status${/^Couldn/.test(st.text) ? " bad" : ""}">${esc(st.text)} at ${esc(when)}</p>` : "";
   if (b.mode === "local" || b.mode === "network") {
     const where = b.mode === "local" ? "this computer" : b.url.replace(/^https?:\/\//, "");
@@ -2127,6 +2378,7 @@ function applyTheme() {
   const t = state.snap?.settings.theme || "system";
   const light = t === "light" || (t === "system" && matchMedia("(prefers-color-scheme: light)").matches);
   document.documentElement.dataset.theme = light ? "light" : "dark";
+  setLanguage(state.snap?.settings.language || "system").catch(() => {});
 }
 
 function renderSettings(soft) {
@@ -2168,6 +2420,18 @@ function renderSettings(soft) {
         <div class="set"><div>Second screen<p>On dual-screen devices, show what needs updating on the other screen.</p></div>
         <label class="check"><input type="checkbox" id="s-second" ${s.secondScreen ? "checked" : ""}> Use the second screen</label></div>`
           : ""
+      }
+      ${
+        isMobile() || state.snap.edition === "store"
+          ? ""
+          : `<div class="set"><div>Keep the version an update replaces<p>So an app from releases can go back if the update breaks something. One copy of each app, only as long as it's the last one.</p></div>
+        <label class="check"><input type="checkbox" id="s-keep" ${s.keepPrevious ? "checked" : ""}> Keep it</label></div>`
+      }
+      ${
+        isMobile() || state.snap.edition === "store"
+          ? ""
+          : `<div class="set"><div>Mark security fixes<p>Shows which npm, pip, Cargo and gem updates fix a known vulnerability. It sends the names and versions of out-of-date packages to osv.dev, and nothing else, so it's off until you want it.</p></div>
+        <label class="check"><input type="checkbox" id="s-security" ${s.securityCheck ? "checked" : ""}> Look them up</label></div>`
       }
       <div class="set"><div>Notifications<p>A system notification when something new is ready.</p></div>
         <div class="toolbar" style="margin:0"><label class="check"><input type="checkbox" id="s-notify" ${s.notify ? "checked" : ""}> Notify me</label><button class="btn small ghost" id="s-test-note">Test</button></div></div>
@@ -2251,7 +2515,20 @@ function renderSettings(soft) {
       <div class="set"><div>Theme</div><select class="field" id="s-theme">${["system", "dark", "light"]
         .map((t) => `<option value="${t}" ${s.theme === t ? "selected" : ""}>${t[0].toUpperCase() + t.slice(1)}</option>`)
         .join("")}</select></div>
+      <div class="set"><div>Language<p>Anything not translated yet stays in English. <a href="#" data-href="https://github.com/slastrina/pakyard/tree/main/src/i18n">Help translate Pakyard</a></p></div><select class="field" id="s-lang">${[["system", "Same as the system"], ...Object.entries(LANGUAGES)]
+        .map(([c, l]) => `<option value="${c}"${c === "system" ? "" : ' translate="no"'} ${(s.language || "system") === c ? "selected" : ""}>${l}</option>`)
+        .join("")}</select></div>
     </fieldset>
+    ${
+      isMobile() || state.snap.edition === "store"
+        ? ""
+        : `<fieldset><legend>Another computer</legend>
+      <div class="set"><div>Save this computer's setup<p>One file with your apps from releases, what you installed with each package manager and where it came from, shortcuts and settings. No tokens.</p></div>
+        <div><button class="btn" id="s-setup-save">Save…</button></div></div>
+      <div class="set"><div>Set up from a file<p>Open a saved setup here, see what's missing, and install the parts you pick.</p></div>
+        <div><button class="btn" id="s-setup-open">Open…</button></div></div>
+    </fieldset>`
+    }
     <fieldset><legend>Your list</legend>
       <div class="set"><div>Import<p>A Pakyard export, another Android app updater's export, any JSON list of apps with a <code>url</code>, or repository links one per line. It merges with what's here: new apps are added, ones you already track are filled in, nothing is removed. Exports are always Pakyard's own format.</p></div>
         <div class="toolbar" style="margin:0"><button class="btn" id="s-import">From a file…</button><button class="btn ghost" id="s-paste">Paste links…</button></div></div>
@@ -2269,6 +2546,12 @@ function renderSettings(soft) {
     s.notify = $("#s-notify").checked;
     if ($("#s-notify-to")) s.notifyTo = $("#s-notify-to").value;
     if ($("#s-managers")) s.checkManagers = $("#s-managers").checked;
+    if ($("#s-keep")) s.keepPrevious = $("#s-keep").checked;
+    if ($("#s-security")) {
+      const was = s.securityCheck;
+      s.securityCheck = $("#s-security").checked;
+      if (was !== s.securityCheck) for (const m of visibleManagers()) state.cache.delete(key(m.id, null, "outdated"));
+    }
     if ($("#s-bg")) s.backgroundAndroid = $("#s-bg").checked;
     if ($("#s-second")) s.secondScreen = $("#s-second").checked;
     if ($("#s-login")) s.launchAtLogin = $("#s-login").checked;
@@ -2283,6 +2566,7 @@ function renderSettings(soft) {
         .filter(([h, t]) => h && t)
     );
     s.theme = $("#s-theme").value;
+    s.language = $("#s-lang").value;
     if ($("#s-cat")) {
       const was = s.catalogsOfficial;
       s.catalogsOfficial = $("#s-cat").checked;
@@ -2340,6 +2624,10 @@ function renderSettings(soft) {
   wireSelfActions();
   $("#s-paste").onclick = importList;
   $("#s-export").onclick = exportFile;
+  if ($("#s-setup-save")) {
+    $("#s-setup-save").onclick = (e) => saveSetup(e.currentTarget);
+    $("#s-setup-open").onclick = (e) => openSetup(e.currentTarget);
+  }
   $("#s-iokig").onclick = (e) => { e.preventDefault(); invoke("open_url", { url: "https://iokig.com" }); };
   if ($("#agents-list")) loadAgents();
   if ($("#cli-box")) loadCli();
@@ -2758,13 +3046,150 @@ async function exportFile() {
   }
 }
 
+// ── Setting up another computer ─────────────────────────────────────────────────────
+async function busyWith(btn, work) {
+  btn.disabled = true;
+  try {
+    await work();
+  } catch (e) {
+    toast(String(e), true);
+  } finally {
+    btn.disabled = false;
+  }
+}
+
+const saveSetup = (btn) => busyWith(btn, async () => {
+  const path = await dialog.save({ defaultPath: "pakyard-setup.json", filters: [{ name: "JSON", extensions: ["json"] }] });
+  if (!path) return;
+  toast("Asking every package manager what you've installed…");
+  await invoke("setup_save", { path });
+  toast("Saved this computer's setup");
+});
+
+const openSetup = (btn) => busyWith(btn, async () => {
+  const path = await dialog.open({ multiple: false, filters: [{ name: "JSON", extensions: ["json"] }] });
+  if (!path) return;
+  toast("Comparing it with this computer…");
+  const [plan, text] = await invoke("setup_open", { path });
+  await applySetup(plan, text);
+});
+
+async function applySetup(plan, text) {
+  const todo = plan.parts.filter((p) => p.available && (p.missing.length || p.sources.length));
+  const absent = plan.parts.filter((p) => !p.available && !p.otherSystem);
+  const elsewhere = plan.parts.filter((p) => p.otherSystem);
+  const done = plan.parts.filter((p) => p.available && !p.missing.length && !p.sources.length);
+  const pick = (id, title, names, checked = true) => `<div class="setup-part"><label class="check"><input type="checkbox" data-part="${esc(id)}" ${checked ? "checked" : ""}> <b>${title}</b></label>${
+    names.length ? `<details><summary>${plural(names.length, "item")}</summary><p class="meta" translate="no">${names.map(esc).join(", ")}</p></details>` : ""}</div>`;
+  const body = [
+    plan.apps.length ? pick("apps", "Apps from releases", plan.apps) : "",
+    ...todo.map((p) => pick(`m:${p.manager}`, `<span translate="no">${esc(p.name)}</span>`, [...p.sources.map((s) => s.name), ...p.missing.map((x) => x.name)])),
+    plan.shortcuts.length ? pick("shortcuts", "Shortcuts for pls run", plan.shortcuts) : "",
+    plan.settings ? pick("settings", "Pakyard's settings", [], false) : "",
+    absent.length ? `<div class="notice"><span>Not on this computer yet, so left out:</span> <span translate="no">${absent.map((p) => `${esc(p.name)} (${p.missing.length})`).join(", ")}</span>. <span>Install them from the sidebar, then open the file again.</span></div>` : "",
+    done.length ? `<p class="meta"><span>All here already:</span> <span translate="no">${done.map((p) => esc(p.name)).join(", ")}</span></p>` : "",
+    elsewhere.length ? `<p class="meta"><span>For another system:</span> <span translate="no">${elsewhere.map((p) => esc(p.name)).join(", ")}</span></p>` : "",
+  ].join("");
+  const some = todo.length || plan.apps.length || plan.shortcuts.length || plan.settings;
+  const picked = await modal({
+    title: "Set up this computer",
+    sub: "Pick what to bring over. Nothing here is removed or replaced.",
+    body: `<div class="setup">${body}</div>`,
+    actions: [
+      { label: "Cancel", value: null, kind: "ghost" },
+      ...(some ? [{ label: "Set up", kind: "primary", value: (d) => [...d.querySelectorAll("[data-part]:checked")].map((c) => c.dataset.part) }] : []),
+    ],
+  });
+  if (!Array.isArray(picked) || !picked.length) return;
+  const ids = await invoke("setup_apply", { text, apps: picked.includes("apps"), settings: picked.includes("settings"), shortcuts: picked.includes("shortcuts") });
+  adoptSnapshot(await invoke("snapshot"));
+  applyTheme();
+  renderNav();
+  go({ kind: "updates" });
+  const since = Date.now();
+  const jobs = [];
+  for (const p of todo.filter((x) => picked.includes(`m:${x.manager}`))) {
+    // Each manager runs its own queue, so the sources are there before the packages.
+    for (const src of p.sources) jobs.push(runTask({ manager: p.manager, dir: null, action: "addsource", source: src, title: `Adding ${src.name} to ${p.name}`, quiet: true }));
+    for (const pkg of p.missing) jobs.push(runTask({ manager: p.manager, dir: null, action: "install", pkg, title: `Installing ${pkg.name} (${p.name})`, quiet: true }));
+  }
+  for (const id of ids) await installApp(id);
+  await Promise.all(jobs);
+  const failed = [...state.tasks].filter(([, t]) => t.scope && t.started >= since && t.done && !t.ok && !t.cancelled).map(([id, t]) => ({ name: t.title, lines: errorLines(t.lines), id }));
+  if (failed.length) reportFailures("Setting up this computer", failed);
+  else toast("This computer is set up");
+}
+
+// ── Clean up ────────────────────────────────────────────────────────────────────────
+// What old versions, caches and leftover dependencies take up, and a button for each.
+function canCleanUp() {
+  return !isMobile() && state.snap.edition !== "store";
+}
+
+async function scanCleanup() {
+  state.cleanup = { ...state.cleanup, loading: true };
+  rerender();
+  try {
+    state.cleanup = { items: await invoke("cleanup_scan") };
+  } catch (e) {
+    state.cleanup = { items: [], error: String(e) };
+  }
+  rerender();
+}
+
+const cleanWho = (i) => (i.manager === "pakyard" ? "Pakyard" : mgrMeta(i.manager)?.name || i.manager);
+// Copies kept for going back are only cleared when asked for by name.
+const cleanable = (items) => items.filter((i) => i.id !== "previous");
+
+function renderCleanup() {
+  if (state.cleanupFor !== state.view) { state.cleanupFor = state.view; scanCleanup(); }
+  const { items = [], loading, error } = state.cleanup || {};
+  const total = items.reduce((n, i) => n + (i.bytes || 0), 0);
+  const busyNow = items.some((i) => busy(i.manager, null, `clean:${i.id}`));
+  header("Clean up", loading ? "Adding it up…" : total ? `${size(total)} can be freed` : "What old versions and caches take up", [
+    { label: "Look again", icon: ICON_REFRESH, onClick: scanCleanup },
+    ...(cleanable(items).length > 1 ? [{ label: "Clear all…", kind: "primary", disabled: busyNow || loading, onClick: () => cleanUp(cleanable(items)) }] : []),
+  ]);
+  const row = (i) => {
+    const at = busy(i.manager, null, `clean:${i.id}`);
+    return `<div class="row clean-row"><div><div class="name">${tr(esc(i.title))}</div><div class="meta"><span translate="no">${esc(cleanWho(i))}</span> · <span>${esc(i.detail)}</span></div></div>
+      <span class="ver">${i.bytes ? size(i.bytes) : ""}</span>
+      <div class="actions"><button class="btn small" data-clean="${esc(i.id)}" ${at ? "disabled" : ""}>${at ? spinner : "Clear…"}</button></div></div>`;
+  };
+  const c = $("#content");
+  c.innerHTML = error
+    ? `<div class="notice bad selectable">${esc(error)}</div>`
+    : items.length
+      ? `<div class="list">${items.map(row).join("")}</div><p class="meta" style="margin-top:12px">Your apps, packages and projects aren't touched. A size is only shown where it can be known beforehand.</p>`
+      : loading
+        ? `<div class="loading">${spinner} Looking through every package manager…</div>`
+        : `<div class="empty"><h3>Nothing to clean up</h3><p>No old versions, caches or unused dependencies worth clearing.</p></div>`;
+  for (const b of c.querySelectorAll("[data-clean]")) b.onclick = () => cleanUp(items.filter((i) => i.id === b.dataset.clean));
+}
+
+async function cleanUp(items) {
+  const n = items.reduce((t, i) => t + (i.bytes || 0), 0);
+  const ok = await modal({
+    title: items.length === 1 ? `Clear this?` : "Clear all of these?",
+    sub: n ? `About ${size(n)}. It can't be undone.` : "It can't be undone.",
+    body: `<ul class="plain-list">${items.map((i) => `<li><b>${esc(i.title)}</b> · <span translate="no">${esc(cleanWho(i))}${i.bytes ? ` · ${size(i.bytes)}` : ""}</span><div class="meta">${esc(i.detail)}</div>${i.command ? `<code>${esc(i.command)}</code>` : ""}</li>`).join("")}</ul>`,
+    actions: [{ label: "Cancel", value: false, kind: "ghost" }, { label: "Clear", value: true, kind: "primary" }],
+  });
+  if (ok !== true) return;
+  // One lane per manager, so two of its clean-ups don't fight over its lock.
+  const did = await Promise.all(items.map((i) => runTask({ manager: i.manager, dir: null, action: "clean", pkg: { id: `clean:${i.id}` }, title: `Clearing: ${i.title} (${cleanWho(i)})`, quiet: true, call: (task) => invoke("cleanup_run", { task, id: i.id }) })));
+  if (did.every(Boolean)) toast(n ? `About ${size(n)} freed` : "Cleared");
+  if (items.some((i) => i.id === "previous")) adoptSnapshot(await invoke("snapshot"));
+  scanCleanup();
+}
+
 // ── Start ───────────────────────────────────────────────────────────────────────────
 async function start() {
   adoptSnapshot(await invoke("snapshot"));
   document.documentElement.dataset.os = state.snap.platform.os;
   try {
     const last = JSON.parse(localStorage.getItem("pakyard.view") || "null");
-    if (last && ["updates", "apps", "settings", "discover", "launcher", ...(phoneOn() ? ["phone"] : [])].includes(last.kind)) state.view = last;
+    if (last && ["updates", "apps", "settings", "discover", "launcher", "history", ...(canCleanUp() ? ["cleanup"] : []), ...(phoneOn() ? ["phone"] : [])].includes(last.kind)) state.view = last;
   } catch {}
   applyTheme();
   matchMedia("(prefers-color-scheme: light)").addEventListener("change", applyTheme);
@@ -2776,9 +3201,10 @@ async function start() {
     const a = e.target.closest("[data-href]");
     if (a) invoke("open_url", { url: a.dataset.href });
   };
-  $("#menu-btn").onclick = () => $("#shell").classList.add("drawer");
-  $("#scrim").onclick = () => $("#shell").classList.remove("drawer");
-  $("#activity-bar").onclick = () => $("#activity").classList.toggle("open");
+  $("#menu-btn").onclick = () => { drawer(true); $("#nav .active, #nav button")?.focus({ preventScroll: true }); };
+  $("#scrim").onclick = () => drawer(false);
+  document.addEventListener("keydown", (e) => { if (e.key === "Escape" && $("#shell").classList.contains("drawer")) { drawer(false); $("#menu-btn").focus(); } });
+  $("#activity-bar").onclick = () => openActivity(!$("#activity").classList.contains("open"));
   if (matchMedia("(pointer: coarse)").matches) pullToRefresh();
 
   // Android: an app list opened with Pakyard or shared to it. Asked for at start and each
@@ -2823,6 +3249,8 @@ async function start() {
     else if (payload === "tokens") openTokens();
     else if (payload === "updates") go({ kind: "updates" });
     else if (payload === "launcher") go({ kind: "launcher" });
+    else if (payload === "history") go({ kind: "history" });
+    else if (payload === "cleanup" && canCleanUp()) go({ kind: "cleanup" });
     else if (payload === "discover") go({ kind: "discover" });
     else if (payload === "check") {
       go({ kind: "updates" });
@@ -2834,7 +3262,7 @@ async function start() {
     renderNav();
   });
   await listen("background-outdated", ({ payload }) => {
-    state.cache.set(key(payload.manager, null, "outdated"), { status: "ok", data: payload.packages, at: Date.now() });
+    state.cache.set(key(payload.manager, null, "outdated"), { status: "ok", data: payload.packages.filter((p) => !p.held), held: payload.packages.filter((p) => p.held), at: Date.now() });
     renderNav();
     rerender();
   });
@@ -3551,6 +3979,90 @@ async function trackPhone(a, quiet = false) {
     toast(`${a.label}: ${e}`, true);
     return false;
   }
+}
+
+// ── History ─────────────────────────────────────────────────────────────────────────
+async function loadHistory() {
+  state.history = await invoke("history_get").catch(() => []);
+  rerender();
+}
+
+function renderHistory() {
+  const fresh = state.historyFor !== state.view;
+  if (fresh) { state.historyFor = state.view; loadHistory(); }
+  const all = state.history || [];
+  const failed = all.filter((e) => !e.ok).length;
+  header("History", all.length ? `${plural(all.length, "change")}${failed ? ` · ${failed} didn't work` : ""}` : "What Pakyard installed, updated and removed", [
+    { label: "Refresh", icon: ICON_REFRESH, onClick: loadHistory },
+    ...(all.length ? [{ label: "Clear…", kind: "ghost", onClick: clearHistory }] : []),
+  ]);
+  const f = state.filter.toLowerCase();
+  const only = state.historyFailed;
+  const list = all.filter((e) => (!only || !e.ok) && (!f || `${e.name} ${e.id} ${sourceName(e)}`.toLowerCase().includes(f)));
+  const seen = new Set(); // the newest change to each thing is the one that can be undone
+  const word = { install: "Installed", update: "Updated", back: "Went back", uninstall: "Removed" };
+  let day = "";
+  let html = all.length ? `<div class="toolbar"><input class="field" id="filter" placeholder="Filter the history" value="${esc(state.filter)}" autocomplete="off" spellcheck="false"><label class="check"><input type="checkbox" id="hist-failed" ${only ? "checked" : ""}> Only what failed</label></div>` : "";
+  const rows = list.slice(0, 300).map((e) => {
+    const k = `${e.source}|${e.dir || ""}|${e.id}`;
+    const newest = !seen.has(k);
+    seen.add(k);
+    const d = dayName(e.at);
+    const head = d === day ? "" : `${day ? "</div>" : ""}<h2 class="hist-day">${esc(d)}</h2><div class="list">`;
+    day = d;
+    const time = new Date(e.at * 1000).toLocaleTimeString(locale(), { hour: "numeric", minute: "2-digit" });
+    const by = { pls: "pls", agent: "an agent", auto: "by itself" }[e.by];
+    const undo = newest && e.ok && undoFor(e);
+    return `${head}<div class="row hist-row">
+      <div><div class="name">${esc(e.name)}${e.ok ? "" : '<span class="tag bad">failed</span>'}</div>
+        <div class="meta">${e.ok ? word[e.action] || esc(e.action) : { install: "Installing", update: "Updating", back: "Going back", uninstall: "Removing" }[e.action]} · ${esc(sourceName(e))}${by ? ` · ${by}` : ""} · ${esc(time)}</div>
+        ${e.note ? `<div class="meta selectable${e.ok ? "" : " error-text"}">${esc(e.note)}</div>` : ""}</div>
+      ${verCell(e.from, e.to, !!e.from && !!e.to)}
+      <div class="actions">${undo ? `<button class="btn small ghost" data-undo='${esc(JSON.stringify(undo))}'>Go back</button>` : ""}</div></div>`;
+  });
+  html += rows.length ? rows.join("") + "</div>" : `<div class="empty"><h3>${all.length ? "Nothing matches" : "Nothing yet"}</h3><p>${all.length ? "" : "Every install, update and removal shows up here from now on, with what went wrong when something fails. It stays on this device."}</p></div>`;
+  const c = $("#content");
+  c.innerHTML = html;
+  if ($("#filter", c)) $("#filter", c).oninput = (e) => { state.filter = e.target.value; rerender(); };
+  if ($("#hist-failed", c)) $("#hist-failed", c).onchange = (e) => { state.historyFailed = e.target.checked; rerender(); };
+  for (const b of c.querySelectorAll("[data-undo]")) b.onclick = () => undoChange(JSON.parse(b.dataset.undo));
+}
+
+const sourceName = (e) => (e.source === "app" ? "release" : `${mgrMeta(e.source)?.name || e.source}${e.dir ? ` · ${e.dir.split(/[\\/]/).pop()}` : ""}`);
+
+function dayName(at) {
+  const d = new Date(at * 1000);
+  const days = Math.round((new Date().setHours(0, 0, 0, 0) - new Date(d).setHours(0, 0, 0, 0)) / 86400000);
+  return days === 0 ? "Today" : days === 1 ? "Yesterday" : d.toLocaleDateString(locale(), { weekday: "long", day: "numeric", month: "long" });
+}
+
+/// What going back from this change would do, if it can be done.
+function undoFor(e) {
+  if (e.action !== "update" || !e.from) return null;
+  if (e.source === "app") {
+    const a = state.snap.apps.find((x) => x.id === e.id);
+    return a && a.backTo === e.from && a.installedVersion === e.to ? { app: e.id } : null;
+  }
+  return mgrMeta(e.source)?.versions ? { manager: e.source, dir: e.dir, id: e.id, name: e.name, kind: e.kind, from: e.from, to: e.to } : null;
+}
+
+async function undoChange(u) {
+  if (u.app) {
+    await goBack(state.snap.apps.find((a) => a.id === u.app));
+    return loadHistory();
+  }
+  const m = mgrMeta(u.manager);
+  if (!(await confirmBox(`Go back to ${u.name} ${u.from}?`, `${esc(m.name)} installs ${esc(u.from)} again${u.to ? `, and ${esc(u.to)} won't be offered: the next version will` : ""}.`, "Go back"))) return;
+  const pkg = { id: u.id, name: u.name, kind: u.kind || null, version: u.to || null, latest: u.from, description: null };
+  const ok = await runTask({ manager: u.manager, dir: u.dir || null, action: "installversion", pkg, title: `Going back to ${u.name} ${u.from} (${m.name})` });
+  if (ok && u.to) await holdPkg(u.manager, u.dir || null, { ...pkg, version: u.from }, u.to, true);
+  loadHistory();
+}
+
+async function clearHistory() {
+  if (!(await confirmBox("Clear the history?", "The list of what was installed, updated and removed is deleted. Your apps and packages aren't touched.", "Clear"))) return;
+  await invoke("history_clear").catch((e) => toast(String(e), true));
+  loadHistory();
 }
 
 // ── Launcher ────────────────────────────────────────────────────────────────────────

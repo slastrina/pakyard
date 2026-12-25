@@ -14,6 +14,7 @@
 
 use crate::agents::mcp::{self, InboxApp};
 use crate::exec::{self, Out};
+use crate::history;
 use crate::managers::{self, sources as psrc, Manager, Package, Scope};
 use crate::shortcuts::{self, Shortcut};
 use crate::sources;
@@ -252,6 +253,12 @@ pub fn main(args: Vec<String>) -> i32 {
             "list" | "ls" => list(&o).await,
             "info" | "show" => info(&o).await,
             "track" => track(&o).await,
+            "hold" | "pin" => hold(&o, true).await,
+            "unhold" | "unpin" => hold(&o, false).await,
+            "history" | "log" => history_cmd(&o),
+            "cleanup" | "clean" => cleanup_cmd(&o).await,
+            "setup" => setup_cmd(&o).await,
+            "back" | "rollback" | "downgrade" => back(&o),
             "untrack" | "forget" => untrack(&o),
             "bind" | "alias" => bind(&o),
             "unbind" | "unalias" => unbind(&o),
@@ -327,6 +334,12 @@ fn help() {
         (c("pls info <name | repo>"), "the newest release, and which file fits this computer"),
         (c("pls track <repo>"), "watch an app's releases without installing (--track-only)"),
         (c("pls untrack <app>"), "stop watching an app"),
+        (c("pls hold <name> · pls unhold <name>"), "keep an app or package at its version, out of pls update"),
+        (c("pls back <app>"), "put back the copy the last update of an app replaced"),
+        (c("pls history [words]"), "what was installed, updated and removed, and what failed"),
+        (c("pls cleanup"), "what old versions and caches take up, and clear it (asks first)"),
+        (c("pls setup save <file>"), "save this computer's apps and packages to a file"),
+        (c("pls setup <file>"), "install what's missing here from a saved file"),
         (c("pls run <name> [args…]"), "run a shortcut, a tracked app, or any installed app"),
         (c("pls bind <name> <app | script | command>"), "make a shortcut for pls run (--here runs it in this folder)"),
         (c("pls unbind <name>"), "delete a shortcut"),
@@ -542,6 +555,10 @@ async fn run_pkg(o: &Opts, title: &str, m: &'static dyn Manager, s: &Scope, chan
     say(format!("{} {}", accent("›"), bold(title)));
     let before = verify::before(m, s, change == Change::UpgradeAll).await;
     let tee = m.reads_output();
+    let log = |ok: bool, note: Option<&str>| {
+        let verb = if change == Change::Install { "install" } else { "update" };
+        history::record(history::packages(m.meta().id, s.dir.as_deref(), verb, "pls", p.map(std::slice::from_ref).unwrap_or_default(), ok, note.map(String::from)));
+    };
     let mut ran = match exec::stream_lines(Out::Terminal, "pls", &cmd, tee).await {
         Ok(r) => r,
         Err(e) => {
@@ -561,7 +578,11 @@ async fn run_pkg(o: &Opts, title: &str, m: &'static dyn Manager, s: &Scope, chan
             }
         }
     }
+    if let (Change::UpgradeAll, Some(b)) = (change, &before) {
+        crate::record_all(m, s, b, "pls", None).await;
+    }
     if !ran.ok {
+        log(false, ran.lines.last().map(String::as_str));
         fail(format!("{title}: exited with code {}", ran.code.unwrap_or(-1)));
         return false;
     }
@@ -572,10 +593,12 @@ async fn run_pkg(o: &Opts, title: &str, m: &'static dyn Manager, s: &Scope, chan
     };
     match verify::check(m, s, check).await {
         Some(w) => {
+            log(false, Some(&w));
             fail(format!("{title}: {w}"));
             false
         }
         None => {
+            log(true, None);
             say(format!("{} {title}", green("✓")));
             true
         }
@@ -659,11 +682,30 @@ async fn install_release(o: &Opts, data: &Data, input: &str) -> i32 {
     let tokens = mcp::tokens(data);
     let token = tokens.for_repo(&repo).map(String::from);
     let http = sources::client();
+    let from = known.and_then(|a| a.installed_version.clone());
+    let opts = crate::install::Options {
+        keep: data.settings.keep_previous,
+        at: known.and_then(|a| a.installed_path.clone()).map(PathBuf::from),
+        downgrade: from.as_deref().is_some_and(|v| crate::version::is_newer(v, &release.version)),
+        ..Default::default()
+    };
     let result = async {
-        let file = crate::install::download(Out::Terminal, "pls", &http, asset, &repo, token.as_deref()).await?;
-        crate::install::install(Out::Terminal, "pls", &file, &name).await
+        let file = crate::install::download(Out::Terminal, "pls", "pls", &http, asset, &release.assets, &repo, token.as_deref()).await?;
+        crate::install::install(Out::Terminal, "pls", &file, &name, &opts).await
     }
     .await;
+    history::record(vec![history::Entry {
+        source: "app".into(),
+        id: known.map(|a| a.id.clone()).unwrap_or_default(),
+        name: name.clone(),
+        action: if from.is_some() { "update" } else { "install" }.into(),
+        from: from.clone(),
+        to: Some(release.version.clone()),
+        ok: result.is_ok(),
+        note: result.as_ref().err().map(|e| e.to_string()),
+        by: "pls".into(),
+        ..Default::default()
+    }]);
     match result {
         Ok(done) => {
             let _ = mcp::push_inbox(InboxApp {
@@ -671,6 +713,7 @@ async fn install_release(o: &Opts, data: &Data, input: &str) -> i32 {
                 name: Some(name.clone()),
                 installed_version: Some(release.version.clone()),
                 installed_path: done.path.clone(),
+                previous: from.zip(done.previous.clone()).map(|(version, path)| crate::store::Previous { version, path }),
                 ..Default::default()
             });
             if done.handed_off {
@@ -824,11 +867,11 @@ async fn uninstall(o: &Opts) -> i32 {
     if !o.yes && !o.dry_run && !ask(&format!("Remove {} ({})?", bold(&p.id), m.meta().name), true) {
         return 1;
     }
-    if run_change(o, &format!("Removing {} with {}", p.id, m.meta().name), m.uninstall(&s, p)).await {
-        0
-    } else {
-        1
+    let ok = run_change(o, &format!("Removing {} with {}", p.id, m.meta().name), m.uninstall(&s, p)).await;
+    if !o.dry_run {
+        history::record(history::packages(m.meta().id, s.dir.as_deref(), "uninstall", "pls", std::slice::from_ref(p), ok, None));
     }
+    i32::from(!ok)
 }
 
 /// An app from releases: stop tracking it, and move what Pakyard installed to the Trash.
@@ -850,6 +893,9 @@ fn uninstall_app(o: &Opts, a: &TrackedApp) -> i32 {
             return fail(format!("Couldn't remove {p}: {e}"));
         }
     }
+    if path.is_some() {
+        history::record(vec![history::Entry { source: "app".into(), id: a.id.clone(), name: a.name.clone(), action: "uninstall".into(), from: a.installed_version.clone(), ok: true, by: "pls".into(), ..Default::default() }]);
+    }
     match mcp::push_inbox(InboxApp { url: a.repo.web_url(), remove: true, ..Default::default() }) {
         Ok(()) => {
             say(format!("{} {} removed from Pakyard", green("✓"), a.name));
@@ -864,6 +910,10 @@ struct Pending {
     packages: Vec<(&'static dyn Manager, Vec<Package>)>,
     errors: Vec<(&'static dyn Manager, String)>,
     skipped_system: usize,
+    /// Out of date, but held: "name (manager)".
+    held: Vec<String>,
+    /// Managers with something held: they can't update everything in one go.
+    partly: Vec<&'static str>,
     /// A newer Pakyard, when there is one.
     pakyard: Option<String>,
 }
@@ -892,6 +942,7 @@ async fn gather(o: &Opts, data: &Data) -> Result<Pending, String> {
             .into_iter()
             .filter_map(|(a, r)| {
                 let rel = crate::newest_release(&r.ok()?, a.options.prereleases)?;
+                let a = &TrackedApp { latest: Some(rel.clone()), ..a.clone() };
                 let newer = match &a.installed_version {
                     Some(v) => crate::version::is_newer(&rel.version, v),
                     None => false,
@@ -902,7 +953,14 @@ async fn gather(o: &Opts, data: &Data) -> Result<Pending, String> {
     };
     let pk_fut = join_all(ms.iter().map(|m| {
         let s = s.clone();
-        async move { (*m, m.outdated(&s).await) }
+        let http = &http;
+        async move {
+            let mut r = m.outdated(&s).await;
+            if let (true, Ok(l)) = (data.settings.security_check, &mut r) {
+                crate::security::annotate(http, m.meta().id, l).await;
+            }
+            (*m, r)
+        }
     }));
     let sys_fut = async {
         if o.system || !want_apps {
@@ -920,16 +978,27 @@ async fn gather(o: &Opts, data: &Data) -> Result<Pending, String> {
         }
     };
     let (apps, pks, skipped_system, pakyard) = tokio::join!(apps_fut, pk_fut, sys_fut, me_fut);
+    let (apps, still): (Vec<_>, Vec<_>) = apps.into_iter().partition(|(a, _)| a.held().is_none());
+    let mut held: Vec<String> = still.iter().map(|(a, _)| a.name.clone()).collect();
     let mut packages = vec![];
     let mut errors = vec![];
+    let mut partly = vec![];
     for (m, r) in pks {
         match r {
-            Ok(l) if !l.is_empty() => packages.push((m, l)),
-            Ok(_) => {}
+            Ok(l) => {
+                let (l, h) = data.settings.split_held(m.meta().id, s.dir.as_deref(), l);
+                held.extend(h.iter().map(|p| format!("{} ({}{})", p.name, m.meta().name, if p.security.as_ref().is_some_and(|s| s.malicious) { ", newest version reported as malicious" } else { "" })));
+                if !h.is_empty() {
+                    partly.push(m.meta().id);
+                }
+                if !l.is_empty() {
+                    packages.push((m, l));
+                }
+            }
             Err(e) => errors.push((m, short(&e.to_string(), 90))),
         }
     }
-    Ok(Pending { apps, packages, errors, skipped_system, pakyard })
+    Ok(Pending { apps, packages, errors, skipped_system, held, partly, pakyard })
 }
 
 fn show_pending(p: &Pending) {
@@ -958,12 +1027,21 @@ fn show_pending(p: &Pending) {
         table(
             &list
                 .iter()
-                .map(|x| vec![x.name.clone(), dim(x.version.as_deref().unwrap_or("")), format!("→ {}", green(x.latest.as_deref().unwrap_or("newer")))])
+                .map(|x| {
+                    let note = match &x.security {
+                        Some(s) => red(&format!("fixes {} known vulnerabilit{}{}", s.fixes.len(), if s.fixes.len() == 1 { "y" } else { "ies" }, if s.severity.is_empty() { String::new() } else { format!(" ({})", s.severity) })),
+                        None => String::new(),
+                    };
+                    vec![x.name.clone(), dim(x.version.as_deref().unwrap_or("")), format!("→ {}", green(x.latest.as_deref().unwrap_or("newer"))), note]
+                })
                 .collect::<Vec<_>>(),
         );
     }
     for (m, e) in &p.errors {
         say(format!("{} {}: {}", yellow("!"), m.meta().name, dim(e)));
+    }
+    if !p.held.is_empty() {
+        say(dim(&format!("Held, so not updated: {}. Let one go with pls unhold <name>.", p.held.join(", "))));
     }
     if p.skipped_system > 0 {
         say(dim(&format!("{} system update{} waiting too: add --system to include {}.", p.skipped_system, if p.skipped_system == 1 { "" } else { "s" }, if p.skipped_system == 1 { "it" } else { "them" })));
@@ -975,6 +1053,7 @@ fn pending_json(p: &Pending) -> serde_json::Value {
         "pakyard": { "current": updates::CURRENT, "latest": p.pakyard, "updateWith": self_route() },
         "apps": p.apps.iter().map(|(a, r)| json!({ "name": a.name, "repo": a.repo.web_url(), "installed": a.installed_version, "latest": r.version, "trackOnly": a.options.track_only })).collect::<Vec<_>>(),
         "packages": p.packages.iter().map(|(m, l)| json!({ "manager": m.meta().id, "outdated": l })).collect::<Vec<_>>(),
+        "held": p.held,
         "errors": p.errors.iter().map(|(m, e)| json!({ "manager": m.meta().id, "error": e })).collect::<Vec<_>>(),
     })
 }
@@ -1011,7 +1090,7 @@ async fn update(o: &Opts) -> i32 {
         Err(e) => return fail(e),
     };
     let installable: Vec<_> = p.apps.iter().filter(|(a, _)| !a.options.track_only).collect();
-    let n = installable.len() + p.packages.iter().map(|(_, l)| l.len()).sum::<usize>() + usize::from(p.pakyard.is_some());
+    let n = installable.len() + p.packages.iter().filter(|(m, _)| !managers::on_its_own(m.meta().id)).map(|(_, l)| l.len()).sum::<usize>() + usize::from(p.pakyard.is_some());
     show_pending(&p);
     if n == 0 {
         say(format!("{} Everything's up to date.", green("✓")));
@@ -1035,8 +1114,14 @@ async fn update(o: &Opts) -> i32 {
     let mut order: Vec<_> = p.packages.iter().collect();
     order.sort_by_key(|(m, _)| m.meta().system);
     for (m, list) in order {
+        if managers::on_its_own(m.meta().id) {
+            say(dim(&format!("Left out: {}. Start it with: pls update {}", m.meta().name, m.meta().id)));
+            continue;
+        }
         // pip (and gems) have no "upgrade everything" Pakyard trusts: one package at a time.
-        if m.upgrade(&s, None).is_err() {
+        // Neither does a manager with something held: updating everything would move it.
+        let any_held = p.partly.contains(&m.meta().id) || data.settings.held.iter().any(|h| h.manager == m.meta().id && h.dir.as_deref().map(std::path::Path::new) == s.dir.as_deref());
+        if any_held || m.upgrade(&s, None).is_err() {
             for x in list {
                 if !run_pkg(o, &format!("Updating {} ({})", x.name, m.meta().name), *m, &s, Change::Upgrade, Some(x)).await {
                     failed += 1;
@@ -1304,6 +1389,302 @@ fn untrack(o: &Opts) -> i32 {
 }
 
 // ── Shortcuts ───────────────────────────────────────────────────────────────────────
+
+/// Keeps an app or a package at its version (`on`), or lets it go again.
+async fn hold(o: &Opts, on: bool) -> i32 {
+    let data = mcp::load();
+    let Some(thing) = o.rest.first() else {
+        let apps = data.apps.iter().filter(|a| a.options.hold).map(|a| vec![a.name.clone(), dim("app"), dim(a.installed_version.as_deref().unwrap_or(""))]);
+        let pkgs = data.settings.held.iter().map(|h| vec![h.id.clone(), dim(&h.manager), dim(&h.version.as_ref().map(|v| format!("not {v}")).unwrap_or_default())]);
+        let rows: Vec<_> = apps.chain(pkgs).collect();
+        if rows.is_empty() {
+            say(dim("Nothing is held. pls hold <name> keeps something at its version."));
+        }
+        table(&rows);
+        return 0;
+    };
+    let say_done = |name: &str| {
+        say(if on {
+            format!("{} {} stays where it is. {}", green("✓"), bold(name), dim(&format!("Let it go with pls unhold {thing}")))
+        } else {
+            format!("{} {} updates again", green("✓"), bold(name))
+        });
+        0
+    };
+    if o.with.is_none() && o.dir.is_none() {
+        if let Some(a) = find_app(&data, thing) {
+            return match mcp::push_inbox(InboxApp { url: a.repo.web_url(), hold: Some(on), ..Default::default() }) {
+                Ok(()) => say_done(&a.name),
+                Err(e) => fail(e),
+            };
+        }
+    }
+    let dir = o.dir.as_ref().map(|d| d.to_string_lossy().into_owned());
+    let push = |manager: &str, id: &str| {
+        let held = crate::store::Held { manager: manager.into(), id: id.into(), dir: dir.clone(), version: None };
+        mcp::push_inbox(InboxApp { held: Some(held), remove: !on, ..Default::default() })
+    };
+    if !on {
+        let hits: Vec<_> = data.settings.held.iter().filter(|h| h.id.eq_ignore_ascii_case(thing) && h.dir == dir && o.with.as_ref().is_none_or(|w| *w == h.manager)).cloned().collect();
+        if hits.is_empty() {
+            return fail(format!("{thing} isn't held"));
+        }
+        for h in &hits {
+            if let Err(e) = push(&h.manager, &h.id) {
+                return fail(e);
+            }
+        }
+        return say_done(thing);
+    }
+    let ms = match pick_managers(o, &data, false) {
+        Ok(m) => m,
+        Err(e) => return fail(e),
+    };
+    let s = scope(o);
+    let lists = join_all(ms.iter().map(|m| {
+        let s = s.clone();
+        async move { (*m, m.list(&s).await.unwrap_or_default()) }
+    }))
+    .await;
+    let hits: Vec<(&'static dyn Manager, Package)> = lists.into_iter().flat_map(|(m, l)| l.into_iter().filter(|p| matches(p, thing) && kind_ok(p, o)).map(move |p| (m, p))).collect();
+    let Some((m, p)) = choose(&format!("{} is installed from more than one place", bold(thing)), &hits, |(m, p)| format!("{}  {}", m.meta().name, accent(&p.id)), o) else {
+        return fail(format!("{thing} isn't installed"));
+    };
+    match push(m.meta().id, &p.id) {
+        Ok(()) => say_done(&p.name),
+        Err(e) => fail(e),
+    }
+}
+
+fn history_cmd(o: &Opts) -> i32 {
+    let q = o.rest.join(" ").to_lowercase();
+    let list: Vec<_> = history::list().into_iter().filter(|e| q.is_empty() || format!("{} {} {}", e.name, e.id, e.source).to_lowercase().contains(&q)).filter(|e| o.with.as_ref().is_none_or(|w| *w == e.source)).collect();
+    if o.json {
+        println!("{}", serde_json::to_string_pretty(&list).unwrap_or_default());
+        return 0;
+    }
+    if list.is_empty() {
+        say(dim("Nothing in the history yet."));
+        return 0;
+    }
+    table(
+        &list
+            .iter()
+            .take(if q.is_empty() { 40 } else { 200 })
+            .map(|e| {
+                let vers = match (&e.from, &e.to) {
+                    (Some(a), Some(b)) => format!("{a} → {b}"),
+                    (a, b) => b.clone().or(a.clone()).unwrap_or_default(),
+                };
+                vec![
+                    dim(&ago(e.at)),
+                    if e.ok { green("✓") } else { red("✗") },
+                    e.action.clone(),
+                    bold(&e.name),
+                    vers,
+                    dim(&if e.source == "app" { "release".into() } else { e.source.clone() }),
+                    if e.ok { String::new() } else { red(&short(e.note.as_deref().unwrap_or(""), 60)) },
+                ]
+            })
+            .collect::<Vec<_>>(),
+    );
+    0
+}
+
+fn human(n: u64) -> String {
+    match n {
+        n if n >= 1_000_000_000 => format!("{:.1} GB", n as f64 / 1e9),
+        n if n >= 1_000_000 => format!("{:.0} MB", n as f64 / 1e6),
+        n => format!("{} KB", n / 1000),
+    }
+}
+
+async fn cleanup_cmd(o: &Opts) -> i32 {
+    let downloads = match crate::install::downloads_dir(Out::Terminal) {
+        Ok(d) => d,
+        Err(e) => return fail(e.to_string()),
+    };
+    if !o.json {
+        say(dim("Looking…"));
+    }
+    let mut items = crate::cleanup::scan(&downloads).await;
+    if let Some(w) = &o.with {
+        items.retain(|i| i.manager == w);
+    }
+    if o.json {
+        println!("{}", serde_json::to_string_pretty(&items).unwrap_or_default());
+        return 0;
+    }
+    if items.is_empty() {
+        say(format!("{} Nothing to clean up.", green("✓")));
+        return 0;
+    }
+    table(&items.iter().map(|i| vec![bold(managers::get(i.manager).map_or("Pakyard", |m| m.meta().name)), i.title.clone(), i.bytes.map(|b| green(&human(b))).unwrap_or_default(), dim(&short(&i.detail, 60))]).collect::<Vec<_>>());
+    if o.dry_run {
+        return 0;
+    }
+    let mut failed = 0;
+    for i in &items {
+        let who = managers::get(i.manager).map_or("Pakyard", |m| m.meta().name);
+        let size = i.bytes.map(|b| format!(" ({})", human(b))).unwrap_or_default();
+        // -y takes everything but the copies kept for going back.
+        let go = if o.yes { i.id != "previous" } else { ask(&format!("{who}: clear {}{size}?", i.title.to_lowercase()), i.id != "previous") };
+        if !go {
+            continue;
+        }
+        let r = crate::cleanup::clean(i.id, &downloads, |c| async move { exec::stream(Out::Terminal, "pls", &c).await }).await;
+        match r {
+            Ok(()) => say(format!("{} {who}: {} cleared", green("✓"), i.title.to_lowercase())),
+            Err(e) => {
+                failed += 1;
+                fail(format!("{who}: {e}"));
+            }
+        }
+    }
+    i32::from(failed > 0)
+}
+
+/// `pls setup save <file>` writes this computer's setup; `pls setup <file>` installs what's
+/// missing from one.
+async fn setup_cmd(o: &Opts) -> i32 {
+    let data = mcp::load();
+    let first = match need(o, "Say what to do: pls setup save <file> on the old computer, then pls setup <file> on the new one") {
+        Ok(f) => f,
+        Err(c) => return c,
+    };
+    if matches!(first, "save" | "export") {
+        let path = o.rest.get(1).cloned().unwrap_or_else(|| "pakyard-setup.json".into());
+        if std::path::Path::new(&path).exists() && !o.yes && !ask(&format!("{path} is there already. Replace it?"), false) {
+            return 1;
+        }
+        say(dim("Asking every package manager what you've installed…"));
+        let v = crate::setup::capture(&data).await;
+        let n: usize = v["packages"].as_object().map_or(0, |p| p.values().filter_map(|l| l.as_array()).map(Vec::len).sum());
+        return match std::fs::write(&path, serde_json::to_string_pretty(&v).unwrap_or_default()) {
+            Ok(()) => {
+                say(format!("{} Saved {} apps and {n} packages to {}. {}", green("✓"), data.apps.len(), bold(&path), dim("No tokens are in it.")));
+                0
+            }
+            Err(e) => fail(format!("Couldn't write {path}: {e}")),
+        };
+    }
+    let path = if first == "from" { o.rest.get(1).map(String::as_str).unwrap_or_default() } else { first };
+    let text = match std::fs::read_to_string(path) {
+        Ok(t) => t,
+        Err(e) => return fail(format!("Couldn't read {path}: {e}")),
+    };
+    let plan = match crate::setup::plan(&text, &data).await {
+        Ok(p) => p,
+        Err(e) => return fail(e.to_string()),
+    };
+    let todo: Vec<_> = plan.parts.iter().filter(|p| p.available && (!p.missing.is_empty() || !p.sources.is_empty())).collect();
+    for p in &plan.parts {
+        let what = if p.other_system {
+            dim("not on this system")
+        } else if !p.available {
+            yellow(&format!("not installed here, so its {} packages are left out", p.missing.len()))
+        } else if p.missing.is_empty() {
+            green("all here")
+        } else {
+            format!("{} to install: {}", p.missing.len(), dim(&short(&p.missing.iter().map(|x| x.name.as_str()).collect::<Vec<_>>().join(", "), 90)))
+        };
+        say(format!("{}  {what}", bold(&p.name)));
+    }
+    if !plan.apps.is_empty() {
+        say(format!("{}  {} to install: {}", bold("Apps from releases"), plan.apps.len(), dim(&short(&plan.apps.join(", "), 90))));
+    }
+    if todo.is_empty() && plan.apps.is_empty() {
+        say(format!("{} Everything in it is here already.", green("✓")));
+        return 0;
+    }
+    if o.dry_run || (!o.yes && !ask("Install what's missing?", true)) {
+        return i32::from(!o.dry_run);
+    }
+    let s = Scope::default();
+    let mut failed = 0;
+    for part in todo {
+        let Some(m) = managers::get(&part.manager) else { continue };
+        for src in &part.sources {
+            let add = managers::sources::add(&part.manager, &s, &src.name, src.url.as_deref()).await;
+            run_change(o, &format!("Adding {}", src.name), add).await;
+        }
+        for p in &part.missing {
+            if !run_pkg(o, &format!("Installing {} ({})", p.name, part.name), m, &s, Change::Install, Some(p)).await {
+                failed += 1;
+            }
+        }
+    }
+    for a in crate::import::parse(&text).apps {
+        let Ok(repo) = sources::parse(&a.url) else { continue };
+        if tracked(&data, &repo).is_none() && install_release(&Opts { yes: true, track_only: a.options.track_only, ..Default::default() }, &data, &repo.web_url()).await != 0 {
+            failed += 1;
+        }
+    }
+    if failed == 0 {
+        say(format!("\n{} All set up.", green("✓")));
+        0
+    } else {
+        fail(format!("{failed} didn't install: see above"))
+    }
+}
+
+fn ago(at: u64) -> String {
+    let d = crate::store::now().saturating_sub(at);
+    match d {
+        0..60 => "just now".into(),
+        60..3600 => format!("{}m ago", d / 60),
+        3600..86400 => format!("{}h ago", d / 3600),
+        _ => format!("{}d ago", d / 86400),
+    }
+}
+
+/// Puts back the copy of an app the last update replaced.
+fn back(o: &Opts) -> i32 {
+    let data = mcp::load();
+    let thing = match need(o, "Say which app to go back on, like pls back obsidian") {
+        Ok(t) => t,
+        Err(c) => return c,
+    };
+    let Some(a) = find_app(&data, thing) else {
+        return fail(format!("{thing} isn't an app Pakyard tracks. For a package, install the version you want with its package manager."));
+    };
+    let (Some(prev), Some(dest)) = (&a.previous, &a.installed_path) else {
+        return fail(format!("There's no earlier copy of {} here. Pakyard's window can install any older release (the app's details).", a.name));
+    };
+    let now = a.installed_version.clone().unwrap_or_default();
+    if o.dry_run {
+        say(format!("{} {now} → {}", dim("would put back:"), prev.version));
+        return 0;
+    }
+    if !o.yes && !ask(&format!("Replace {} {now} with {}?", bold(&a.name), prev.version), true) {
+        return 1;
+    }
+    let r = crate::install::go_back(std::path::Path::new(&prev.path), std::path::Path::new(dest));
+    history::record(vec![history::Entry {
+        source: "app".into(),
+        id: a.id.clone(),
+        name: a.name.clone(),
+        action: "back".into(),
+        from: a.installed_version.clone(),
+        to: Some(prev.version.clone()),
+        ok: r.is_ok(),
+        note: r.as_ref().err().map(|e| e.to_string()),
+        by: "pls".into(),
+        ..Default::default()
+    }]);
+    if let Err(e) = r {
+        return fail(format!("{}: {e}", a.name));
+    }
+    let _ = mcp::push_inbox(InboxApp {
+        url: a.repo.web_url(),
+        installed_version: Some(prev.version.clone()),
+        installed_path: Some(dest.clone()),
+        skip_version: a.latest.as_ref().map(|l| l.version.clone()).filter(|l| crate::version::is_newer(l, &prev.version)),
+        ..Default::default()
+    });
+    say(format!("{} {} is {} again. {}", green("✓"), a.name, prev.version, dim("That update won't be offered; the next one will.")));
+    0
+}
 
 fn bind(o: &Opts) -> i32 {
     if o.rest.len() < 2 {
@@ -1792,8 +2173,8 @@ async fn install_self() -> i32 {
     let Some((asset, _)) = ranked.first() else { return fail(format!("Pakyard {} has nothing that installs here", release.version)) };
     let http = sources::client();
     let r = async {
-        let file = crate::install::download(Out::Terminal, "pls", &http, asset, &repo, None).await?;
-        crate::install::install(Out::Terminal, "pls", &file, "Pakyard").await
+        let file = crate::install::download(Out::Terminal, "pls", "pls", &http, asset, &release.assets, &repo, None).await?;
+        crate::install::install(Out::Terminal, "pls", &file, "Pakyard", &Default::default()).await
     }
     .await;
     match r {
@@ -2022,7 +2403,7 @@ fn open_window() -> i32 {
 }
 
 fn completions(o: &Opts) -> i32 {
-    const CMDS: &str = "install uninstall update outdated search list info track untrack run bind unbind shortcuts sources source tap untap discover managers open completions help version changelog thanks";
+    const CMDS: &str = "install uninstall update outdated search list info track untrack hold unhold back history cleanup setup run bind unbind shortcuts sources source tap untap discover managers open completions help version changelog thanks";
     const MGRS: &str = "brew mas winget choco scoop apt dnf pacman flatpak snap npm pnpm yarn pip pipx poetry uv cargo gem softwareupdate windowsupdate msstore fwupd";
     let opts = format!("--with --dir --system --pre --dry-run --yes --json --cask --formula --dev {}", MGRS.split(' ').map(|m| format!("--{m}")).collect::<Vec<_>>().join(" "));
     let shell = o.rest.first().map(String::as_str).unwrap_or("");

@@ -183,6 +183,9 @@ impl Manager for Npm {
     fn install(&self, s: &Scope, p: &Package) -> Result<Cmd> {
         Ok(Cmd::new("npm", &["install", &p.id]).args_if(dev(s, p), &["--save-dev"]).args_if(g(s), &["-g"]).cwd(s.dir.as_ref()))
     }
+    fn install_version(&self, s: &Scope, p: &Package, v: &str) -> Result<Cmd> {
+        Ok(Cmd::new("npm", &["install", &format!("{}@{v}", p.id)]).args_if(dev(s, p), &["--save-dev"]).args_if(g(s), &["-g"]).cwd(s.dir.as_ref()))
+    }
     fn uninstall(&self, s: &Scope, p: &Package) -> Result<Cmd> {
         Ok(Cmd::new("npm", &["uninstall", &p.id]).args_if(g(s), &["-g"]).cwd(s.dir.as_ref()))
     }
@@ -249,6 +252,9 @@ impl Manager for Pnpm {
     }
     fn install(&self, s: &Scope, p: &Package) -> Result<Cmd> {
         Ok(Cmd::new("pnpm", &["add", &p.id]).args_if(dev(s, p), &["-D"]).args_if(g(s), &["-g"]).cwd(s.dir.as_ref()))
+    }
+    fn install_version(&self, s: &Scope, p: &Package, v: &str) -> Result<Cmd> {
+        Ok(Cmd::new("pnpm", &["add", &format!("{}@{v}", p.id)]).args_if(dev(s, p), &["-D"]).args_if(g(s), &["-g"]).cwd(s.dir.as_ref()))
     }
     fn uninstall(&self, s: &Scope, p: &Package) -> Result<Cmd> {
         Ok(Cmd::new("pnpm", &["remove", &p.id]).args_if(g(s), &["-g"]).cwd(s.dir.as_ref()))
@@ -324,6 +330,9 @@ impl Manager for Yarn {
     fn install(&self, s: &Scope, p: &Package) -> Result<Cmd> {
         Ok(Cmd::new("yarn", &["add", &p.id]).args_if(dev(s, p), &["--dev"]).cwd(s.dir.as_ref()))
     }
+    fn install_version(&self, s: &Scope, p: &Package, v: &str) -> Result<Cmd> {
+        Ok(Cmd::new("yarn", &["add", &format!("{}@{v}", p.id)]).args_if(dev(s, p), &["--dev"]).cwd(s.dir.as_ref()))
+    }
     fn uninstall(&self, s: &Scope, p: &Package) -> Result<Cmd> {
         Ok(Cmd::new("yarn", &["remove", &p.id]).cwd(s.dir.as_ref()))
     }
@@ -394,6 +403,11 @@ pub(super) fn pip(scope: &Scope, args: &[&str]) -> Result<Cmd> {
     Ok(Cmd::new(&py, &["-m", "pip"]).args_if(true, args).cwd(scope.dir.as_ref()))
 }
 
+/// pip outside any project.
+pub(crate) fn pip_global(args: &[&str]) -> Result<Cmd> {
+    pip(&Scope::default(), args)
+}
+
 pub fn parse_pip_json(text: &str) -> Result<Vec<Package>> {
     let v = json(text)?;
     Ok(v.as_array()
@@ -426,8 +440,16 @@ impl Manager for Pip {
     async fn search(&self, _s: &Scope, q: &str) -> Result<Vec<Package>> {
         pypi_search(q).await
     }
+    async fn chosen(&self, s: &Scope) -> Result<Vec<Package>> {
+        // Only what no other package needs, and not pip's own tools.
+        let out = capture(&pip(s, &["list", "--not-required", "--format=json"])?).await?.stdout_or_err()?;
+        Ok(parse_pip_json(&out)?.into_iter().filter(|p| !["pip", "setuptools", "wheel"].contains(&p.id.as_str())).collect())
+    }
     fn install(&self, s: &Scope, p: &Package) -> Result<Cmd> {
         pip(s, &["install", &p.id])
+    }
+    fn install_version(&self, s: &Scope, p: &Package, v: &str) -> Result<Cmd> {
+        pip(s, &["install", &format!("{}=={v}", p.id)])
     }
     fn uninstall(&self, s: &Scope, p: &Package) -> Result<Cmd> {
         pip(s, &["uninstall", "-y", &p.id])
@@ -490,6 +512,9 @@ impl Manager for Pipx {
     }
     fn install(&self, _s: &Scope, p: &Package) -> Result<Cmd> {
         Ok(Cmd::new("pipx", &["install", &p.id]))
+    }
+    fn install_version(&self, _s: &Scope, p: &Package, v: &str) -> Result<Cmd> {
+        Ok(Cmd::new("pipx", &["install", "--force", &format!("{}=={v}", p.id)]))
     }
     fn uninstall(&self, _s: &Scope, p: &Package) -> Result<Cmd> {
         Ok(Cmd::new("pipx", &["uninstall", &p.id]))
@@ -564,6 +589,9 @@ impl Manager for Poetry {
     }
     fn install(&self, s: &Scope, p: &Package) -> Result<Cmd> {
         Ok(Cmd::new("poetry", &["add", &p.id]).args_if(dev(s, p), &["--group", "dev"]).cwd(s.dir.as_ref()))
+    }
+    fn install_version(&self, s: &Scope, p: &Package, v: &str) -> Result<Cmd> {
+        Ok(Cmd::new("poetry", &["add", &format!("{}@{v}", p.id)]).args_if(dev(s, p), &["--group", "dev"]).cwd(s.dir.as_ref()))
     }
     fn uninstall(&self, s: &Scope, p: &Package) -> Result<Cmd> {
         Ok(Cmd::new("poetry", &["remove", &p.id]).cwd(s.dir.as_ref()))
@@ -646,6 +674,13 @@ impl Manager for Uv {
         Ok(match &s.dir {
             None => Cmd::new("uv", &["tool", "install", &p.id]),
             Some(d) => Cmd::new("uv", &["add", &p.id]).args_if(dev(s, p), &["--dev"]).cwd(Some(d)),
+        })
+    }
+    fn install_version(&self, s: &Scope, p: &Package, v: &str) -> Result<Cmd> {
+        let exact = format!("{}=={v}", p.id);
+        Ok(match &s.dir {
+            None => Cmd::new("uv", &["tool", "install", "--force", &exact]),
+            Some(d) => Cmd::new("uv", &["add", &exact]).args_if(dev(s, p), &["--dev"]).cwd(Some(d)),
         })
     }
     fn uninstall(&self, s: &Scope, p: &Package) -> Result<Cmd> {
@@ -789,6 +824,9 @@ impl Manager for Cargo {
     }
     fn install(&self, _s: &Scope, p: &Package) -> Result<Cmd> {
         Ok(Cmd::new("cargo", &["install", "--locked", &p.id]))
+    }
+    fn install_version(&self, _s: &Scope, p: &Package, v: &str) -> Result<Cmd> {
+        Ok(Cmd::new("cargo", &["install", "--locked", "--force", "--version", v, &p.id]))
     }
     fn uninstall(&self, _s: &Scope, p: &Package) -> Result<Cmd> {
         Ok(Cmd::new("cargo", &["uninstall", &p.id]))
@@ -1010,6 +1048,12 @@ impl Manager for Gem {
     }
     // macOS's own Ruby keeps its gems in /Library/Ruby, which needs admin rights (and
     // belongs to the system): changes go to your home folder instead (~/.gem).
+    async fn chosen(&self, _s: &Scope) -> Result<Vec<Package>> {
+        // The ones that come with Ruby are there already.
+        let out = capture(&Cmd::new("gem", &["list", "--local"])).await?.stdout_or_err()?;
+        let own: String = out.lines().filter(|l| !l.contains("(default: ")).collect::<Vec<_>>().join("\n");
+        Ok(parse_gem(&own))
+    }
     fn install(&self, _s: &Scope, p: &Package) -> Result<Cmd> {
         Ok(Cmd::new("gem", &["install"]).args_if(system_ruby(), &["--user-install"]).arg(p.id.clone()))
     }

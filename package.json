@@ -1,6 +1,7 @@
 {
   "name": "pakyard",
-  "version": "0.4.24",
+  "version": "0.5.0",
+  "license": "Apache-2.0",
   "private": true,
   "description": "One yard for every app and package: GitHub releases, Homebrew, Chocolatey, npm, pip and more",
   "scripts": {

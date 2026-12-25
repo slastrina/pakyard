@@ -192,6 +192,8 @@ pub fn parse_wu(json: &str) -> Result<Vec<Package>> {
                     [u["Category"].as_str().map(String::from), size, reboot].into_iter().flatten().collect::<Vec<_>>().join(" · "),
                 ),
                 kind: None,
+                held: false,
+                security: None,
             })
         })
         .collect())
@@ -335,6 +337,8 @@ pub fn parse_fwupd(json: &str, updates: bool) -> Result<Vec<Package>> {
                 latest: if updates { latest } else { None },
                 kind: None,
                 name,
+                held: false,
+                security: None,
             })
         })
         .collect())
@@ -373,6 +377,80 @@ impl Manager for Fwupd {
     }
 }
 
+// ── Ubuntu's next release ───────────────────────────────────────────────────────────
+
+pub struct UbuntuRelease;
+
+static UBUNTU: Meta = Meta {
+    id: "ubuntu",
+    name: "Ubuntu release",
+    program: "do-release-upgrade",
+    platforms: LINUX,
+    project: false,
+    global: true,
+    markers: &[],
+    homepage: "https://ubuntu.com/server/docs/how-to/software/upgrade-your-release/",
+    blurb: "The next version of Ubuntu itself",
+    refresh: false,
+    system: true,
+    search: false,
+};
+
+/// "New release '26.04 LTS' available." from `do-release-upgrade -c`.
+pub fn parse_ubuntu_release(text: &str) -> Option<String> {
+    let l = text.lines().find(|l| l.trim_start().starts_with("New release"))?;
+    Some(l.split('\'').nth(1)?.trim().to_string()).filter(|v| !v.is_empty())
+}
+
+fn ubuntu_now() -> Package {
+    let text = std::fs::read_to_string("/etc/os-release").unwrap_or_default();
+    let v = text.lines().find_map(|l| l.strip_prefix("VERSION_ID=")).map(|v| v.trim_matches('"').to_string());
+    Package { name: "Ubuntu".into(), ..Package::new("ubuntu", v) }
+}
+
+/// The upgrader's own window, which explains what it will do and asks before each step.
+const UBUNTU_WINDOW: &str = "/usr/lib/ubuntu-release-upgrader/check-new-release-gtk";
+
+#[async_trait]
+impl Manager for UbuntuRelease {
+    fn meta(&self) -> &'static Meta {
+        &UBUNTU
+    }
+    async fn version(&self) -> Option<String> {
+        ubuntu_now().version.map(|v| format!("Ubuntu {v}"))
+    }
+    async fn list(&self, _s: &Scope) -> Result<Vec<Package>> {
+        Ok(vec![ubuntu_now()])
+    }
+    async fn outdated(&self, _s: &Scope) -> Result<Vec<Package>> {
+        // Exit code 1 means there isn't one.
+        let out = capture(&Cmd::new("do-release-upgrade", &["-c"])).await?;
+        Ok(parse_ubuntu_release(&out.stdout)
+            .map(|v| Package { latest: Some(v), description: Some("A new release of the whole system. It asks before each step, and wants a restart.".into()), ..ubuntu_now() })
+            .into_iter()
+            .collect())
+    }
+    async fn search(&self, _s: &Scope, _q: &str) -> Result<Vec<Package>> {
+        no_search()
+    }
+    fn install(&self, _s: &Scope, _p: &Package) -> Result<Cmd> {
+        bail!("The next release is installed with Update")
+    }
+    fn uninstall(&self, _s: &Scope, _p: &Package) -> Result<Cmd> {
+        bail!("Ubuntu can't be removed")
+    }
+    // Never part of "update everything": it's a new system, not an update.
+    fn upgrade(&self, _s: &Scope, p: Option<&Package>) -> Result<Cmd> {
+        if p.is_none() {
+            bail!("A new Ubuntu release is upgraded to on its own")
+        }
+        if !std::path::Path::new(UBUNTU_WINDOW).exists() {
+            bail!("Back up first, then run this in a terminal: sudo do-release-upgrade")
+        }
+        Ok(Cmd::new(UBUNTU_WINDOW, &[]))
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -397,6 +475,12 @@ mod tests {
         assert_eq!(p[0].latest.as_deref(), Some("KB5050001"));
         assert!(p[0].description.as_deref().unwrap().contains("restart"));
         assert_eq!(parse_wu("[]").unwrap().len(), 0);
+    }
+
+    #[test]
+    fn ubuntu_release() {
+        assert_eq!(parse_ubuntu_release("Checking for a new Ubuntu release\nNew release '24.04.3 LTS' available.\nRun 'do-release-upgrade' to upgrade to it.\n").as_deref(), Some("24.04.3 LTS"));
+        assert_eq!(parse_ubuntu_release("Checking for a new Ubuntu release\nThere is no development version of an LTS available."), None);
     }
 
     #[test]

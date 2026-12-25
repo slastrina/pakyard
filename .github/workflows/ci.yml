@@ -42,4 +42,5 @@ jobs:
       - uses: actions/setup-node@v4
         with:
           node-version: lts/*
-      - run: cp src/app.js /tmp/app.mjs && node --check /tmp/app.mjs
+      - run: for f in app a11y i18n; do cp src/$f.js /tmp/$f.mjs && node --check /tmp/$f.mjs; done
+      - run: node scripts/check-i18n.mjs

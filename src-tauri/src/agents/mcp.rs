@@ -22,10 +22,44 @@ pub fn data_dir() -> PathBuf {
 }
 
 pub(crate) fn load() -> Data {
-    std::fs::read_to_string(data_dir().join("pakyard.json"))
+    let mut data: Data = std::fs::read_to_string(data_dir().join("pakyard.json"))
         .ok()
         .and_then(|s| serde_json::from_str(&s).ok())
-        .unwrap_or_default()
+        .unwrap_or_default();
+    // What `pls` just did, before the window has picked it up.
+    let waiting: Vec<InboxApp> = std::fs::read_to_string(inbox_path()).ok().and_then(|s| serde_json::from_str(&s).ok()).unwrap_or_default();
+    for it in &waiting {
+        if it.apply_hold(&mut data) || it.installed_version.is_none() {
+            continue;
+        }
+        if let Some(a) = sources::parse(&it.url).ok().and_then(|r| data.apps.iter_mut().find(|a| a.repo == r)) {
+            a.installed_version = it.installed_version.clone();
+            a.options.skip_version = it.skip_version.clone();
+            a.previous = it.previous.clone();
+        }
+    }
+    data
+}
+
+impl InboxApp {
+    /// Makes a hold (or lets one go); false when this item is about something else.
+    pub fn apply_hold(&self, data: &mut Data) -> bool {
+        if let Some(h) = &self.held {
+            data.settings.held.retain(|x| !(x.manager == h.manager && x.id == h.id && x.dir == h.dir));
+            if !self.remove {
+                data.settings.held.push(h.clone());
+            }
+            return true;
+        }
+        let Some(on) = self.hold else { return false };
+        if let Some(a) = sources::parse(&self.url).ok().and_then(|r| data.apps.iter_mut().find(|a| a.repo == r)) {
+            a.options.hold = on;
+            if !on {
+                a.options.skip_version = None;
+            }
+        }
+        true
+    }
 }
 
 pub fn inbox_path() -> PathBuf {
@@ -46,6 +80,18 @@ pub struct InboxApp {
     pub installed_path: Option<String>,
     #[serde(default)]
     pub remove: bool,
+    /// The copy the install replaced, kept to go back to.
+    #[serde(default)]
+    pub previous: Option<crate::store::Previous>,
+    /// A version not to offer (it was just gone back from).
+    #[serde(default)]
+    pub skip_version: Option<String>,
+    /// Hold a tracked app at its version (or let it go again).
+    #[serde(default)]
+    pub hold: Option<bool>,
+    /// Hold a package, or with `remove` let it go: `url` is empty then.
+    #[serde(default)]
+    pub held: Option<crate::store::Held>,
 }
 
 pub(crate) fn push_inbox(item: InboxApp) -> Result<(), String> {
@@ -128,7 +174,7 @@ pub(crate) fn tokens(d: &Data) -> sources::Tokens {
 }
 
 fn pkg_json(p: &Package) -> Value {
-    json!({ "id": p.id, "name": p.name, "installed": p.version, "latest": p.latest, "kind": p.kind, "about": p.description })
+    json!({ "id": p.id, "name": p.name, "installed": p.version, "latest": p.latest, "kind": p.kind, "about": p.description, "security": p.security })
 }
 
 fn manager(id: &str) -> Result<&'static dyn managers::Manager, String> {
@@ -155,10 +201,7 @@ async fn call_tool(name: &str, a: &Map<String, Value>) -> Result<Value, String> 
             let apps: Vec<Value> = data
                 .apps
                 .iter()
-                .filter(|x| match (&x.latest, &x.installed_version) {
-                    (Some(l), Some(i)) => crate::version::is_newer(&l.version, i),
-                    _ => false,
-                })
+                .filter(|x| x.held().is_none() && matches!((&x.latest, &x.installed_version), (Some(l), Some(i)) if crate::version::is_newer(&l.version, i)))
                 .map(|x| json!({ "name": x.name, "repo": x.repo.web_url(), "installed": x.installed_version, "latest": x.latest.as_ref().map(|l| &l.version), "track_only": x.options.track_only }))
                 .collect();
             let only: Option<Vec<String>> = a.get("managers").and_then(|v| serde_json::from_value(v.clone()).ok());
@@ -171,7 +214,11 @@ async fn call_tool(name: &str, a: &Map<String, Value>) -> Result<Value, String> 
                 if only.as_ref().is_some_and(|o| !o.iter().any(|x| x == meta.id)) || crate::platform::find_program(meta.program).is_none() {
                     continue;
                 }
-                match m.outdated(&Scope::default()).await {
+                let mut found = m.outdated(&Scope::default()).await;
+                if let (true, Ok(l)) = (data.settings.security_check, &mut found) {
+                    crate::security::annotate(&http, meta.id, l).await;
+                }
+                match found.map(|l| data.settings.split_held(meta.id, None, l).0) {
                     Ok(list) if !list.is_empty() => {
                         packages.insert(meta.id.into(), json!({ "name": meta.name, "system": meta.system, "outdated": list.iter().map(pkg_json).collect::<Vec<_>>() }));
                     }
@@ -184,7 +231,9 @@ async fn call_tool(name: &str, a: &Map<String, Value>) -> Result<Value, String> 
             for w in &data.workspaces {
                 for id in &w.managers {
                     let Ok(m) = manager(id) else { continue };
-                    if let Ok(list) = m.outdated(&Scope { dir: Some(PathBuf::from(&w.dir)) }).await {
+                    let dir = PathBuf::from(&w.dir);
+                    if let Ok(list) = m.outdated(&Scope { dir: Some(dir.clone()) }).await {
+                        let list = data.settings.split_held(id, Some(&dir), list).0;
                         if !list.is_empty() {
                             packages.insert(format!("{id}@{}", w.dir), json!({ "name": format!("{} · {}", w.name, m.meta().name), "dir": w.dir, "outdated": list.iter().map(pkg_json).collect::<Vec<_>>() }));
                         }
@@ -249,6 +298,23 @@ async fn call_tool(name: &str, a: &Map<String, Value>) -> Result<Value, String> 
             let m = manager(arg(a, "manager").ok_or("manager is required")?)?;
             let s = scope(a);
             let pkg = arg(a, "package").map(|id| Package { kind: arg(a, "kind").map(String::from), ..Package::new(id, None) });
+            let all = name == "update_packages" && pkg.is_none();
+            let mut before = if all { m.outdated(&s).await.ok() } else { None };
+            if let (true, Some(l)) = (load().settings.security_check, &mut before) {
+                crate::security::annotate(&http, m.meta().id, l).await;
+            }
+            // Packages the user holds stay put, so the rest go one at a time.
+            let (go, held) = load().settings.split_held(m.meta().id, s.dir.as_deref(), before.clone().unwrap_or_default());
+            if !held.is_empty() {
+                let mut done = vec![];
+                for p in &go {
+                    let cmd = m.upgrade(&s, Some(p)).map_err(|e| e.to_string())?;
+                    let ok = crate::exec::capture(&cmd).await.is_ok_and(|o| o.ok());
+                    crate::history::record(crate::history::packages(m.meta().id, s.dir.as_deref(), "update", "agent", std::slice::from_ref(p), ok, None));
+                    done.push(json!({ "package": p.id, "ok": ok }));
+                }
+                return Ok(json!({ "updated": done, "held_by_user": held.iter().map(|p| &p.id).collect::<Vec<_>>() }));
+            }
             let cmd = if name == "install_package" {
                 m.install(&s, pkg.as_ref().ok_or("package is required")?)
             } else {
@@ -256,6 +322,12 @@ async fn call_tool(name: &str, a: &Map<String, Value>) -> Result<Value, String> 
             }
             .map_err(|e| e.to_string())?;
             let out = crate::exec::capture(&cmd).await.map_err(|e| e.to_string())?;
+            if let Some(b) = &before {
+                crate::record_all(m, &s, b, "agent", None).await;
+            } else {
+                let verb = if name == "install_package" { "install" } else { "update" };
+                crate::history::record(crate::history::packages(m.meta().id, s.dir.as_deref(), verb, "agent", pkg.as_slice(), out.ok(), None));
+            }
             let tail = |t: &str| t.lines().rev().take(25).collect::<Vec<_>>().into_iter().rev().collect::<Vec<_>>().join("\n");
             Ok(json!({ "command": cmd.display(), "ok": out.ok(), "output": tail(&out.stdout), "errors": tail(&out.stderr) }))
         }

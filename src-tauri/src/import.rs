@@ -61,6 +61,7 @@ fn foreign(item: &Value, url: String) -> Incoming {
             asset_filter: text(&extra, "apkFilterRegEx").filter(|_| !inverted),
             android_package: package,
             track_only: extra.get("trackOnly").and_then(|b| b.as_bool()).unwrap_or(false),
+            ..Default::default()
         },
         not_repo,
     }
@@ -202,7 +203,7 @@ mod tests {
             url: "https://github.com/a/b".into(),
             name: Some("Theirs".into()),
             installed: Some("1.0".into()),
-            options: AppOptions { prereleases: true, asset_filter: Some("arm64".into()), android_package: Some("a.b".into()), track_only: false },
+            options: AppOptions { prereleases: true, asset_filter: Some("arm64".into()), android_package: Some("a.b".into()), track_only: false, ..Default::default() },
             not_repo: false,
         };
         assert!(merge_into(&mut app, inc));

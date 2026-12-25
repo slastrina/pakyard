@@ -12,10 +12,13 @@ mod agents;
 mod assets;
 mod catalog;
 #[cfg(desktop)]
+mod cleanup;
+#[cfg(desktop)]
 mod cli;
 #[cfg(desktop)]
 mod desktop;
 mod exec;
+mod history;
 mod import;
 mod install;
 #[cfg(desktop)]
@@ -25,6 +28,8 @@ mod popover;
 mod managers;
 mod platform;
 mod rattleboard;
+mod security;
+mod setup;
 #[cfg(desktop)]
 mod shortcuts;
 mod sources;
@@ -37,7 +42,7 @@ use serde::{Deserialize, Serialize};
 use sources::{Release, Repo, Tokens};
 use std::path::PathBuf;
 use std::sync::Arc;
-use store::{AppOptions, Data, Settings, Store, TrackedApp, Workspace};
+use store::{AppOptions, Settings, Store, TrackedApp, Workspace};
 use tauri::{AppHandle, Emitter, Manager, State};
 use tokio::sync::Mutex;
 
@@ -112,6 +117,12 @@ struct AppView {
     #[serde(flatten)]
     app: TrackedApp,
     update_available: bool,
+    /// Why a newer release isn't offered: "hold", "skip", or nothing.
+    held: Option<&'static str>,
+    /// Its updates can install without anyone clicking anything.
+    can_auto: bool,
+    /// The version the last update replaced, if that copy is still here to go back to.
+    back_to: Option<String>,
     /// The asset Pakyard would install, best first.
     candidates: Vec<assets_view::Candidate>,
 }
@@ -129,7 +140,7 @@ mod assets_view {
 
 fn view(app: &TrackedApp) -> AppView {
     let p = platform::current();
-    let candidates = app
+    let candidates: Vec<assets_view::Candidate> = app
         .latest
         .as_ref()
         .map(|r| {
@@ -139,11 +150,14 @@ fn view(app: &TrackedApp) -> AppView {
                 .collect()
         })
         .unwrap_or_default();
-    let update_available = match (&app.latest, &app.installed_version) {
+    let newer = match (&app.latest, &app.installed_version) {
         (Some(l), Some(i)) => version::is_newer(&l.version, i),
         _ => false,
     };
-    AppView { app: app.clone(), update_available, candidates }
+    let held = app.held().filter(|h| newer || *h == "hold");
+    let can_auto = !cfg!(feature = "store") && !app.options.track_only && candidates.first().is_some_and(|c| install::silent(&c.name));
+    let back_to = app.previous.as_ref().filter(|p| std::path::Path::new(&p.path).exists()).map(|p| p.version.clone());
+    AppView { app: app.clone(), update_available: newer && held.is_none(), held, can_auto, back_to, candidates }
 }
 
 #[tauri::command]
@@ -230,6 +244,7 @@ async fn app_add(handle: AppHandle, state: St<'_>, app: AddApp) -> Res<AppView> 
         last_error: None,
         installed_path: None,
         added_at: store::now(),
+        previous: None,
     };
     check_one(&state, &mut tracked).await;
     // On the phone already? Then say which version.
@@ -570,6 +585,16 @@ async fn app_uninstall(handle: AppHandle, state: St<'_>, id: String, confirm: bo
         "trash" => {
             #[cfg(desktop)]
             launch::trash(plan.path.as_deref().unwrap_or_default())?;
+            history::record(vec![history::Entry {
+                source: "app".into(),
+                id: id.clone(),
+                name: app.name.clone(),
+                action: "uninstall".into(),
+                from: app.installed_version.clone(),
+                ok: true,
+                by: "window".into(),
+                ..Default::default()
+            }]);
             state.store.lock().await.data.apps.retain(|a| a.id != id);
             state.save().await?;
         }
@@ -626,7 +651,14 @@ async fn app_edit(handle: AppHandle, state: St<'_>, edit: AppEdit) -> Res<AppVie
 }
 
 #[tauri::command]
-async fn app_install(handle: AppHandle, state: St<'_>, id: String, asset: Option<String>) -> Res<AppView> {
+async fn app_install(handle: AppHandle, state: St<'_>, id: String, asset: Option<String>, version: Option<String>) -> Res<AppView> {
+    install_tracked(&handle, &state, &id, asset, version, "window").await
+}
+
+/// Downloads and installs a tracked app: its newest release, or the one asked for (`version`).
+/// Everything it does, or fails to, goes in the history. `by` "auto" means nobody's watching:
+/// anything that would open an installer is refused.
+async fn install_tracked(handle: &AppHandle, state: &AppState, id: &str, asset: Option<String>, version: Option<String>, by: &str) -> Res<AppView> {
     let app = {
         let s = state.store.lock().await;
         s.data.apps.iter().find(|a| a.id == id).cloned().ok_or("That app is gone")?
@@ -634,7 +666,16 @@ async fn app_install(handle: AppHandle, state: St<'_>, id: String, asset: Option
     if app.options.track_only {
         return Err(format!("{} is track only: use Mark as updated once you've installed it", app.name));
     }
-    let release = app.latest.clone().ok_or("No release to install yet: check for updates first")?;
+    let newest = app.latest.clone();
+    let release = match version.filter(|v| newest.as_ref().map(|n| &n.version) != Some(v)) {
+        Some(v) => sources::releases(&state.http, &app.repo, &state.tokens().await)
+            .await
+            .map_err(err)?
+            .into_iter()
+            .find(|r| r.version == v)
+            .ok_or_else(|| format!("{} {v} isn't among its releases any more", app.name))?,
+        None => newest.clone().ok_or("No release to install yet: check for updates first")?,
+    };
     let ranked = assets::rank(platform::current(), &release.assets, app.options.asset_filter.as_deref());
     let chosen = match &asset {
         Some(name) => release.assets.iter().find(|a| &a.name == name).cloned(),
@@ -656,15 +697,34 @@ async fn app_install(handle: AppHandle, state: St<'_>, id: String, asset: Option
     );
     let tokens = state.tokens().await;
     let token = tokens.for_repo(&app.repo).map(String::from);
+    let older = app.installed_version.as_deref().is_some_and(|v| version::is_newer(v, &release.version));
+    let opts = install::Options {
+        keep: state.store.lock().await.data.settings.keep_previous,
+        quiet: by == "auto",
+        at: app.installed_path.clone().map(PathBuf::from),
+        downgrade: older,
+    };
+    let out = exec::Out::Window(handle);
     let result = async {
-        let file = install::download(exec::Out::Window(&handle), &id, &state.http, &chosen, &app.repo, token.as_deref()).await?;
-        install::install(exec::Out::Window(&handle), &task, &file, &app.name).await
+        let file = install::download(out, &task, id, &state.http, &chosen, &release.assets, &app.repo, token.as_deref()).await?;
+        install::install(out, &task, &file, &app.name, &opts).await
     }
     .await;
-    let _ = handle.emit("progress", install::Progress { app: id.clone(), stage: "done", received: 0, total: 0 });
+    let _ = handle.emit("progress", install::Progress { app: id.to_string(), stage: "done", received: 0, total: 0 });
+    let entry = history::Entry {
+        source: "app".into(),
+        id: id.to_string(),
+        name: app.name.clone(),
+        action: if app.installed_version.is_none() { "install" } else if older { "back" } else { "update" }.into(),
+        from: app.installed_version.clone(),
+        to: Some(release.version.clone()),
+        by: by.into(),
+        ..Default::default()
+    };
     let installed = match result {
         Ok(i) => i,
         Err(e) => {
+            history::record(vec![history::Entry { note: Some(e.to_string()), ..entry }]);
             let _ = handle.emit(
                 "task",
                 exec::TaskEvent { task: task.clone(), line: Some(e.to_string()), done: true, ok: false, warn: false },
@@ -672,6 +732,7 @@ async fn app_install(handle: AppHandle, state: St<'_>, id: String, asset: Option
             return Err(e.to_string());
         }
     };
+    history::record(vec![history::Entry { ok: true, note: installed.handed_off.then(|| "Handed to the installer to finish".into()), ..entry }]);
     let _ = handle.emit(
         "task",
         exec::TaskEvent {
@@ -688,6 +749,11 @@ async fn app_install(handle: AppHandle, state: St<'_>, id: String, asset: Option
     );
     let mut s = state.store.lock().await;
     let a = s.data.apps.iter_mut().find(|a| a.id == id).ok_or("That app is gone")?;
+    // An older one was picked on purpose: don't offer the newest straight back.
+    a.options.skip_version = newest.filter(|n| version::is_newer(&n.version, &release.version)).map(|n| n.version);
+    if let (Some(path), Some(version)) = (installed.previous, a.installed_version.take()) {
+        a.previous = Some(store::Previous { version, path });
+    }
     a.installed_version = Some(release.version.clone());
     if installed.path.is_some() {
         a.installed_path = installed.path;
@@ -698,6 +764,89 @@ async fn app_install(handle: AppHandle, state: St<'_>, id: String, asset: Option
     let v = view(a);
     s.save().map_err(err)?;
     Ok(v)
+}
+
+/// A release that can be installed here, for choosing an older one.
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct VersionChoice {
+    version: String,
+    date: Option<String>,
+    prerelease: bool,
+    file: String,
+}
+
+/// The app's releases with something that installs on this device, newest first.
+#[tauri::command]
+async fn app_versions(state: St<'_>, id: String) -> Res<Vec<VersionChoice>> {
+    let app = state.store.lock().await.data.apps.iter().find(|a| a.id == id).cloned().ok_or("That app is gone")?;
+    let mut list = sources::releases(&state.http, &app.repo, &state.tokens().await).await.map_err(err)?;
+    list.sort_by(|a, b| version::compare(&b.version, &a.version));
+    Ok(list
+        .into_iter()
+        .filter_map(|r| {
+            let (file, _) = assets::rank(platform::current(), &r.assets, app.options.asset_filter.as_deref()).into_iter().next()?;
+            Some(VersionChoice { date: r.published_at.map(|d| d.chars().take(10).collect()), version: r.version, prerelease: r.prerelease, file: file.name })
+        })
+        .collect())
+}
+
+/// Puts back the copy the last update replaced, and stops offering the version it came from.
+#[tauri::command]
+async fn app_go_back(state: St<'_>, id: String) -> Res<AppView> {
+    let mut s = state.store.lock().await;
+    let a = s.data.apps.iter_mut().find(|a| a.id == id).ok_or("That app is gone")?;
+    let prev = a.previous.clone().ok_or("There's no earlier copy of this one")?;
+    let dest = a.installed_path.clone().ok_or("Pakyard doesn't know where this one went")?;
+    let r = install::go_back(std::path::Path::new(&prev.path), std::path::Path::new(&dest));
+    history::record(vec![history::Entry {
+        source: "app".into(),
+        id: id.clone(),
+        name: a.name.clone(),
+        action: "back".into(),
+        from: a.installed_version.clone(),
+        to: Some(prev.version.clone()),
+        ok: r.is_ok(),
+        note: r.as_ref().err().map(|e| e.to_string()),
+        by: "window".into(),
+        ..Default::default()
+    }]);
+    r.map_err(err)?;
+    a.options.skip_version = a.latest.as_ref().map(|l| l.version.clone()).filter(|l| version::is_newer(l, &prev.version));
+    a.installed_version = Some(prev.version);
+    a.previous = None;
+    let v = view(a);
+    s.save().map_err(err)?;
+    Ok(v)
+}
+
+#[tauri::command]
+async fn history_get() -> Vec<history::Entry> {
+    history::list()
+}
+
+#[tauri::command]
+async fn history_clear() -> Res<()> {
+    history::clear().map_err(err)
+}
+
+/// Updates that install themselves: apps set to, in the background, while they're closed.
+/// Returns what was updated and what wasn't, for the notification. A version that failed isn't
+/// tried again until Pakyard restarts.
+async fn auto_update(handle: &AppHandle, state: &AppState, views: &[AppView], tried: &mut std::collections::HashSet<String>) -> (Vec<String>, Vec<String>) {
+    let (mut done, mut failed) = (vec![], vec![]);
+    for v in views.iter().filter(|v| v.update_available && v.app.options.auto_update && v.can_auto) {
+        let ver = v.app.latest.as_ref().map(|l| l.version.clone()).unwrap_or_default();
+        // Never under an open app: the next check gets it.
+        if v.app.installed_path.as_deref().is_some_and(install::is_running) || !tried.insert(format!("{}@{ver}", v.app.id)) {
+            continue;
+        }
+        match install_tracked(handle, state, &v.app.id, None, None, "auto").await {
+            Ok(_) => done.push(format!("{} {ver}", v.app.name)),
+            Err(_) => failed.push(v.app.name.clone()),
+        }
+    }
+    (done, failed)
 }
 
 #[tauri::command]
@@ -729,6 +878,8 @@ struct ManagerStatus {
     /// change them.
     sources: Option<&'static str>,
     source_example: &'static str,
+    /// Can install an exact version, so a package can go back to an earlier one.
+    versions: bool,
 }
 
 #[tauri::command]
@@ -752,6 +903,7 @@ async fn managers_detect() -> Res<Vec<ManagerStatus>> {
             upgrade_all: m.upgrade(&Scope::default(), None).is_ok() || m.upgrade(&Scope { dir: Some(PathBuf::from(".")) }, None).is_ok(),
             sources: managers::sources::word(m.meta().id),
             source_example: managers::sources::example(m.meta().id),
+            versions: m.install_version(&Scope::default(), &Package::new("x", None), "1").is_ok(),
         }
     }))
     .await;
@@ -774,8 +926,16 @@ async fn pm_list(manager: String, dir: Option<String>) -> Res<Vec<Package>> {
 }
 
 #[tauri::command]
-async fn pm_outdated(manager: String, dir: Option<String>) -> Res<Vec<Package>> {
-    let mut v = mgr(&manager)?.outdated(&scope(dir)).await.map_err(err)?;
+async fn pm_outdated(state: St<'_>, manager: String, dir: Option<String>) -> Res<Vec<Package>> {
+    let s = scope(dir);
+    let mut v = mgr(&manager)?.outdated(&s).await.map_err(err)?;
+    let settings = state.store.lock().await.data.settings.clone();
+    for p in &mut v {
+        p.held = settings.is_held(&manager, s.dir.as_deref(), p);
+    }
+    if settings.security_check {
+        security::annotate(&state.http, &manager, &mut v).await;
+    }
     v.sort_by_key(|p| p.name.to_lowercase());
     Ok(v)
 }
@@ -795,6 +955,8 @@ enum Action {
     Uninstall,
     Upgrade,
     UpgradeAll,
+    /// Install the exact version in the package's `latest` (going back to it).
+    InstallVersion,
     Refresh,
     AddSource,
     RemoveSource,
@@ -899,6 +1061,10 @@ async fn pm_run(
         Action::Uninstall => m.uninstall(&s, need()?),
         Action::Upgrade => m.upgrade(&s, Some(need()?)),
         Action::UpgradeAll => m.upgrade(&s, None),
+        Action::InstallVersion => {
+            let p = need()?;
+            m.install_version(&s, p, p.latest.as_deref().ok_or("Say which version")?)
+        }
         Action::Refresh => m.refresh().ok_or_else(|| anyhow::anyhow!("{} has nothing to refresh", m.meta().name)),
         Action::AddSource | Action::RemoveSource => {
             let src = source.as_ref().ok_or_else(|| "Say which source".to_string())?;
@@ -931,7 +1097,23 @@ async fn pm_run(
             ran = exec::stream_lines(out, &task, &again, false).await.map_err(err)?;
         }
     }
+    let log = |ok: bool, note: Option<String>| {
+        let verb = match action {
+            Action::Install => "install",
+            Action::Upgrade => "update",
+            Action::Uninstall => "uninstall",
+            Action::InstallVersion => "back",
+            _ => return,
+        };
+        history::record(history::packages(&manager, s.dir.as_deref(), verb, "window", package.as_slice(), ok, note));
+    };
     if !ran.ok {
+        let why = ran.lines.iter().rev().find(|l| l.to_lowercase().contains("error")).or(ran.lines.last()).map(|l| exec::strip_ansi(l));
+        log(false, why.clone());
+        if let (Action::UpgradeAll, Some(b)) = (&action, &before) {
+            // Some may have got through before it stopped.
+            record_all(m, &s, b, "window", why).await;
+        }
         if let Some(hint) = permission_hint(m, &ran.lines) {
             let _ = handle.emit("task", exec::TaskEvent { task: task.clone(), line: Some(hint), ..Default::default() });
         }
@@ -940,20 +1122,32 @@ async fn pm_run(
     }
     let change = match (&action, &package) {
         (Action::Install, Some(p)) => Some(managers::verify::Change::Install(p)),
-        (Action::Upgrade, Some(p)) => Some(managers::verify::Change::Upgrade(p)),
+        (Action::Upgrade | Action::InstallVersion, Some(p)) => Some(managers::verify::Change::Upgrade(p)),
         (Action::Uninstall, Some(p)) => Some(managers::verify::Change::Uninstall(p)),
-        (Action::UpgradeAll, _) => Some(managers::verify::Change::UpgradeAll(before)),
+        (Action::UpgradeAll, _) => Some(managers::verify::Change::UpgradeAll(before.clone())),
         _ => None,
     };
+    if let (Action::UpgradeAll, Some(b)) = (&action, &before) {
+        record_all(m, &s, b, "window", None).await;
+    }
     let warning = match change {
         Some(c) => managers::verify::check(m, &s, c).await,
         None => None,
     };
+    log(warning.is_none(), warning.clone());
     match &warning {
         Some(w) => exec::finish(out, &task, format!("⚠ {w}"), true, true),
         None => exec::finish(out, &task, "Done.".into(), true, false),
     }
     Ok(warning)
+}
+
+/// Puts an "update everything" in the history, package by package.
+pub(crate) async fn record_all(m: &dyn managers::Manager, s: &Scope, before: &[Package], by: &str, note: Option<String>) {
+    let Some((done, stuck)) = managers::verify::after_all(m, s, before).await else { return };
+    let mut list = history::packages(m.meta().id, s.dir.as_deref(), "update", by, &done, true, None);
+    list.extend(history::packages(m.meta().id, s.dir.as_deref(), "update", by, &stuck, false, note.or_else(|| Some("Still on the same version afterwards".into()))));
+    history::record(list);
 }
 
 /// Changes in flight, as (manager, project folder, package; None for everything). A second
@@ -1232,17 +1426,85 @@ async fn self_info(app: AppHandle) -> SelfInfo {
 #[tauri::command]
 async fn export_data(state: St<'_>) -> Res<String> {
     let s = state.store.lock().await;
-    let mut data: Data = s.data.clone();
-    // Tokens stay on this device.
-    data.settings.github_token = None;
-    data.settings.gitlab_token = None;
-    data.settings.host_tokens.clear();
-    data.settings.rattleboard.key = None;
-    for a in &mut data.apps {
-        a.latest = None;
+    serde_json::to_string_pretty(&setup::export(&s.data)).map_err(err)
+}
+
+/// Saves this computer's whole setup to a file: apps, packages, sources, shortcuts, settings.
+#[tauri::command]
+async fn setup_save(state: St<'_>, path: String) -> Res<()> {
+    let data = state.store.lock().await.data.clone();
+    let text = serde_json::to_string_pretty(&setup::capture(&data).await).map_err(err)?;
+    tokio::fs::write(path, text).await.map_err(err)
+}
+
+/// Reads a setup file and says what's missing here. The text comes back for `setup_apply`.
+#[tauri::command]
+async fn setup_open(state: St<'_>, path: String) -> Res<(setup::Plan, String)> {
+    let text = tokio::fs::read_to_string(path).await.map_err(err)?;
+    let data = state.store.lock().await.data.clone();
+    Ok((setup::plan(&text, &data).await.map_err(err)?, text))
+}
+
+/// Takes over the chosen parts of a setup file that aren't packages (the window queues
+/// those). Returns the ids of apps that are tracked now but not installed.
+#[tauri::command]
+async fn setup_apply(handle: AppHandle, state: St<'_>, text: String, apps: bool, settings: bool, shortcuts: bool) -> Res<Vec<String>> {
+    let v: serde_json::Value = serde_json::from_str(&text).map_err(err)?;
+    if settings {
+        let mut s = state.store.lock().await;
+        s.data.settings = setup::merge_settings(&s.data.settings, &v["settings"]);
+        s.save().map_err(err)?;
     }
-    let out = serde_json::json!({ "pakyard": 1, "apps": data.apps, "workspaces": data.workspaces, "settings": data.settings });
-    serde_json::to_string_pretty(&out).map_err(err)
+    #[cfg(desktop)]
+    if shortcuts {
+        let home = PathBuf::from(platform::home_dir().unwrap_or_default());
+        let have = crate::shortcuts::load();
+        for sc in setup::shortcuts_in(&v).into_iter().filter(|s| !have.iter().any(|h| h.name == s.name)) {
+            let _ = crate::shortcuts::bind(&sc.name, &sc.target, sc.dir, &home);
+        }
+    }
+    let _ = shortcuts;
+    if !apps {
+        return Ok(vec![]);
+    }
+    let before: Vec<String> = state.store.lock().await.data.apps.iter().map(|a| a.id.clone()).collect();
+    import_text(&handle, &state, setup::apps_only(&text)).await?;
+    let s = state.store.lock().await;
+    Ok(s.data.apps.iter().filter(|a| !before.contains(&a.id) && a.installed_version.is_none() && !a.options.track_only && !view(a).candidates.is_empty()).map(|a| a.id.clone()).collect())
+}
+
+// ── Clean up ────────────────────────────────────────────────────────────────────────
+
+#[cfg(desktop)]
+#[tauri::command]
+async fn cleanup_scan(handle: AppHandle) -> Res<Vec<cleanup::Item>> {
+    let downloads = install::downloads_dir(exec::Out::Window(&handle)).map_err(err)?;
+    Ok(cleanup::scan(&downloads).await)
+}
+
+#[cfg(desktop)]
+#[tauri::command]
+async fn cleanup_run(handle: AppHandle, state: St<'_>, task: String, id: String) -> Res<()> {
+    let out = exec::Out::Window(&handle);
+    let downloads = install::downloads_dir(out).map_err(err)?;
+    let mut ran = false;
+    let r = cleanup::clean(&id, &downloads, |c| {
+        ran = true;
+        let (handle, task) = (handle.clone(), task.clone());
+        async move { exec::stream(exec::Out::Window(&handle), &task, &c).await }
+    })
+    .await;
+    if !ran {
+        exec::finish(out, &task, r.as_ref().map_or_else(|e| e.to_string(), |_| "Done.".into()), r.is_ok(), false);
+    }
+    if id == "previous" && r.is_ok() {
+        let mut s = state.store.lock().await;
+        for a in &mut s.data.apps {
+            a.previous = None;
+        }
+        s.save().map_err(err)?;
+    }
+    r.map_err(err)
 }
 
 #[derive(Serialize)]
@@ -1265,6 +1527,10 @@ struct ImportResult {
 /// apps are added, known ones are filled in, nothing is removed or overwritten.
 #[tauri::command]
 async fn import_data(handle: AppHandle, state: St<'_>, text: String) -> Res<ImportResult> {
+    import_text(&handle, &state, text).await
+}
+
+async fn import_text(handle: &AppHandle, state: &AppState, text: String) -> Res<ImportResult> {
     let parsed = import::parse(&text);
     let mut r = ImportResult { added: 0, merged: 0, unchanged: 0, unsupported: vec![], workspaces: 0 };
     let mut new_ids = vec![];
@@ -1304,6 +1570,7 @@ async fn import_data(handle: AppHandle, state: St<'_>, text: String) -> Res<Impo
                 last_error: None,
                 installed_path: None,
                 added_at: store::now(),
+                previous: None,
             });
             r.added += 1;
         }
@@ -1317,7 +1584,7 @@ async fn import_data(handle: AppHandle, state: St<'_>, text: String) -> Res<Impo
     r.merged = touched.values().filter(|c| **c).count();
     r.unchanged = touched.len() - r.merged;
     if !new_ids.is_empty() {
-        let _ = check_apps(&handle, &state, Some(new_ids)).await;
+        let _ = check_apps(handle, state, Some(new_ids)).await;
     }
     Ok(r)
 }
@@ -1647,6 +1914,7 @@ fn spawn_background_checks(handle: AppHandle, state: Arc<AppState>) {
     tauri::async_runtime::spawn(async move {
         tokio::time::sleep(std::time::Duration::from_secs(8)).await;
         let mut announced: std::collections::HashSet<String> = Default::default();
+        let mut tried: std::collections::HashSet<String> = Default::default();
         let mut limited_said: std::collections::HashMap<String, u64> = Default::default();
         // Starting with a window counts as opening it; starting at login in the tray doesn't.
         let mut opened = !started_hidden();
@@ -1668,7 +1936,19 @@ fn spawn_background_checks(handle: AppHandle, state: Arc<AppState>) {
                 if let Ok((views, l)) = check_apps_limited(&handle, &state, None).await {
                     limited = l;
                     let _ = handle.emit("apps-changed", ());
-                    for v in views.iter().filter(|v| v.update_available) {
+                    let (done, failed) = auto_update(&handle, &state, &views, &mut tried).await;
+                    if !done.is_empty() || !failed.is_empty() {
+                        let _ = handle.emit("apps-changed", ());
+                    }
+                    if notify_on && !done.is_empty() {
+                        notify(&handle, "Updated", done.join(", ")).await;
+                    }
+                    if notify_on && !failed.is_empty() {
+                        notify(&handle, "Didn't update by itself", format!("{}. Update history says why", failed.join(", "))).await;
+                    }
+                    // What just updated itself isn't waiting any more.
+                    let auto: Vec<String> = { state.store.lock().await.data.apps.iter().map(view).filter(|v| !v.update_available).map(|v| v.app.id).collect() };
+                    for v in views.iter().filter(|v| v.update_available && !auto.contains(&v.app.id) && !failed.contains(&v.app.name)) {
                         let ver = v.app.latest.as_ref().map(|l| l.version.as_str()).unwrap_or("");
                         if announced.insert(format!("app:{}@{ver}", v.app.id)) {
                             fresh.push(format!("{} {ver}", v.app.name));
@@ -1681,13 +1961,25 @@ fn spawn_background_checks(handle: AppHandle, state: Arc<AppState>) {
                         if !meta.global || hidden.iter().any(|h| h == meta.id) || platform::find_program(meta.program).is_none() {
                             continue;
                         }
-                        let Ok(pkgs) = m.outdated(&Scope::default()).await else { continue };
+                        let Ok(mut pkgs) = m.outdated(&Scope::default()).await else { continue };
+                        let settings = state.store.lock().await.data.settings.clone();
+                        for p in &mut pkgs {
+                            p.held = settings.is_held(meta.id, None, p);
+                        }
+                        if settings.security_check {
+                            security::annotate(&state.http, meta.id, &mut pkgs).await;
+                        }
                         let new = pkgs
                             .iter()
+                            .filter(|p| !p.held)
                             .filter(|p| announced.insert(format!("{}:{}@{}", meta.id, p.id, p.latest.as_deref().unwrap_or(""))))
-                            .count();
+                            .collect::<Vec<_>>();
+                        let urgent = new.iter().filter(|p| p.security.as_ref().is_some_and(|s| !s.fixes.is_empty())).count();
+                        let new = new.len();
                         if new > 0 {
-                            fresh.push(if meta.system {
+                            fresh.push(if urgent > 0 {
+                                format!("{new} from {} ({urgent} fixing a security problem)", meta.name)
+                            } else if meta.system {
                                 format!("{} ({new})", meta.name)
                             } else {
                                 format!("{new} from {}", meta.name)
@@ -1787,6 +2079,10 @@ async fn merge_inbox(handle: &AppHandle, state: &AppState) {
         {
             let mut s = state.store.lock().await;
             for it in items {
+                if it.apply_hold(&mut s.data) {
+                    changed = true;
+                    continue;
+                }
                 let Ok(repo) = sources::parse(&it.url) else { continue };
                 if let Some(i) = s.data.apps.iter().position(|a| a.repo == repo) {
                     // Already tracked: `pls` installed a version, or asked to stop tracking.
@@ -1796,6 +2092,8 @@ async fn merge_inbox(handle: &AppHandle, state: &AppState) {
                         let a = &mut s.data.apps[i];
                         a.installed_version = it.installed_version;
                         a.installed_path = it.installed_path.or(a.installed_path.take());
+                        a.previous = it.previous;
+                        a.options.skip_version = it.skip_version;
                         a.last_error = None;
                     }
                     changed = true;
@@ -1817,6 +2115,7 @@ async fn merge_inbox(handle: &AppHandle, state: &AppState) {
                     last_error: None,
                     installed_path: it.installed_path,
                     added_at: store::now(),
+                    previous: None,
                 });
             }
             let _ = s.save();
@@ -2132,6 +2431,7 @@ pub fn run() {
             });
             let dir = app.path().app_data_dir()?;
             catalog::set_dir(dir.clone());
+            history::set_dir(dir.clone());
             let state = Arc::new(AppState { store: Mutex::new(Store::load(dir)), http: sources::client(), opened: Default::default() });
             app.manage(state.clone());
             spawn_background_checks(app.handle().clone(), state.clone());
@@ -2187,6 +2487,17 @@ pub fn run() {
             app_uninstall,
             app_edit,
             app_install,
+            app_versions,
+            app_go_back,
+            history_get,
+            setup_save,
+            setup_open,
+            setup_apply,
+            #[cfg(desktop)]
+            cleanup_scan,
+            #[cfg(desktop)]
+            cleanup_run,
+            history_clear,
             app_reveal,
             managers_detect,
             pm_list,

@@ -33,6 +33,20 @@ pub enum Change<'a> {
     UpgradeAll(Option<Vec<Package>>),
 }
 
+/// After an "update everything": which of the packages that were out of date updated, and
+/// which didn't. None when there's no way to tell.
+pub async fn after_all(m: &dyn Manager, s: &Scope, before: &[Package]) -> Option<(Vec<Package>, Vec<Package>)> {
+    let after = m.outdated(s).await.ok()?;
+    Some(split_updated(before, &after))
+}
+
+fn split_updated(before: &[Package], after: &[Package]) -> (Vec<Package>, Vec<Package>) {
+    before
+        .iter()
+        .cloned()
+        .partition(|b| !after.iter().any(|a| same_name(&a.id, &b.id) && a.kind == b.kind && same_version(a.version.as_deref(), b.version.as_deref())))
+}
+
 /// A warning when the change finished but didn't take, or None when it did (or there's no
 /// way to tell).
 pub async fn check(m: &dyn Manager, s: &Scope, change: Change<'_>) -> Option<String> {
@@ -80,12 +94,7 @@ pub async fn check(m: &dyn Manager, s: &Scope, change: Change<'_>) -> Option<Str
             })
         }
         Change::UpgradeAll(before) => {
-            let before = before?;
-            let after = m.outdated(s).await.ok()?;
-            let stuck: Vec<&Package> = after
-                .iter()
-                .filter(|a| before.iter().any(|b| same_name(&a.id, &b.id) && same_version(a.version.as_deref(), b.version.as_deref())))
-                .collect();
+            let (_, stuck) = after_all(m, s, &before?).await?;
             match stuck.len() {
                 0 => None,
                 1 => Some(format!("{} is still {}: it didn't update", stuck[0].name, stuck[0].version.as_deref().unwrap_or("out of date"))),
@@ -101,6 +110,14 @@ pub async fn check(m: &dyn Manager, s: &Scope, change: Change<'_>) -> Option<Str
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn update_all_says_what_changed() {
+        let p = |id: &str, v: &str| Package::new(id, Some(v.into()));
+        let (done, stuck) = split_updated(&[p("git", "1"), p("jq", "1"), p("bat", "1")], &[p("jq", "1"), p("bat", "2")]);
+        assert_eq!(done.iter().map(|x| x.id.as_str()).collect::<Vec<_>>(), ["git", "bat"]);
+        assert_eq!(stuck.iter().map(|x| x.id.as_str()).collect::<Vec<_>>(), ["jq"]);
+    }
 
     #[test]
     fn names_match_loosely() {

@@ -10,6 +10,7 @@ use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
 
 mod dev;
+pub(crate) use dev::pip_global;
 pub mod details;
 mod linux;
 mod mac;
@@ -31,6 +32,12 @@ pub struct Package {
     pub description: Option<String>,
     /// Manager-specific flavour: "cask" / "formula" for Homebrew, "dev" for a dev dependency.
     pub kind: Option<String>,
+    /// Out of date, but held by the user: shown apart and left out of "update everything".
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub held: bool,
+    /// What updating it fixes, when security checks are on.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub security: Option<crate::security::Security>,
 }
 
 impl Package {
@@ -86,9 +93,18 @@ pub trait Manager: Send + Sync {
     }
     async fn list(&self, scope: &Scope) -> Result<Vec<Package>>;
     async fn outdated(&self, scope: &Scope) -> Result<Vec<Package>>;
+    /// What the user asked for themselves, without the dependencies that came along: what to
+    /// install again on another computer.
+    async fn chosen(&self, scope: &Scope) -> Result<Vec<Package>> {
+        Ok(self.list(scope).await?.into_iter().filter(|p| p.kind.as_deref() != Some("dependency")).collect())
+    }
     async fn search(&self, scope: &Scope, query: &str) -> Result<Vec<Package>>;
     fn install(&self, scope: &Scope, pkg: &Package) -> Result<Cmd>;
     fn uninstall(&self, scope: &Scope, pkg: &Package) -> Result<Cmd>;
+    /// Install one exact version, to go back to it. Not every manager keeps old versions.
+    fn install_version(&self, _scope: &Scope, _pkg: &Package, _version: &str) -> Result<Cmd> {
+        anyhow::bail!("{} only installs the newest version", self.meta().name)
+    }
     /// Upgrade one package, or everything when `pkg` is None.
     fn upgrade(&self, scope: &Scope, pkg: Option<&Package>) -> Result<Cmd>;
     fn refresh(&self) -> Option<Cmd> {
@@ -120,6 +136,7 @@ pub fn all() -> &'static [&'static dyn Manager] {
         &system::WinUpdate,
         &system::MsStore,
         &system::Fwupd,
+        &system::UbuntuRelease,
         &mac::Brew,
         &mac::Mas,
         &windows::Winget,
@@ -127,6 +144,7 @@ pub fn all() -> &'static [&'static dyn Manager] {
         &windows::Scoop,
         &linux::Apt,
         &linux::Dnf,
+        &linux::Zypper,
         &linux::Pacman,
         &linux::Flatpak,
         &linux::Snap,
@@ -188,3 +206,8 @@ pub const LINUX: &[Os] = &[Os::Linux];
 pub const WIN: &[Os] = &[Os::Windows];
 pub const DESKTOP: &[Os] = &[Os::Macos, Os::Windows, Os::Linux];
 pub const MAC_LINUX: &[Os] = &[Os::Macos, Os::Linux];
+
+/// Never part of "update everything": a new release of the whole system is its own decision.
+pub fn on_its_own(id: &str) -> bool {
+    id == "ubuntu"
+}

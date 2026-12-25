@@ -7,7 +7,7 @@ description: See and run software updates on the user's computer with the pakyar
 
 Pakyard keeps everything on the user's computer up to date: apps installed from GitHub,
 GitLab and Codeberg releases, every package manager (Homebrew, Mac App Store, winget,
-Chocolatey, Scoop, APT, DNF, pacman, Flatpak, Snap, npm, pnpm, Yarn, pip, pipx, Poetry, uv,
+Chocolatey, Scoop, APT, DNF, Zypper, pacman, Flatpak, Snap, npm, pnpm, Yarn, pip, pipx, Poetry, uv,
 Cargo, RubyGems) and the system's own updates (macOS Software Update, Windows Update,
 Microsoft Store, Linux firmware).
 
@@ -28,7 +28,7 @@ Microsoft Store, Linux firmware).
 
 If the user has Pakyard's command line turned on, the same things work in a terminal with
 `pls`: `pls outdated --json`, `pls search <words> --json`, `pls install <name> --with <manager> -y`,
-`pls update <name>`, `pls info <owner/repo> --json`. Pass `-y` (it otherwise asks) and
+`pls update <name>`, `pls info <owner/repo> --json`. `pls history` and `pls cleanup -n` only read. Pass `-y` (it otherwise asks) and
 `--dry-run` to preview. `--brew`, `--npm`… pick a manager and `--cask` a Homebrew cask.
 `pls sources --json` lists taps, repositories and registries; `pls source add <name> [url]`
 adds one (ask first: it changes where packages come from). `pls run <name>` starts the user's own shortcuts; list them with
@@ -38,6 +38,10 @@ adds one (ask first: it changes where packages come from). `pls run <name>` star
 
 - **Read freely, change only when asked.** Don't install or update anything the user didn't
   ask for, and say what you're about to run first when it's more than one package.
+- **Held** apps and packages are ones the user wants left alone: the tools skip them. Don't
+  work around it; mention them if asked why something wasn't updated.
+- **`security`** on an outdated package lists the known vulnerabilities its update fixes (only
+  when the user turned that on). Put those first in a summary.
 - **System updates** (`softwareupdate`, `windowsupdate`) can be large, may ask the user for an
   administrator password, and some need a restart. Tell the user before running them, and
   never restart for them.

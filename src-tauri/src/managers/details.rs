@@ -198,6 +198,13 @@ pub async fn links(manager: &str, p: &Package) -> Links {
                 l.repository = l.homepage.as_deref().and_then(repo_of);
             }
         }
+        "zypper" => {
+            if let Ok(o) = capture(&Cmd::new("rpm", &["-qi", id])).await {
+                l.homepage = line_value(&o.stdout, &["URL"]);
+                l.description = line_value(&o.stdout, &["Summary"]);
+                l.repository = l.homepage.as_deref().and_then(repo_of);
+            }
+        }
         "pacman" => {
             if let Ok(o) = capture(&Cmd::new("pacman", &["-Qi", id])).await {
                 l.homepage = line_value(&o.stdout, &["URL"]);

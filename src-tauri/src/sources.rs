@@ -53,6 +53,9 @@ pub struct Asset {
     pub url: String,
     #[serde(default)]
     pub size: u64,
+    /// The file's SHA-256 (hex), when the host publishes one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sha256: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -314,6 +317,7 @@ fn fdroid_releases(repo: &Repo, p: &FdPackage, abis: &std::collections::HashMap<
             name: format!("{file}{}.apk", abis.get(&c).map(|a| format!("-{a}")).unwrap_or_default()),
             url: format!("{}/repo/{file}.apk", fdroid_base(&repo.host)),
             size: 0,
+            sha256: None,
         };
         // Newer than the build the store suggests: a beta.
         let beta = suggested > 0 && c > suggested;
@@ -380,6 +384,16 @@ struct GhAsset {
     name: String,
     browser_download_url: String,
     size: u64,
+    /// "sha256:…" (GitHub only).
+    #[serde(default)]
+    digest: Option<String>,
+}
+
+impl From<GhAsset> for Asset {
+    fn from(a: GhAsset) -> Asset {
+        let sha256 = a.digest.as_deref().and_then(|d| d.strip_prefix("sha256:")).map(str::to_ascii_lowercase);
+        Asset { name: a.name, url: a.browser_download_url, size: a.size, sha256 }
+    }
 }
 
 async fn github(http: &reqwest::Client, repo: &Repo, token: Option<&str>) -> Result<Vec<Release>> {
@@ -405,7 +419,7 @@ async fn github(http: &reqwest::Client, repo: &Repo, token: Option<&str>) -> Res
             assets: r
                 .assets
                 .into_iter()
-                .map(|a| Asset { name: a.name, url: a.browser_download_url, size: a.size })
+                .map(Asset::from)
                 .collect(),
         })
         .collect())
@@ -465,7 +479,7 @@ async fn gitlab(http: &reqwest::Client, repo: &Repo, token: Option<&str>) -> Res
                 .assets
                 .links
                 .into_iter()
-                .map(|l| Asset { name: l.name, url: l.direct_asset_url.unwrap_or(l.url), size: 0 })
+                .map(|l| Asset { name: l.name, url: l.direct_asset_url.unwrap_or(l.url), size: 0, sha256: None })
                 .collect(),
         })
         .collect())
@@ -492,7 +506,7 @@ async fn forgejo(http: &reqwest::Client, repo: &Repo, token: Option<&str>) -> Re
             assets: r
                 .assets
                 .into_iter()
-                .map(|a| Asset { name: a.name, url: a.browser_download_url, size: a.size })
+                .map(Asset::from)
                 .collect(),
         })
         .collect())

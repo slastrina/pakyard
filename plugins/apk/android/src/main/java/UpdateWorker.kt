@@ -66,7 +66,7 @@ class UpdateWorker(context: Context, params: WorkerParameters) : Worker(context,
                 } catch (e: SecurityException) {
                 }
             }
-            if (installed.isEmpty() || !isNewer(latest, installed)) continue
+            if (installed.isEmpty() || !isNewer(latest, installed) || latest == app.optString("skip", "")) continue
             waiting.add(id)
             val key = "$id@$latest"
             if (announced.add(key)) fresh.add(app.optString("name") + " " + latest)

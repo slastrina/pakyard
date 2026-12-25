@@ -16,6 +16,21 @@ pub struct AppOptions {
     /// Watch releases and notify, but never download or install: for apps installed some
     /// other way, CLI tools, or releases with nothing that installs here.
     pub track_only: bool,
+    /// Stay on the installed version: no updates offered until this is turned off.
+    pub hold: bool,
+    /// Don't offer this version; the one after it is offered as usual.
+    pub skip_version: Option<String>,
+    /// Install updates by itself after a background check (only where nothing has to be
+    /// clicked, and never while the app is open).
+    pub auto_update: bool,
+}
+
+/// The copy an update replaced, kept so it can be put back.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Previous {
+    pub version: String,
+    pub path: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -39,6 +54,32 @@ pub struct TrackedApp {
     pub installed_path: Option<String>,
     #[serde(default)]
     pub added_at: u64,
+    #[serde(default)]
+    pub previous: Option<Previous>,
+}
+
+impl TrackedApp {
+    /// Why the newest release isn't offered: "hold", "skip", or None when it is.
+    pub fn held(&self) -> Option<&'static str> {
+        if self.options.hold {
+            return Some("hold");
+        }
+        let latest = self.latest.as_ref()?;
+        (self.options.skip_version.as_deref() == Some(latest.version.as_str())).then_some("skip")
+    }
+}
+
+/// A package kept at its version: every update (`version` None), or just one.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Held {
+    pub manager: String,
+    pub id: String,
+    /// The project folder it's held in; None for system-wide packages.
+    #[serde(default)]
+    pub dir: Option<String>,
+    #[serde(default)]
+    pub version: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -103,6 +144,29 @@ pub struct Settings {
     pub rattleboard: crate::rattleboard::Board,
     /// A copy of a program picked over the first on PATH ("gem" → "/opt/homebrew/bin/gem").
     pub program_paths: std::collections::BTreeMap<String, String>,
+    /// Packages that stay where they are when everything else updates.
+    pub held: Vec<Held>,
+    /// Ask osv.dev which updates fix a known vulnerability.
+    pub security_check: bool,
+    /// The window's language ("system", or a code like "de").
+    pub language: String,
+    /// Keep the copy an update replaces, so it can be put back.
+    pub keep_previous: bool,
+}
+
+impl Settings {
+    pub fn is_held(&self, manager: &str, dir: Option<&std::path::Path>, p: &crate::managers::Package) -> bool {
+        self.held.iter().any(|h| {
+            h.manager == manager
+                && h.id == p.id
+                && h.dir.as_deref().map(std::path::Path::new) == dir
+                && (h.version.is_none() || h.version == p.latest)
+        })
+    }
+    /// Splits what's out of date into what to offer and what's held.
+    pub fn split_held(&self, manager: &str, dir: Option<&std::path::Path>, list: Vec<crate::managers::Package>) -> (Vec<crate::managers::Package>, Vec<crate::managers::Package>) {
+        list.into_iter().partition(|p| !p.held && !self.is_held(manager, dir, p))
+    }
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
@@ -158,6 +222,10 @@ impl Default for Settings {
             notify_to: "desktop".into(),
             rattleboard: Default::default(),
             program_paths: Default::default(),
+            held: vec![],
+            keep_previous: true,
+            security_check: false,
+            language: "system".into(),
         }
     }
 }
@@ -208,10 +276,11 @@ impl Store {
             }
             let watch = serde_json::json!({
                 "tokens": tokens,
-                "apps": self.data.apps.iter().map(|a| serde_json::json!({
+                "apps": self.data.apps.iter().filter(|a| !a.options.hold).map(|a| serde_json::json!({
                     "id": a.id, "name": a.name, "repo": a.repo,
                     "installed": a.installed_version.clone().unwrap_or_default(),
                     "prereleases": a.options.prereleases,
+                    "skip": a.options.skip_version.clone().unwrap_or_default(),
                     "androidPackage": a.options.android_package.clone().unwrap_or_default(),
                 })).collect::<Vec<_>>(),
             });
@@ -240,4 +309,30 @@ pub fn new_id() -> String {
         .map(|d| d.as_nanos())
         .unwrap_or(0);
     format!("{:x}{:x}", nanos, N.fetch_add(1, Ordering::Relaxed))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::managers::Package;
+
+    #[test]
+    fn holds_and_skips() {
+        let p = |id: &str, latest: &str| Package { latest: Some(latest.into()), ..Package::new(id, Some("1".into())) };
+        let h = |id: &str, dir: Option<&str>, v: Option<&str>| Held { manager: "npm".into(), id: id.into(), dir: dir.map(Into::into), version: v.map(Into::into) };
+        let s = Settings { held: vec![h("a", None, None), h("b", None, Some("2")), h("c", Some("/x"), None)], ..Default::default() };
+        assert!(s.is_held("npm", None, &p("a", "9")));
+        assert!(!s.is_held("pnpm", None, &p("a", "9")));
+        assert!(s.is_held("npm", None, &p("b", "2")) && !s.is_held("npm", None, &p("b", "3")), "only the skipped version");
+        assert!(!s.is_held("npm", None, &p("c", "2")) && s.is_held("npm", Some(std::path::Path::new("/x")), &p("c", "2")));
+        let (go, held) = s.split_held("npm", None, vec![p("a", "2"), p("z", "2")]);
+        assert_eq!((go.len(), held.len()), (1, 1));
+    }
+
+    #[test]
+    fn older_saves_still_load() {
+        let d: Data = serde_json::from_str(r#"{"apps":[{"id":"1","repo":{"kind":"github","host":"github.com","path":"a/b"},"name":"b","options":{"prereleases":false,"trackOnly":false}}],"settings":{"theme":"dark"}}"#).unwrap();
+        assert_eq!(d.apps[0].held(), None);
+        assert!(d.settings.keep_previous && d.settings.held.is_empty());
+    }
 }

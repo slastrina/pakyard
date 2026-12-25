@@ -36,7 +36,7 @@ use), so a merged pull request reaches everyone without a new release.
 | `formula` | Homebrew formula | macOS, Linux |
 | `mas` | Mac App Store id (`497799835`) | macOS |
 | `winget`, `msstore`, `scoop`, `choco` | Package id | Windows |
-| `flatpak` (Flathub), `snap`, `apt`, `dnf`, `pacman` | Package id | Linux |
+| `flatpak` (Flathub), `snap`, `apt`, `dnf`, `zypper`, `pacman` | Package id | Linux |
 | `npm`, `pnpm`, `yarn`, `pip`, `pipx`, `uv`, `cargo`, `gem` | Package name | all desktops |
 | `release` | GitHub `owner/repo`: Pakyard picks the right file and keeps it updated | desktops; Android if `platforms` says so |
 | `play` | Google Play package (opens the store) | Android |

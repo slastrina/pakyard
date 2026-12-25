@@ -24,7 +24,7 @@ fn src(name: impl Into<String>, url: Option<String>) -> Source {
 pub fn word(id: &str) -> Option<&'static str> {
     Some(match id {
         "brew" => "taps",
-        "apt" | "dnf" | "pacman" => "repositories",
+        "apt" | "dnf" | "pacman" | "zypper" => "repositories",
         "flatpak" => "remotes",
         "scoop" => "buckets",
         "winget" | "choco" | "gem" => "sources",
@@ -49,6 +49,7 @@ pub fn example(id: &str) -> &'static str {
         "brew" => "pls source add user/repo",
         "apt" => "pls source add ppa:user/name",
         "dnf" => "pls source add copr:user/project (or a .repo link)",
+        "zypper" => "pls source add <name> <url> --zypper",
         "flatpak" => "pls source add flathub",
         "scoop" => "pls source add extras",
         "winget" => "pls source add <name> <url> --winget",
@@ -85,6 +86,14 @@ pub async fn list(id: &str, s: &Scope) -> Result<Vec<Source>> {
         "dnf" => {
             let out = capture(&Cmd::new("dnf", &["repolist", "--enabled"])).await?.stdout_or_err()?;
             Ok(parse_repolist(&out))
+        }
+        "zypper" => {
+            let out = capture(&Cmd::new("zypper", &["--quiet", "repos", "--uri"])).await?.stdout_or_err()?;
+            Ok(super::linux::zypper_table(&out)
+                .iter()
+                .filter(|r| super::table::cell(r, "Enabled").is_none_or(|e| !e.starts_with('N')))
+                .filter_map(|r| Some(src(super::table::cell(r, "Alias")?, super::table::cell(r, "URI").map(Into::into))))
+                .collect())
         }
         "pacman" => Ok(parse_pacman_conf(&std::fs::read_to_string("/etc/pacman.conf").unwrap_or_default())),
         "flatpak" => {
@@ -187,6 +196,10 @@ pub async fn add(id: &str, s: &Scope, name: &str, url: Option<&str>) -> Result<C
             }
             Ok(Cmd::new("dnf", &["copr", "enable", "-y", copr]).elevated())
         }
+        "zypper" => match url {
+            Some(u) => Ok(Cmd::new("zypper", &["--non-interactive", "addrepo", "--refresh", u, name]).elevated()),
+            None => bail!("Zypper needs a name and a link: pls source add <name> <url> --zypper"),
+        },
         "flatpak" => {
             let (name, url) = match url {
                 Some(u) => (name.to_string(), u.to_string()),
@@ -282,6 +295,7 @@ pub async fn remove(id: &str, s: &Scope, name: &str) -> Result<Cmd> {
             }
             .elevated())
         }
+        "zypper" => Ok(Cmd::new("zypper", &["--non-interactive", "removerepo", name]).elevated()),
         "flatpak" => Ok(Cmd::new("flatpak", &["remote-delete", name])),
         "scoop" => Ok(Cmd::new("scoop", &["bucket", "rm", name])),
         "winget" => Ok(Cmd::new("winget", &["source", "remove", "--name", name]).elevated()),

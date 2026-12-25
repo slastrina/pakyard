@@ -208,6 +208,7 @@ fn kind_info(kind: &str, _id: &str) -> Option<(&'static [&'static str], String, 
         "snap" => (&["linux"], mgr("Snap"), "install"),
         "apt" => (&["linux"], mgr("APT"), "install"),
         "dnf" => (&["linux"], mgr("dnf"), "install"),
+        "zypper" => (&["linux"], mgr("Zypper"), "install"),
         "pacman" => (&["linux"], mgr("pacman"), "install"),
         "npm" | "pnpm" | "yarn" => (DESKTOP, mgr(kind), "install"),
         "pip" | "pipx" | "uv" => (DESKTOP, mgr(kind), "install"),
@@ -248,7 +249,7 @@ fn rank(kind: &str, id: &str, os: Os) -> u8 {
     let order: &[&str] = match os {
         Os::Macos => &["brew", "mas", "release", "repo", "brewtap", "formula", "npm", "pnpm", "pip", "pipx", "uv", "cargo", "gem", "chrome", "web", "appstore"],
         Os::Windows => &["winget", "msstore", "scoop", "choco", "release", "repo", "npm", "pnpm", "pip", "pipx", "uv", "cargo", "gem", "chrome", "web"],
-        Os::Linux => &["flatpak", "release", "repo", "snap", "apt", "dnf", "pacman", "formula", "npm", "pnpm", "pip", "pipx", "uv", "cargo", "gem", "chrome", "web"],
+        Os::Linux => &["flatpak", "release", "repo", "snap", "apt", "dnf", "zypper", "pacman", "formula", "npm", "pnpm", "pip", "pipx", "uv", "cargo", "gem", "chrome", "web"],
         Os::Android => &["release", "repo", "play", "web"],
     };
     // A cask from someone's tap comes after their own release: it needs the tap trusted.

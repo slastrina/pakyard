@@ -182,7 +182,7 @@ mod tests {
     fn best(os: Os, arch: Arch, names: &[&str]) -> Option<String> {
         let assets: Vec<Asset> = names
             .iter()
-            .map(|n| Asset { name: n.to_string(), url: String::new(), size: 0 })
+            .map(|n| Asset { name: n.to_string(), url: String::new(), size: 0, sha256: None })
             .collect();
         rank(Platform { os, arch }, &assets, None).first().map(|(a, _)| a.name.clone())
     }

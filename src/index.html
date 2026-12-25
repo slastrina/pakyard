@@ -9,12 +9,12 @@
 </head>
 <body>
   <div class="shell" id="shell">
-    <aside class="sources" id="sources" aria-label="Sources">
+    <aside class="sources" id="sources">
       <div class="brand" data-tauri-drag-region>
         <img src="mark.svg" alt="" width="26" height="26">
-        <span>pak<b>yard</b></span>
+        <span translate="no">pak<b>yard</b></span>
       </div>
-      <nav id="nav"></nav>
+      <nav id="nav" aria-label="Sources"></nav>
       <div class="iokig-card" id="iokig-card">
         <div class="iokig-top"><span>Free from</span> <b data-href="https://iokig.com">iokig</b></div>
         <div class="iokig-links">
@@ -32,27 +32,27 @@
     <div class="scrim" id="scrim"></div>
     <main class="main">
       <header class="top" data-tauri-drag-region>
-        <button class="icon-btn menu-btn" id="menu-btn" aria-label="Sources">
-          <svg viewBox="0 0 20 20"><path d="M3 5h14M3 10h14M3 15h14" stroke="currentColor" stroke-width="1.6" stroke-linecap="round"/></svg>
+        <button class="icon-btn menu-btn" id="menu-btn" aria-label="Menu" aria-expanded="false" aria-controls="sources">
+          <svg aria-hidden="true" viewBox="0 0 20 20"><path d="M3 5h14M3 10h14M3 15h14" stroke="currentColor" stroke-width="1.6" stroke-linecap="round"/></svg>
         </button>
         <div class="title-block" data-tauri-drag-region>
           <h1 id="title">Updates</h1>
-          <p id="subtitle"></p>
+          <p id="subtitle" role="status"></p>
         </div>
         <div class="top-actions" id="top-actions"></div>
       </header>
       <section class="content" id="content" tabindex="-1"></section>
       <footer class="activity" id="activity" hidden>
-        <button class="activity-bar" id="activity-bar">
+        <button class="activity-bar" id="activity-bar" aria-expanded="false" aria-controls="activity-body">
           <span class="dot" id="activity-dot"></span>
           <span id="activity-summary">Activity</span>
-          <svg class="chev" viewBox="0 0 20 20"><path d="m6 12 4-4 4 4" stroke="currentColor" stroke-width="1.6" fill="none" stroke-linecap="round"/></svg>
+          <svg class="chev" aria-hidden="true" viewBox="0 0 20 20"><path d="m6 12 4-4 4 4" stroke="currentColor" stroke-width="1.6" fill="none" stroke-linecap="round"/></svg>
         </button>
         <div class="activity-body" id="activity-body"></div>
       </footer>
     </main>
   </div>
   <div class="toast-stack" id="toasts" aria-live="polite"></div>
-  <dialog id="modal"></dialog>
+  <dialog id="modal" aria-labelledby="modal-title"></dialog>
 </body>
 </html>

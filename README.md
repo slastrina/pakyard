@@ -17,7 +17,7 @@ use**, system-wide or inside a project folder.
 | **Releases** (every platform) | Any GitHub, GitLab (including self-hosted) or Forgejo/Gitea repository (Codeberg and others): `.dmg`, `.pkg`, `.app.zip`, `.msi`, `.exe`, `.msix`, `.AppImage`, `.deb`, `.rpm`, `.flatpak`, `.apk` |
 | **macOS** | Homebrew formulae and casks, Mac App Store (via `mas`) |
 | **Windows** | winget, Chocolatey, Scoop |
-| **Linux** | APT, DNF, pacman, Flatpak, Snap, Homebrew on Linux |
+| **Linux** | APT, DNF, Zypper, pacman, Flatpak, Snap, Homebrew on Linux |
 | **Languages, globally** | npm, pnpm, pip, pipx, uv tools, Cargo, RubyGems |
 | **Languages, per project** | npm, pnpm, Yarn, pip (virtualenvs), Poetry, uv |
 
@@ -83,6 +83,11 @@ installs it the native way, and Pakyard tracks it from then on.
 | `pls list` | Tracked apps and their versions (`--with npm` for a manager's packages) |
 | `pls info <repo>` | The newest release, its notes, and which file fits this computer |
 | `pls track <repo>` / `pls untrack <app>` | Follow an app's releases without installing / stop |
+| `pls hold <name>` / `pls unhold <name>` | Leave an app or package at its version / let it update again |
+| `pls back <app>` | Put back the version an app's last update replaced |
+| `pls history` | What was installed, updated and removed, and what failed |
+| `pls cleanup` | What old versions and caches take up, and clear it (asks first; `-n` only looks) |
+| `pls setup save <file>` / `pls setup <file>` | Save this computer's apps and packages / install what's missing from that file |
 | `pls run <name> [args…]` | Run a shortcut, an app Pakyard installed, or any app by name |
 | `pls bind <name> <app \| script \| command>` | Make a shortcut (`--here` runs it in the current folder) |
 | `pls unbind <name>` / `pls shortcuts` | Delete a shortcut / list them |
@@ -167,6 +172,33 @@ Pakyard tells you and lets you pick a different name, like `please`.
   quietly, puts AppImages in `~/Applications` with a menu entry, installs `.deb`/`.rpm`
   through your package manager (with a pkexec prompt), and hands APKs to Android's
   installer.
+- **Safe updates**: a download is checked against the SHA-256 its release publishes, when there
+  is one. On a Mac the new copy is put together beside the old one and only swapped in once
+  it's complete, so a failed update leaves the app you had, and an update signed by a
+  different developer than the installed copy is stopped with an explanation.
+- **Hold or skip**: right-click an app or package to keep it at its version, or pass over just
+  one. Update all, `pls update` and agents leave held ones alone.
+- **Go back**: Pakyard keeps the copy an update replaced, so an app from releases can go back
+  in one click, or pick any older release from its details. npm, pnpm, Yarn, pip, pipx, Poetry,
+  uv, Cargo, winget and Chocolatey packages go back from the History page.
+- **History**: every install, update and removal, from the window, `pls` or an agent, with the
+  error when one failed. It stays on your device.
+- **Automatic updates**, one app at a time and off unless you switch it on in the app's
+  details. An app that's open is left until later.
+- **Security fixes marked**: Settings → Mark security fixes shows which npm, pip, Cargo and gem
+  updates fix a known vulnerability, and holds back a version reported as malicious. It asks
+  [osv.dev](https://osv.dev), sending only the names and versions of out-of-date packages, so
+  it's off until you turn it on.
+- **Set up another computer**: Settings → Another computer saves one file with your apps, each
+  manager's packages and sources, shortcuts and settings (no tokens). Open it on the other
+  computer to see what's missing and install the parts you pick.
+- **Clean up**: what old Homebrew versions, download caches and unused dependencies take up,
+  with a button for each. It shows the command first and always asks.
+- **Languages**: German, Spanish, French, Brazilian Portuguese, Japanese and Simplified Chinese
+  for the main parts of the window; longer explanations are still in English.
+  [Help translate it](src/i18n/README.md).
+- **Keyboard and screen readers**: every control has a name, rows open with Enter, and the
+  focus stays put when a page refreshes.
 - **Projects**: add a folder and Pakyard spots `package.json`, `pnpm-lock.yaml`,
   `yarn.lock`, `pyproject.toml` (Poetry or uv), `requirements.txt` or a `.venv`, then lists
   installed packages, outdated ones, and lets you add, remove and upgrade in place.
@@ -235,7 +267,8 @@ Pakyard tells you and lets you pick a different name, like `please`.
   [Rattleboard](https://iokig.com/rattleboard) split-flap board (this computer's, or one on your
   network by its pair link), or both. If the board can't be reached, the desktop gets it.
 - **System updates** next to everything else: macOS Software Update, Windows Update,
-  Microsoft Store apps and Linux firmware (fwupd).
+  Microsoft Store apps, Linux firmware (fwupd) and new Ubuntu releases (never part of Update
+  all: that one you start yourself).
 - **Menu bar / system tray** icon with the update count, **start at login**, background
   checks on your schedule with **notifications** (on Android too, while Pakyard is closed).
 - **Foldables and dual screens**: the sources pane sits either side of a fold's hinge, and
@@ -282,7 +315,7 @@ Pakyard tells you and lets you pick a different name, like `please`.
    60 requests an hour and reaches private repositories.
 
 Admin rights are asked for only when a tool needs them: pkexec on Linux for apt, dnf,
-pacman and snap, and a UAC prompt on Windows for Chocolatey.
+zypper, pacman and snap, and a UAC prompt on Windows for Chocolatey.
 
 ## Build from source
 
@@ -301,6 +334,11 @@ APKs to the system installer. See [SPEC.md](SPEC.md) for how it works.
 ---
 
 Store editions for the Mac App Store and Google Play: see [STORES.md](STORES.md).
+
+## Licence
+
+[Apache 2.0](LICENSE). The Pakyard and iokig names and logos aren't covered by it: see
+[NOTICE](NOTICE).
 
 Pakyard is free, from [iokig](https://iokig.com). If it saves you time,
 [a coffee on Ko-fi](https://ko-fi.com/slastrina) keeps it going.
