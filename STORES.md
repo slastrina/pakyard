@@ -51,6 +51,10 @@ Download button opens the release file in the user's browser."
 
 ## Google Play
 
+**Not planned (decided 25 December 2026).** Clause 4.5 of Google's developer agreement bars
+products that help distribute Android apps outside Play, so even the store edition would be a
+risk to the account. The APK stays on GitHub releases. The notes below are kept for reference.
+
 One-time setup:
 
 1. **Play Console:** new app, package `com.iokig.pakyard`, free, category Tools.
