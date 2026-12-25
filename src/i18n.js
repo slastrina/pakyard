@@ -76,12 +76,22 @@ function swap(node, slot, now, put) {
   if (out !== now) put(out);
 }
 
+/// A bold word or link inside a sentence that stays English stays English with it.
+function midSentence(el) {
+  if (!/^(B|A|I|EM|STRONG)$/.test(el.tagName)) return false;
+  return [...el.parentElement.childNodes].some((n) => {
+    if (n.nodeType !== 3 || !/[A-Za-z]{2}/.test(n.data)) return false;
+    const was = source.get(n)?.text;
+    return !(was && was.out === n.data && was.out !== was.en) && tr(n.data) === n.data;
+  });
+}
+
 export function translate(root) {
   if (!exact && !translate.used) return;
   translate.used = true;
   if (root.nodeType === 3) {
     const p = root.parentElement;
-    if (p && !p.closest(SKIP) && !p.matches(NAMES)) swap(root, "text", root.data, (v) => (root.data = v));
+    if (p && !p.closest(SKIP) && !p.matches(NAMES) && !midSentence(p)) swap(root, "text", root.data, (v) => (root.data = v));
     return;
   }
   if (root.nodeType !== 1) return;
