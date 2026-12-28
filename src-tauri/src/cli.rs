@@ -12,6 +12,7 @@
 //! list changes go through the inbox the window merges, so the two never overwrite each
 //! other's saves; shortcuts live in their own file.
 
+use crate::store::AppOptions;
 use crate::agents::mcp::{self, InboxApp};
 use crate::exec::{self, Out};
 use crate::history;
@@ -635,9 +636,15 @@ fn tracked<'a>(data: &'a Data, repo: &sources::Repo) -> Option<&'a TrackedApp> {
     data.apps.iter().find(|a| &a.repo == repo)
 }
 
-async fn newest(repo: &sources::Repo, data: &Data, pre: bool) -> Result<sources::Release, String> {
+/// The release to offer here, and a newer one that has nothing for this computer.
+async fn newest(repo: &sources::Repo, data: &Data, o: &AppOptions) -> Result<(sources::Release, Option<String>), String> {
     let rel = sources::releases(&sources::client(), repo, &mcp::tokens(data)).await.map_err(|e| e.to_string())?;
-    crate::newest_release(&rel, pre).ok_or_else(|| format!("{} has no releases yet", repo.path))
+    let (latest, ahead) = crate::offered(crate::platform::current(), &rel, o);
+    Ok((latest.ok_or_else(|| format!("{} has no releases yet", repo.path))?, ahead))
+}
+
+fn ahead_note(ahead: &str, version: &str) -> String {
+    format!("{ahead} has no download for this computer yet, so this is {version}")
 }
 
 /// Downloads and installs the newest release of `repo`, then tells the window about it.
@@ -649,7 +656,8 @@ async fn install_release(o: &Opts, data: &Data, input: &str) -> i32 {
     let known = tracked(data, &repo);
     let pre = o.pre || known.is_some_and(|a| a.options.prereleases);
     say(format!("{} {} {}", accent("›"), bold(&repo.path), dim(&format!("· {}", repo.host))));
-    let release = match newest(&repo, data, pre).await {
+    let options = AppOptions { prereleases: pre, track_only: o.track_only || known.is_some_and(|a| a.options.track_only), ..known.map(|a| a.options.clone()).unwrap_or_default() };
+    let (release, ahead) = match newest(&repo, data, &options).await {
         Ok(r) => r,
         Err(e) => return fail(e),
     };
@@ -666,6 +674,9 @@ async fn install_release(o: &Opts, data: &Data, input: &str) -> i32 {
         }
         return 1;
     };
+    if let Some(v) = &ahead {
+        say(format!("{} {}", yellow("!"), ahead_note(v, &release.version)));
+    }
     if let Some(v) = known.and_then(|a| a.installed_version.as_deref()) {
         if !crate::version::is_newer(&release.version, v) && !o.yes {
             say(format!("{} {name} {v} is already the newest.", green("✓")));
@@ -941,8 +952,9 @@ async fn gather(o: &Opts, data: &Data) -> Result<Pending, String> {
         checks
             .into_iter()
             .filter_map(|(a, r)| {
-                let rel = crate::newest_release(&r.ok()?, a.options.prereleases)?;
-                let a = &TrackedApp { latest: Some(rel.clone()), ..a.clone() };
+                let (rel, ahead) = crate::offered(crate::platform::current(), &r.ok()?, &a.options);
+                let rel = rel?;
+                let a = &TrackedApp { latest: Some(rel.clone()), ahead, ..a.clone() };
                 let newer = match &a.installed_version {
                     Some(v) => crate::version::is_newer(&rel.version, v),
                     None => false,
@@ -1016,7 +1028,11 @@ fn show_pending(p: &Pending) {
                         a.name.clone(),
                         dim(a.installed_version.as_deref().unwrap_or("")),
                         format!("→ {}", green(&r.version)),
-                        if a.options.track_only { dim("track only") } else { String::new() },
+                        match &a.ahead {
+                            _ if a.options.track_only => dim("track only"),
+                            Some(v) => dim(&format!("{v} has no download for this computer yet")),
+                            None => String::new(),
+                        },
                     ]
                 })
                 .collect::<Vec<_>>(),
@@ -1273,7 +1289,7 @@ async fn list(o: &Opts) -> i32 {
     if o.json {
         println!(
             "{}",
-            serde_json::to_string_pretty(&data.apps.iter().map(|a| json!({ "name": a.name, "repo": a.repo.web_url(), "installed": a.installed_version, "latest": a.latest.as_ref().map(|l| &l.version), "trackOnly": a.options.track_only, "path": a.installed_path })).collect::<Vec<_>>()).unwrap_or_default()
+            serde_json::to_string_pretty(&data.apps.iter().map(|a| json!({ "name": a.name, "repo": a.repo.web_url(), "installed": a.installed_version, "latest": a.latest.as_ref().map(|l| &l.version), "newerWithoutDownload": a.ahead, "trackOnly": a.options.track_only, "path": a.installed_path })).collect::<Vec<_>>()).unwrap_or_default()
         );
         return 0;
     }
@@ -1317,7 +1333,8 @@ async fn info(o: &Opts) -> i32 {
         }
     };
     let known = tracked(&data, &repo);
-    let rel = match newest(&repo, &data, o.pre || known.is_some_and(|a| a.options.prereleases)).await {
+    let options = AppOptions { prereleases: o.pre || known.is_some_and(|a| a.options.prereleases), ..known.map(|a| a.options.clone()).unwrap_or_default() };
+    let (rel, ahead) = match newest(&repo, &data, &options).await {
         Ok(r) => r,
         Err(e) => return fail(e),
     };
@@ -1326,7 +1343,7 @@ async fn info(o: &Opts) -> i32 {
         println!(
             "{}",
             serde_json::to_string_pretty(&json!({
-                "repo": repo.web_url(), "latest": rel.version, "title": rel.title, "published": rel.published_at, "url": rel.html_url,
+                "repo": repo.web_url(), "latest": rel.version, "newerWithoutDownload": ahead, "title": rel.title, "published": rel.published_at, "url": rel.html_url,
                 "forThisComputer": ranked.first().map(|(a, _)| &a.name), "assets": rel.assets.iter().map(|a| &a.name).collect::<Vec<_>>(),
                 "tracked": known.is_some(), "installed": known.and_then(|a| a.installed_version.clone()),
             }))
@@ -1336,6 +1353,9 @@ async fn info(o: &Opts) -> i32 {
     }
     println!("{}  {}", bold(known.map(|a| a.name.as_str()).unwrap_or(repo.name())), dim(&repo.web_url()));
     println!("  newest     {} {}", green(&rel.version), dim(&format!("· {}", rel.published_at.as_deref().unwrap_or("").get(..10).unwrap_or(""))));
+    if let Some(v) = &ahead {
+        println!("  {}", yellow(&ahead_note(v, &rel.version)));
+    }
     if let Some(a) = known {
         println!("  installed  {}", a.installed_version.as_deref().unwrap_or("–"));
     } else {
@@ -1366,7 +1386,7 @@ async fn track(o: &Opts) -> i32 {
         say(format!("{} Pakyard already tracks {}.", green("✓"), a.name));
         return 0;
     }
-    let rel = match newest(&repo, &data, o.pre).await {
+    let (rel, _) = match newest(&repo, &data, &AppOptions { prereleases: o.pre, track_only: true, ..Default::default() }).await {
         Ok(r) => r,
         Err(e) => return fail(e),
     };
@@ -2165,7 +2185,7 @@ async fn install_self() -> i32 {
         Err(e) => return fail(e.to_string()),
     };
     let data = mcp::load();
-    let release = match newest(&repo, &data, false).await {
+    let (release, _) = match newest(&repo, &data, &AppOptions::default()).await {
         Ok(r) => r,
         Err(e) => return fail(e),
     };

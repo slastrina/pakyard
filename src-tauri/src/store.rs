@@ -43,6 +43,10 @@ pub struct TrackedApp {
     pub installed_version: Option<String>,
     #[serde(default)]
     pub latest: Option<Release>,
+    /// A newer release with no download for this device (yet): `latest` is then the newest
+    /// one that has it.
+    #[serde(default)]
+    pub ahead: Option<String>,
     #[serde(default)]
     pub options: AppOptions,
     #[serde(default)]
@@ -120,6 +124,8 @@ pub struct Settings {
     pub update_last_check: u64,
     pub update_latest: String,
     pub update_url: String,
+    /// A newer Pakyard that has no build for this system (phones only).
+    pub update_ahead: String,
     /// Start Pakyard when you log in (in the menu bar / tray, without a window).
     pub launch_at_login: bool,
     /// Show the menu bar / tray icon, and keep running there when the window closes.
@@ -210,6 +216,7 @@ impl Default for Settings {
             update_last_check: 0,
             update_latest: String::new(),
             update_url: String::new(),
+            update_ahead: String::new(),
             launch_at_login: false,
             tray: true,
             catalogs_official: true,

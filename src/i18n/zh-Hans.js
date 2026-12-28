@@ -262,4 +262,5 @@ export default {
   "Keep checking while Pakyard is closed": "Pakyard 关闭时继续检查",
   "Installing apps": "安装应用",
   "Allow installing apps": "允许安装应用",
+  "{} isn't out for this device yet": "{} 尚未推出适用于此设备的版本",
 };

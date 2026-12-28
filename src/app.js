@@ -1642,6 +1642,9 @@ function avatar(app) {
   return `<div class="avatar">${letter}</div>`;
 }
 
+/// A newer release that has nothing for this device, unless that one is installed anyway.
+const aheadOf = (a) => (a.ahead && a.installedVersion !== a.ahead && !newer(a.installedVersion, a.ahead) ? a.ahead : null);
+
 function appRow(a) {
   const prog = state.progress.get(a.id);
   const latest = a.latest?.version;
@@ -1652,6 +1655,7 @@ function appRow(a) {
   else if (a.held) status += ` · <span class="tag" title="Not updated until you say so">${a.held === "skip" ? `skipping ${esc(a.latest.version)}` : "held"}</span>`;
   else if (a.options.autoUpdate) status += ` · <span class="tag" title="Installs its updates by itself">auto</span>`;
   else if (!a.candidates.length) status += ` · <span class="error-text">no download for this device</span>`;
+  const ahead = !a.lastError && a.latest && aheadOf(a) ? `<div class="meta ahead" title="This is the newest version with a download for this device">${esc(aheadOf(a))} isn't out for this device yet</div>` : "";
   let action;
   if (prog) {
     const pct = prog.total ? Math.round((prog.received / prog.total) * 100) : 0;
@@ -1661,7 +1665,7 @@ function appRow(a) {
     action = a.latest && (!a.installedVersion || a.updateAvailable)
       ? `<button class="btn small" data-app-mark="${esc(a.id)}" title="Record ${esc(a.latest.version)} as the version you have">Mark as updated</button>`
       : "";
-  } else if (a.candidates.length) {
+  } else if (a.candidates.length && !newer(a.installedVersion, latest)) {
     const store = state.snap.edition === "store";
     const label = store ? "Download" : !a.installedVersion ? "Install" : a.updateAvailable ? "Update" : "Reinstall";
     action = `<button class="btn small ${label === "Reinstall" ? "ghost" : "primary"}" data-app-install="${esc(a.id)}">${label}</button>`;
@@ -1669,7 +1673,7 @@ function appRow(a) {
   const box = selBox(`app:${a.id}`, { type: "app", a });
   return `<div class="row app-row${box ? " picking" : ""}" data-app="${esc(a.id)}">${box}
     ${avatar(a)}
-    <div style="min-width:0"><div class="name">${esc(a.name)}${a.latest?.prerelease ? '<span class="tag">pre-release</span>' : ""}</div><div class="meta">${status}</div></div>
+    <div style="min-width:0"><div class="name">${esc(a.name)}${a.latest?.prerelease ? '<span class="tag">pre-release</span>' : ""}</div><div class="meta">${status}</div>${ahead}</div>
     ${verCell(a.installedVersion, latest, !!a.installedVersion && a.updateAvailable)}
     <div class="actions">${action}<button class="icon-btn" data-app-more="${esc(a.id)}" aria-label="Details for ${esc(a.name)}">
       <svg viewBox="0 0 20 20"><circle cx="5" cy="10" r="1.4" fill="currentColor"/><circle cx="10" cy="10" r="1.4" fill="currentColor"/><circle cx="15" cy="10" r="1.4" fill="currentColor"/></svg></button></div>
@@ -1722,7 +1726,7 @@ async function installAppOnce(a, id, asset, version) {
   try {
     const updated = await invoke("app_install", { id, asset, version });
     replaceApp(updated);
-    toast(`${a.name} ${updated.installedVersion || ""} is ready`);
+    toast(`${a.name} ${updated.installedVersion || ""} is ready${!version && aheadOf(updated) ? `. ${aheadOf(updated)} isn't out for this device yet` : ""}`);
   } catch (e) {
     toast(`${a.name}: ${e}`, true);
   }
@@ -1766,7 +1770,7 @@ function renderApps() {
     html += `<div class="preview">
       <h3>${esc(p.repo.path)}</h3>
       <div class="meta">${esc(hostLabel(p.repo))} · ${p.releaseCount} release${p.releaseCount === 1 ? "" : "s"}${
-        p.latest ? ` · newest <b>${esc(p.latest.version)}</b>${p.latest.publishedAt ? ` on ${esc(p.latest.publishedAt.slice(0, 10))}` : ""}` : ""
+        p.latest ? ` · ${p.ahead ? "newest for this device" : "newest"} <b>${esc(p.latest.version)}</b>${p.latest.publishedAt ? ` on ${esc(p.latest.publishedAt.slice(0, 10))}` : ""}` : ""
       }</div>
       ${
         p.alreadyTracked
@@ -1776,8 +1780,8 @@ function renderApps() {
             : best
               ? `<p class="meta">Pakyard would install <code>${esc(best.name)}</code>${best.size ? ` (${size(best.size)})` : ""}${
                   p.candidates.length > 1 ? `, one of ${p.candidates.length} that fit this device` : ""
-                }.</p>`
-              : `<p class="error-text">The newest release has no download for this device. Set a file filter below if the name is unusual.</p>`
+                }.${p.ahead ? ` <span>${esc(p.ahead)} isn't out for this device yet.</span>` : ""}</p>`
+              : `<p class="error-text">No recent release has a download for this device. Set a file filter below if the name is unusual.</p>`
       }
       <div class="grid">
         <label class="stack">Name<input class="field" id="pv-name" value="${esc(p.name)}"></label>
@@ -1874,6 +1878,7 @@ async function appDetails(id) {
   const r = a.latest;
   const cands = a.candidates;
   const body = `
+    ${aheadOf(a) ? `<div class="notice" style="margin-bottom:14px">${esc(aheadOf(a))} isn't out for this device yet, so Pakyard offers ${esc(r.version)}.</div>` : ""}
     <div class="form-grid">
       <label>Name<input class="field" id="d-name" value="${esc(a.name)}"></label>
       <label>Installed version (blank if not installed)<input class="field" id="d-installed" value="${esc(a.installedVersion || "")}"></label>
@@ -2367,7 +2372,7 @@ async function saveSettings() {
   try {
     const saved = await invoke("settings_save", { settings: state.snap.settings });
     const s = state.snap.settings;
-    for (const k of ["updateLastCheck", "updateLatest", "updateUrl"]) s[k] = saved[k];
+    for (const k of ["updateLastCheck", "updateLatest", "updateUrl", "updateAhead"]) s[k] = saved[k];
     applyTheme();
   } catch (e) {
     toast(String(e), true);
@@ -2794,6 +2799,7 @@ function selfStatus() {
           : `<a href="#" id="self-open">Download it</a>.`;
     return `Version ${esc(me.latest)} is out. <a href="#" id="self-notes">What's new</a> · ${how}`;
   }
+  if (me.ahead) return `You have the newest version for ${esc(OS_NAMES[state.snap.platform.os])}. ${esc(me.ahead)} is out for other systems.`;
   return me.latest ? "You have the newest version." : "Up to date as far as Pakyard knows.";
 }
 
@@ -2915,7 +2921,7 @@ async function selfCheck() {
   try {
     const r = await invoke("check_for_updates");
     state.self = await invoke("self_info");
-    toast(r.newer ? `Pakyard ${r.latest} is out` : "Pakyard is up to date");
+    toast(r.newer ? `Pakyard ${r.latest} is out` : state.self?.ahead ? `Pakyard ${state.self.ahead} isn't out for this device yet` : "Pakyard is up to date");
   } catch (e) {
     toast(String(e), true);
   }

@@ -27,6 +27,7 @@ pub fn export(data: &Data) -> serde_json::Value {
     data.settings.rattleboard.key = None;
     for a in &mut data.apps {
         a.latest = None;
+        a.ahead = None;
         a.previous = None;
     }
     serde_json::json!({ "pakyard": 1, "apps": data.apps, "workspaces": data.workspaces, "settings": data.settings })
@@ -197,6 +198,7 @@ pub fn merge_settings(mine: &Settings, theirs: &serde_json::Value) -> Settings {
         update_last_check: mine.update_last_check,
         update_latest: mine.update_latest.clone(),
         update_url: mine.update_url.clone(),
+        update_ahead: mine.update_ahead.clone(),
         welcome: mine.welcome,
         held,
         launcher,

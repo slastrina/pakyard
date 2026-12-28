@@ -183,12 +183,31 @@ pub(crate) fn newest_release(releases: &[Release], prereleases: bool) -> Option<
         .cloned()
 }
 
+/// The release to offer on `p`: the newest with a download for it, and the version of a newer
+/// one without (not built for it, or not yet). When no release has one, or the app is only
+/// tracked, that's simply the newest.
+pub(crate) fn offered(p: platform::Platform, releases: &[Release], o: &AppOptions) -> (Option<Release>, Option<String>) {
+    let newest = newest_release(releases, o.prereleases);
+    if o.track_only {
+        return (newest, None);
+    }
+    let fits: Vec<Release> = releases.iter().filter(|r| !assets::rank(p, &r.assets, o.asset_filter.as_deref()).is_empty()).cloned().collect();
+    match (newest, newest_release(&fits, o.prereleases)) {
+        (Some(n), Some(f)) => {
+            let ahead = version::is_newer(&n.version, &f.version).then_some(n.version);
+            (Some(f), ahead)
+        }
+        (n, _) => (n, None),
+    }
+}
+
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
 struct Preview {
     repo: Repo,
     name: String,
     latest: Option<Release>,
+    ahead: Option<String>,
     candidates: Vec<assets_view::Candidate>,
     release_count: usize,
     already_tracked: bool,
@@ -198,7 +217,7 @@ struct Preview {
 async fn app_preview(state: St<'_>, url: String, prereleases: bool) -> Res<Preview> {
     let repo = sources::parse(&url).map_err(err)?;
     let releases = sources::releases(&state.http, &repo, &state.tokens().await).await.map_err(err)?;
-    let latest = newest_release(&releases, prereleases);
+    let (latest, ahead) = offered(platform::current(), &releases, &AppOptions { prereleases, ..Default::default() });
     let candidates = latest
         .as_ref()
         .map(|r| {
@@ -209,7 +228,7 @@ async fn app_preview(state: St<'_>, url: String, prereleases: bool) -> Res<Previ
         })
         .unwrap_or_default();
     let already_tracked = state.store.lock().await.data.apps.iter().any(|a| a.repo == repo);
-    Ok(Preview { name: repo.name().to_string(), repo, latest, candidates, release_count: releases.len(), already_tracked })
+    Ok(Preview { name: repo.name().to_string(), repo, latest, ahead, candidates, release_count: releases.len(), already_tracked })
 }
 
 #[derive(Deserialize)]
@@ -239,6 +258,7 @@ async fn app_add(handle: AppHandle, state: St<'_>, app: AddApp) -> Res<AppView> 
         repo,
         installed_version: app.installed_version.filter(|v| !v.trim().is_empty()),
         latest: None,
+        ahead: None,
         options,
         last_checked: None,
         last_error: None,
@@ -400,7 +420,7 @@ async fn check_one(state: &AppState, app: &mut TrackedApp) {
 async fn check_one_limited(state: &AppState, app: &mut TrackedApp) -> Option<String> {
     match sources::releases(&state.http, &app.repo, &state.tokens().await).await {
         Ok(rel) => {
-            app.latest = newest_release(&rel, app.options.prereleases);
+            (app.latest, app.ahead) = offered(platform::current(), &rel, &app.options);
             app.last_error = None;
         }
         Err(e) if e.to_string().contains("rate-limiting") => return Some(app.repo.host.clone()),
@@ -475,6 +495,7 @@ async fn check_apps_limited(handle: &AppHandle, state: &AppState, ids: Option<Ve
     for c in &checked {
         if let Some(a) = s.data.apps.iter_mut().find(|a| a.id == c.id) {
             a.latest = c.latest.clone();
+            a.ahead = c.ahead.clone();
             a.last_checked = c.last_checked;
             a.last_error = c.last_error.clone();
             a.installed_version = c.installed_version.clone();
@@ -637,7 +658,10 @@ async fn app_edit(handle: AppHandle, state: St<'_>, edit: AppEdit) -> Res<AppVie
         if let Some(v) = edit.installed_version {
             a.installed_version = (!v.trim().is_empty()).then(|| v.trim().to_string());
         }
-        refetch = edit.options.as_ref().is_some_and(|o| o.prereleases != a.options.prereleases);
+        refetch = edit.options.as_ref().is_some_and(|o| {
+            // Each of these can change which release is offered.
+            (o.prereleases, o.track_only, &o.asset_filter) != (a.options.prereleases, a.options.track_only, &a.options.asset_filter)
+        });
         if let Some(o) = edit.options {
             a.options = o;
         }
@@ -1235,6 +1259,7 @@ async fn settings_save(app: AppHandle, state: St<'_>, mut settings: Settings) ->
         settings.update_last_check = old.update_last_check;
         settings.update_latest = old.update_latest.clone();
         settings.update_url = old.update_url.clone();
+        settings.update_ahead = old.update_ahead.clone();
         s.data.settings = settings.clone();
         s.save().map_err(err)?;
     }
@@ -1404,6 +1429,8 @@ struct SelfInfo {
     current: &'static str,
     latest: String,
     newer: bool,
+    /// A newer version that has no build for this system.
+    ahead: Option<String>,
     /// A newer version already installed over this one, waiting for a restart.
     waiting: Option<String>,
     how: &'static str,
@@ -1412,10 +1439,11 @@ struct SelfInfo {
 
 #[tauri::command]
 async fn self_info(app: AppHandle) -> SelfInfo {
-    let latest = read_settings(&app, |s| s.update_latest.clone()).await;
+    let (latest, ahead) = read_settings(&app, |s| (s.update_latest.clone(), s.update_ahead.clone())).await;
     SelfInfo {
         current: updates::CURRENT,
         newer: updates::is_newer(&latest, updates::CURRENT),
+        ahead: Some(ahead).filter(|a| updates::is_newer(a, updates::CURRENT)),
         latest,
         waiting: updates::waiting(),
         how: updates::how(),
@@ -1565,6 +1593,7 @@ async fn import_text(handle: &AppHandle, state: &AppState, text: String) -> Res<
                 repo,
                 installed_version: inc.installed,
                 latest: None,
+                ahead: None,
                 options,
                 last_checked: None,
                 last_error: None,
@@ -2110,6 +2139,7 @@ async fn merge_inbox(handle: &AppHandle, state: &AppState) {
                     repo,
                     installed_version: it.installed_version,
                     latest: None,
+                    ahead: None,
                     options: AppOptions { track_only: it.track_only, ..Default::default() },
                     last_checked: None,
                     last_error: None,
@@ -2588,6 +2618,29 @@ mod check_tests {
         assert_eq!(installer_kind("org.fdroid.fdroid"), "fdroid");
         assert_eq!(installer_kind("com.google.android.packageinstaller"), "other");
         assert_eq!(installer_kind(""), "other");
+    }
+
+    #[test]
+    fn offers_the_newest_release_with_a_download_here() {
+        use platform::{Arch, Os, Platform};
+        let phone = Platform { os: Os::Android, arch: Arch::Aarch64 };
+        let rel = |v: &str, pre: bool, files: &[&str]| -> Release {
+            let assets: Vec<_> = files.iter().map(|f| serde_json::json!({ "name": f, "url": "", "size": 0 })).collect();
+            serde_json::from_value(serde_json::json!({ "tag": v, "version": v, "title": v, "notes": "", "published_at": null, "publishedAt": null, "prerelease": pre, "html_url": "", "htmlUrl": "", "assets": assets })).unwrap()
+        };
+        let all = [rel("2.0", false, &["a.dmg"]), rel("1.9", true, &["a.apk"]), rel("1.8", false, &["a.apk"]), rel("1.7", false, &["a.apk", "b-fdroid.apk"])];
+        let pick = |rels: &[Release], o: AppOptions| {
+            let (r, ahead) = offered(phone, rels, &o);
+            (r.unwrap().version, ahead)
+        };
+        let some = |v: &str| Some(v.to_string());
+        assert_eq!(pick(&all, Default::default()), ("1.8".into(), some("2.0")));
+        assert_eq!(pick(&all, AppOptions { prereleases: true, ..Default::default() }), ("1.9".into(), some("2.0")));
+        assert_eq!(pick(&all, AppOptions { asset_filter: some("fdroid"), ..Default::default() }), ("1.7".into(), some("2.0")));
+        assert_eq!(pick(&all, AppOptions { track_only: true, ..Default::default() }), ("2.0".into(), None));
+        assert_eq!(pick(&all[2..], Default::default()), ("1.8".into(), None));
+        // Nothing for this device anywhere: the newest, as before.
+        assert_eq!(pick(&all[..1], Default::default()), ("2.0".into(), None));
     }
 
     #[test]

@@ -15,6 +15,9 @@ macOS, Windows, Linux and Android (Tauri 2), identifier `com.iokig.pakyard`.
   "gitlab"), and Forgejo/Gitea for every other host (`/api/v1`).
 - The newest release is the highest version (tags are parsed by `version.rs`), excluding
   pre-releases unless the app opts in. Drafts are ignored.
+- When it has no download for this device, the newest one that has is offered instead, and the
+  window, `pls` and agents name the newer one (`offered` in `lib.rs`). Track-only apps follow the
+  newest release whatever it holds. On Android, Pakyard's own update check works the same way.
 - Asset choice (`assets::rank`): file type for the OS (dmg/pkg/app.zip; msi/exe/msix;
   AppImage/deb/rpm/flatpak; apk), OS words, CPU words; anything for another OS or CPU, and
   checksums/signatures, are dropped. A user regex filter overrides.

@@ -194,7 +194,7 @@ async fn call_tool(name: &str, a: &Map<String, Value>) -> Result<Value, String> 
                 let t = tokens(&data);
                 for app in &mut data.apps {
                     if let Ok(rel) = sources::releases(&http, &app.repo, &t).await {
-                        app.latest = crate::newest_release(&rel, app.options.prereleases);
+                        (app.latest, app.ahead) = crate::offered(crate::platform::current(), &rel, &app.options);
                     }
                 }
             }
@@ -202,7 +202,7 @@ async fn call_tool(name: &str, a: &Map<String, Value>) -> Result<Value, String> 
                 .apps
                 .iter()
                 .filter(|x| x.held().is_none() && matches!((&x.latest, &x.installed_version), (Some(l), Some(i)) if crate::version::is_newer(&l.version, i)))
-                .map(|x| json!({ "name": x.name, "repo": x.repo.web_url(), "installed": x.installed_version, "latest": x.latest.as_ref().map(|l| &l.version), "track_only": x.options.track_only }))
+                .map(|x| json!({ "name": x.name, "repo": x.repo.web_url(), "installed": x.installed_version, "latest": x.latest.as_ref().map(|l| &l.version), "newer_without_download": x.ahead, "track_only": x.options.track_only }))
                 .collect();
             let only: Option<Vec<String>> = a.get("managers").and_then(|v| serde_json::from_value(v.clone()).ok());
             let mut packages = Map::new();
@@ -246,7 +246,7 @@ async fn call_tool(name: &str, a: &Map<String, Value>) -> Result<Value, String> 
             let data = load();
             Ok(json!(data.apps.iter().map(|x| json!({
                 "name": x.name, "repo": x.repo.web_url(), "installed": x.installed_version,
-                "latest": x.latest.as_ref().map(|l| &l.version), "track_only": x.options.track_only,
+                "latest": x.latest.as_ref().map(|l| &l.version), "newer_without_download": x.ahead, "track_only": x.options.track_only,
                 "last_error": x.last_error,
             })).collect::<Vec<_>>()))
         }
@@ -254,11 +254,13 @@ async fn call_tool(name: &str, a: &Map<String, Value>) -> Result<Value, String> 
             let url = arg(a, "url").ok_or("url is required")?;
             let repo = sources::parse(url).map_err(|e| e.to_string())?;
             let rel = sources::releases(&http, &repo, &tokens(&load())).await.map_err(|e| e.to_string())?;
-            let latest = crate::newest_release(&rel, a.get("prereleases").and_then(|v| v.as_bool()).unwrap_or(false));
+            let o = crate::store::AppOptions { prereleases: a.get("prereleases").and_then(|v| v.as_bool()).unwrap_or(false), ..Default::default() };
+            let (latest, ahead) = crate::offered(crate::platform::current(), &rel, &o);
             let pick = latest.as_ref().and_then(|r| crate::assets::rank(crate::platform::current(), &r.assets, None).into_iter().next()).map(|(x, _)| x.name);
             Ok(json!({
                 "repo": repo.web_url(),
                 "latest": latest.as_ref().map(|l| json!({ "version": l.version, "title": l.title, "published": l.published_at, "url": l.html_url })),
+                "newer_without_download": ahead,
                 "download_for_this_computer": pick,
                 "releases": rel.len(),
             }))

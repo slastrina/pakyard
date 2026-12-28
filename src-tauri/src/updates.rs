@@ -125,12 +125,21 @@ struct GhRelease {
     body: Option<String>,
     #[serde(default)]
     published_at: Option<String>,
+    #[serde(default)]
+    assets: Vec<GhAsset>,
+}
+
+#[derive(Deserialize)]
+struct GhAsset {
+    name: String,
 }
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct Release {
     pub version: String,
     pub url: String,
+    /// A newer version without a build for this system.
+    pub ahead: Option<String>,
 }
 
 /// One release's notes, for Settings → Updates.
@@ -158,7 +167,27 @@ fn parse_release(body: &[u8]) -> Result<Release, String> {
     }
     let v = Version::parse(&r.tag_name).ok_or_else(|| format!("Unrecognised release tag {:?}", r.tag_name))?;
     let url = if is_release_url(&r.html_url) { r.html_url } else { RELEASES.into() };
-    Ok(Release { version: v.to_string(), url })
+    Ok(Release { version: v.to_string(), url, ahead: None })
+}
+
+/// The newest release with a build for `p`. Phones ask this way: a release can come out for
+/// computers first, and there's no point saying it's out for Android until it is.
+fn parse_newest_for(p: crate::platform::Platform, body: &[u8]) -> Result<Release, String> {
+    let list: Vec<GhRelease> = serde_json::from_slice(body).map_err(|_| "GitHub's answer wasn't understood".to_string())?;
+    let mut out: Vec<(Version, bool, String)> = list
+        .into_iter()
+        .filter(|r| !r.draft && !r.prerelease)
+        .filter_map(|r| {
+            let assets: Vec<_> = r.assets.into_iter().map(|a| crate::sources::Asset { name: a.name, url: String::new(), size: 0, sha256: None }).collect();
+            let fits = !crate::assets::rank(p, &assets, None).is_empty();
+            let url = if is_release_url(&r.html_url) { r.html_url } else { RELEASES.into() };
+            Some((Version::parse(&r.tag_name)?, fits, url))
+        })
+        .collect();
+    out.sort_by(|a, b| b.0.cmp(&a.0));
+    let newest = out.first().ok_or("No published release")?.0.clone();
+    let (v, _, url) = out.into_iter().find(|r| r.1).ok_or("No release has a build for this device")?;
+    Ok(Release { ahead: (newest > v).then(|| newest.to_string()), version: v.to_string(), url })
 }
 
 fn parse_since(body: &[u8], current: &str) -> Result<Vec<Notes>, String> {
@@ -214,19 +243,21 @@ fn fake_latest() -> Option<Release> {
         return None;
     }
     let v = Version::parse(&std::env::var("PAKYARD_UPDATE_FAKE_LATEST").ok()?)?;
-    Some(Release { version: v.to_string(), url: RELEASES.into() })
+    Some(Release { version: v.to_string(), url: RELEASES.into(), ahead: None })
 }
 
 /// Asks GitHub, remembers the answer in settings and tells the windows.
 async fn check(app: &AppHandle) -> Result<Release, String> {
     let r = match fake_latest() {
         Some(r) => r,
+        None if cfg!(mobile) => parse_newest_for(crate::platform::current(), &get(RECENT).await?)?,
         None => parse_release(&get(LATEST).await?)?,
     };
     crate::with_settings(app, |s| {
         s.update_last_check = now_ms();
         s.update_latest = r.version.clone();
         s.update_url = r.url.clone();
+        s.update_ahead = r.ahead.clone().unwrap_or_default();
     })
     .await;
     crate::refresh_tray(app).await;
@@ -402,6 +433,20 @@ pub async fn open_update(app: AppHandle, url: Option<String>) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn phones_wait_for_an_android_build() {
+        use crate::platform::{Arch, Os, Platform};
+        let phone = Platform { os: Os::Android, arch: Arch::Aarch64 };
+        let body = br#"[
+            {"tag_name":"v0.5.1","html_url":"https://github.com/slastrina/pakyard/releases/tag/v0.5.1","assets":[{"name":"Pakyard_0.5.1_universal.dmg"},{"name":"Pakyard_0.5.1_amd64.deb"}]},
+            {"tag_name":"v0.5.0","html_url":"https://github.com/slastrina/pakyard/releases/tag/v0.5.0","assets":[{"name":"Pakyard_0.5.0_android.apk"}]}]"#;
+        let r = parse_newest_for(phone, body).unwrap();
+        assert_eq!((r.version.as_str(), r.ahead.as_deref()), ("0.5.0", Some("0.5.1")));
+        assert!(r.url.ends_with("/v0.5.0"));
+        let mac = parse_newest_for(Platform { os: Os::Macos, arch: Arch::Aarch64 }, body).unwrap();
+        assert_eq!((mac.version.as_str(), mac.ahead), ("0.5.1", None));
+    }
 
     #[test]
     fn reads_the_installed_version() {

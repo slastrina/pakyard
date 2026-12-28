@@ -262,4 +262,5 @@ export default {
   "Keep checking while Pakyard is closed": "Auch prüfen, wenn Pakyard geschlossen ist",
   "Installing apps": "Apps installieren",
   "Allow installing apps": "Installieren von Apps erlauben",
+  "{} isn't out for this device yet": "{} gibt es noch nicht für dieses Gerät",
 };
