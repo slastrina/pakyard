@@ -110,6 +110,22 @@
       "sources": {
         "flatpak": "net.lutris.Lutris"
       }
+    },
+    {
+      "id": "ztxmb",
+      "name": "ztXMB",
+      "description": "The PS3's menu as a Linux desktop session, for starting games and emulators with a controller. You install it yourself; Pakyard tracks new versions.",
+      "homepage": "https://github.com/z3r0n3br4instorm/ztXMB",
+      "platforms": [
+        "linux"
+      ],
+      "launcher": false,
+      "sources": {
+        "release": "z3r0n3br4instorm/ztXMB"
+      },
+      "options": {
+        "trackOnly": true
+      }
     }
   ]
 }
