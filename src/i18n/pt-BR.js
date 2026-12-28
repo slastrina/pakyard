@@ -93,6 +93,8 @@ export default {
   "Include pre-releases": "Incluir pré-lançamentos",
   "Stop tracking": "Parar de acompanhar",
   "Track": "Acompanhar",
+  "Tracked": "Acompanhado",
+  "Adding…": "Adicionando…",
   "Track and install": "Acompanhar e instalar",
   "Add an app": "Adicionar um app",
   "Release notes": "Notas da versão",

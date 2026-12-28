@@ -93,6 +93,8 @@ export default {
   "Include pre-releases": "プレリリースを含める",
   "Stop tracking": "追跡をやめる",
   "Track": "追跡",
+  "Tracked": "追跡中",
+  "Adding…": "追加中…",
   "Track and install": "追跡してインストール",
   "Add an app": "アプリを追加",
   "Release notes": "リリースノート",

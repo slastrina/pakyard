@@ -243,6 +243,10 @@ jobs:
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
+          if [ -f scripts/android-on-hold ]; then
+            echo "::notice::Android is on hold (scripts/android-on-hold): the APK isn't attached."
+            exit 0
+          fi
           # The desktop jobs create the release; wait for it.
           for i in $(seq 1 60); do gh release view "$GITHUB_REF_NAME" >/dev/null 2>&1 && break; sleep 20; done
           gh release upload "$GITHUB_REF_NAME" Pakyard_*_android.apk --clobber

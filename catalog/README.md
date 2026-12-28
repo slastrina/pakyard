@@ -47,7 +47,9 @@ use), so a merged pull request reaches everyone without a new release.
 Pakyard offers the best source for each system (the native package manager first, then the
 release) and the rest as alternatives. A source can be narrowed with
 `{"id": "…", "platforms": ["android"]}`, and an app with `"platforms"`. `"launcher": false` keeps
-an app out of the Launcher (command-line tools, and Pakyard itself).
+an app out of the Launcher (command-line tools, and Pakyard itself). For a release Pakyard can't
+install, `"options": {"trackOnly": true}` makes the button say **Track**: people are told about new
+versions and install them themselves.
 
 ## Rules
 

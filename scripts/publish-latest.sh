@@ -19,7 +19,9 @@ Pakyard_${V}_amd64.deb|Pakyard-linux-x86_64.deb
 Pakyard-${V}-1.x86_64.rpm|Pakyard-linux-x86_64.rpm
 Pakyard_${V}_aarch64.AppImage|Pakyard-linux-arm64.AppImage
 Pakyard_${V}_arm64.deb|Pakyard-linux-arm64.deb
-Pakyard-${V}-1.aarch64.rpm|Pakyard-linux-arm64.rpm
+Pakyard-${V}-1.aarch64.rpm|Pakyard-linux-arm64.rpm"
+# Desktop-only releases while Android is on hold; iokig.com then links to a fixed APK.
+[ -f "$(dirname "$0")/android-on-hold" ] || FILES="$FILES
 Pakyard_${V}_android.apk|Pakyard-android.apk"
 
 have=$(gh release view "$TAG" -R "$REPO" --json assets -q '.assets[].name')

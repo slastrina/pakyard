@@ -93,6 +93,8 @@ export default {
   "Include pre-releases": "包含预发布版本",
   "Stop tracking": "停止跟踪",
   "Track": "跟踪",
+  "Tracked": "已跟踪",
+  "Adding…": "正在添加…",
   "Track and install": "跟踪并安装",
   "Add an app": "添加应用",
   "Release notes": "发行说明",

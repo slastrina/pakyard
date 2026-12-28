@@ -1,6 +1,6 @@
 [package]
 name = "pakyard"
-version = "0.5.0"
+version = "0.5.1"
 license = "Apache-2.0"
 description = "One yard for every app and package"
 authors = ["Samuel Lastrina"]

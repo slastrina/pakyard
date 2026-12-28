@@ -777,6 +777,15 @@ mod tests {
     }
 
     #[test]
+    fn track_only_entries_stay_track_only() {
+        let games = bundled().lists.into_iter().find(|l| l.id == "games").unwrap();
+        let xmb = games.apps.iter().find(|a| a.id == "ztxmb").unwrap();
+        let app = resolve("o", "games", xmb, Os::Linux, &|_| true);
+        assert!(app.supported && app.options.unwrap().track_only);
+        assert!(!resolve("o", "games", xmb, Os::Macos, &|_| true).supported);
+    }
+
+    #[test]
     fn routes_follow_the_system() {
         let c = bundled();
         let dev = c.lists.iter().find(|l| l.id == "dev").unwrap();

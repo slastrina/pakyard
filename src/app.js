@@ -3379,6 +3379,12 @@ function routeVerb(r) {
   return `Install with ${r.label}`;
 }
 
+/// A list entry Pakyard only watches (`"options": { "trackOnly": true }`): it says "Track",
+/// not "Install".
+const onlyTracks = (a, r) => !!a.options?.trackOnly && (r.kind === "release" || r.kind === "repo");
+const routeUrl = (r) => (r.kind === "repo" ? r.id : `https://github.com/${r.id}`);
+const trackedRoute = (r) => state.snap.apps.find((x) => x.repo && `https://${x.repo.host}/${x.repo.path}`.toLowerCase() === routeUrl(r).toLowerCase());
+
 function primaryFor(a) {
   const h = state.have[a.key];
   if (!a.supported) return { label: "Not for " + OS_NAMES[state.snap.platform.os], disabled: true };
@@ -3389,6 +3395,7 @@ function primaryFor(a) {
     const need = a.routes.find((r) => r.action === "install");
     return need ? { label: `Needs ${need.label}`, act: "details" } : { label: "Details", act: "details" };
   }
+  if (onlyTracks(a, r)) return trackedRoute(r) ? { label: "Tracked", disabled: true, hint: r.label } : { label: "Track", act: "install", route: r, hint: r.label };
   return r.action === "install" ? { label: "Install", act: "install", route: r, hint: r.label } : { label: routeVerb(r).replace(/ (on|in|to) .*/, ""), act: "link", route: r };
 }
 
@@ -3617,13 +3624,13 @@ async function discoverWork(a, label, work) {
 
 function installRoute(a, r) {
   if (r.action === "link") return invoke("open_url", { url: r.url });
-  return discoverWork(a, "Installing…", () => installRouteNow(a, r));
+  return discoverWork(a, onlyTracks(a, r) ? "Adding…" : "Installing…", () => installRouteNow(a, r));
 }
 
 async function installRouteNow(a, r) {
   if (r.kind === "release" || r.kind === "repo") {
-    const url = r.kind === "repo" ? r.id : `https://github.com/${r.id}`;
-    let tracked = state.snap.apps.find((x) => x.repo && `https://${x.repo.host}/${x.repo.path}`.toLowerCase() === url.toLowerCase());
+    const url = routeUrl(r);
+    let tracked = trackedRoute(r);
     if (!tracked) {
       try {
         tracked = await invoke("app_add", { app: { url, name: a.name, installedVersion: null, options: a.options || { prereleases: false, assetFilter: null, androidPackage: null, trackOnly: false } } });
@@ -3699,7 +3706,9 @@ async function appDetailsDiscover(a) {
               ? `<button class="btn small" disabled title="${esc(a.name)} is already installed${h.via ? "" : " on this computer"}: uninstall it first to switch">Install</button>`
               : !r.available
         ? `<span class="meta">${esc(mgr?.name || r.label)} isn't installed</span>${mgr && bootstrapFor(mgr.id) ? ` <button class="btn small ghost" data-boot="${esc(mgr.id)}">Install ${esc(mgr.name)}</button>` : mgr?.homepage ? ` <button class="btn small ghost" data-get="${esc(mgr.homepage)}">Get it</button>` : ""}`
-        : `<button class="btn small${i === 0 ? " primary" : ""}" data-route="${i}">${esc(r.action === "install" ? "Install" : routeVerb(r))}</button>`;
+        : onlyTracks(a, r) && trackedRoute(r)
+          ? `<span class="tag good">Tracked</span>`
+          : `<button class="btn small${i === 0 ? " primary" : ""}" data-route="${i}">${esc(onlyTracks(a, r) ? "Track" : r.action === "install" ? "Install" : routeVerb(r))}</button>`;
       return `<div class="route${mine ? " mine" : ""}"><div><b>${esc(r.label)}</b><small>${esc(r.kind === "web" || r.kind === "appstore" ? r.url.replace(/^https:\/\//, "") : r.id)}</small></div>${right}</div>`;
     })
     .join("");
