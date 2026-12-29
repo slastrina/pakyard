@@ -55,6 +55,19 @@
       }
     },
     {
+      "id": "undernotch",
+      "name": "Undernotch",
+      "description": "Reach the menu bar icons your MacBook's notch hides, and hide the ones you rarely need. Needs macOS 27 and a Mac with a notch.",
+      "homepage": "https://iokig.com/undernotch",
+      "platforms": [
+        "macos"
+      ],
+      "sources": {
+        "release": "slastrina/undernotch",
+        "brew": "slastrina/tap/undernotch"
+      }
+    },
+    {
       "id": "third-eye",
       "name": "Third Eye",
       "description": "A local AI that can see your screen and use your Mac, and asks before anything risky.",
