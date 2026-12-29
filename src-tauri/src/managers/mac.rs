@@ -226,6 +226,8 @@ async fn mas_installed() -> Result<Vec<Package>> {
 
 #[async_trait]
 impl Manager for Mas {
+    // mas changes apps as root only. Left to itself it calls sudo, which can't ask for a
+    // password without a terminal.
     fn meta(&self) -> &'static Meta {
         &MAS
     }
@@ -250,19 +252,20 @@ impl Manager for Mas {
         Ok(parse_mas(&out.stdout).into_iter().map(|p| Package { latest: p.version, version: None, ..p }).collect())
     }
     fn install(&self, _s: &Scope, p: &Package) -> Result<Cmd> {
-        Ok(Cmd::new("mas", &["install", &p.id]))
+        Ok(Cmd::new("mas", &["install", &p.id]).elevated())
     }
     fn uninstall(&self, _s: &Scope, p: &Package) -> Result<Cmd> {
         if p.id.is_empty() {
             bail!("Unknown app");
         }
-        Ok(Cmd::new("mas", &["uninstall", &p.id]))
+        Ok(Cmd::new("mas", &["uninstall", &p.id]).elevated())
     }
     fn upgrade(&self, _s: &Scope, p: Option<&Package>) -> Result<Cmd> {
         Ok(match p {
             Some(p) => Cmd::new("mas", &["upgrade", &p.id]),
             None => Cmd::new("mas", &["upgrade"]),
-        })
+        }
+        .elevated())
     }
 }
 

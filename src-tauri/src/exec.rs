@@ -104,18 +104,8 @@ impl Cmd {
         // macOS: the standard administrator password prompt, through AppleScript.
         #[cfg(target_os = "macos")]
         let cmd = if self.elevate {
-            let quote = |s: &str| format!("'{}'", s.replace('\'', r"'\''"));
-            let line = std::iter::once(program.to_string_lossy().to_string())
-                .chain(self.args.iter().cloned())
-                .map(|a| quote(&a))
-                .collect::<Vec<_>>()
-                .join(" ");
-            let script = format!(
-                "do shell script \"{} 2>&1\" with administrator privileges",
-                line.replace('\\', "\\\\").replace('"', "\\\"")
-            );
             let mut c = Command::new("/usr/bin/osascript");
-            c.args(["-e", &script]);
+            c.args(["-e", &admin_script(&program.to_string_lossy(), &self.args, &whoami())]);
             c
         } else {
             let mut c = Command::new(&program);
@@ -154,6 +144,39 @@ impl Cmd {
         }
         cmd
     }
+}
+
+/// What sudo tells a program about who's asking. mas won't run as root without it: it hands
+/// removed apps to that person's Trash and uses their App Store account.
+#[cfg(target_os = "macos")]
+fn whoami() -> Vec<(&'static str, String)> {
+    use std::os::unix::fs::MetadataExt;
+    let home = std::env::var("HOME").unwrap_or_default();
+    let mut v = vec![];
+    if let Ok(m) = std::fs::metadata(&home) {
+        v.push(("SUDO_UID", m.uid().to_string()));
+        v.push(("SUDO_GID", m.gid().to_string()));
+    }
+    if let Ok(u) = std::env::var("USER") {
+        v.push(("SUDO_USER", u));
+    }
+    v.push(("HOME", home));
+    v
+}
+
+#[cfg(target_os = "macos")]
+fn admin_script(program: &str, args: &[String], env: &[(&str, String)]) -> String {
+    let quote = |s: &str| format!("'{}'", s.replace('\'', r"'\''"));
+    let line = std::iter::once("/usr/bin/env".to_string())
+        .chain(env.iter().map(|(k, v)| quote(&format!("{k}={v}"))))
+        .chain(std::iter::once(quote(program)))
+        .chain(args.iter().map(|a| quote(a)))
+        .collect::<Vec<_>>()
+        .join(" ");
+    format!(
+        "do shell script \"{} 2>&1\" with administrator privileges without altering line endings",
+        line.replace('\\', "\\\\").replace('"', "\\\"")
+    )
 }
 
 #[cfg(unix)]
@@ -275,6 +298,9 @@ pub async fn stream_lines(out: Out<'_>, task: &str, cmd: &Cmd, tee: bool) -> Res
     if cmd.elevate && cfg!(windows) {
         send(Some("Waiting for you to approve the administrator prompt…".into()), false, true);
     }
+    if cmd.elevate && cfg!(target_os = "macos") {
+        send(Some("macOS asks for your password. What it does shows here once it's finished.".into()), false, true);
+    }
     let mut child = match cmd.command().and_then(|mut c| {
         c.stdout(Stdio::piped()).stderr(Stdio::piped());
         c.spawn().map_err(Into::into)
@@ -349,4 +375,22 @@ pub fn strip_ansi(s: &str) -> String {
         }
     }
     out
+}
+
+#[cfg(all(test, target_os = "macos"))]
+mod tests {
+    use super::*;
+
+    /// Without the password part, the script runs the program with its arguments and the
+    /// person's ids intact, one line per line.
+    #[test]
+    fn admin_script_keeps_arguments_and_ids() {
+        let args = ["-c", r#"printf '%s|%s\n' "$SUDO_UID" "$1"; echo "it's $2""#, "sh", r#"a "b" \c"#, "$HOME"].map(String::from);
+        let script = admin_script("/bin/sh", &args, &whoami());
+        assert!(script.contains(" with administrator privileges "));
+        let plain = script.replace(" with administrator privileges", "");
+        let out = std::process::Command::new("/usr/bin/osascript").args(["-e", &plain]).output().unwrap();
+        let uid = String::from_utf8(std::process::Command::new("id").arg("-u").output().unwrap().stdout).unwrap();
+        assert_eq!(String::from_utf8_lossy(&out.stdout).trim_end(), format!("{}|a \"b\" \\c\nit's $HOME", uid.trim()), "{}", String::from_utf8_lossy(&out.stderr));
+    }
 }

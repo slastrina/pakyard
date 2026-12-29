@@ -1051,6 +1051,13 @@ async fn pm_sources(manager: String, dir: Option<String>) -> Res<Vec<managers::s
 /// When a change failed because it can't write where the program keeps its packages (the
 /// system's own Ruby or Python, a root-owned npm prefix), say so and what to do.
 fn permission_hint(m: &dyn managers::Manager, lines: &[String]) -> Option<String> {
+    if lines.iter().any(|l| l.contains("(-128)")) {
+        return Some("→ The password prompt was cancelled, so nothing changed.".into());
+    }
+    if m.meta().id == "mas" {
+        let blocked = lines.iter().any(|l| l.contains("not permitted") || l.contains("permission"));
+        return blocked.then(|| "→ macOS stopped Pakyard changing this app. Allow Pakyard in System Settings → Privacy & Security → App Management, then try again.".into());
+    }
     let denied = lines.iter().any(|l| {
         let l = l.to_lowercase();
         l.contains("permission denied") || l.contains("filepermissionerror") || l.contains("eacces") || l.contains("write permissions")
