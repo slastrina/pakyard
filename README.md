@@ -179,7 +179,8 @@ Pakyard tells you and lets you pick a different name, like `please`.
 - **Hold or skip**: right-click an app or package to keep it at its version, or pass over just
   one. Update all, `pls update` and agents leave held ones alone.
 - **Go back**: Pakyard keeps the copy an update replaced, so an app from releases can go back
-  in one click, or pick any older release from its details. npm, pnpm, Yarn, pip, pipx, Poetry,
+  in one click, or install any older release from its details (on Android the newer one is
+  uninstalled first, which deletes its data). npm, pnpm, Yarn, pip, pipx, Poetry,
   uv, Cargo, winget and Chocolatey packages go back from the History page.
 - **History**: every install, update and removal, from the window, `pls` or an agent, with the
   error when one failed. It stays on your device.

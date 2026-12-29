@@ -1,3 +1,0 @@
-While this file exists, releases are for macOS, Windows and Linux only: the Android build
-still runs, but its APK isn't attached. iokig.com's Android button links to v0.5.0 meanwhile.
-To resume, delete this file and point the button back at releases/latest.

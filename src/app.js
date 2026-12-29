@@ -230,7 +230,8 @@ function openModal({ title, sub = "", body = "", actions = [], onOpen }, release
     };
     // Android's Back button (and gesture) goes back in history: give the dialog its own entry.
     history.pushState({ modal: true }, "");
-    dlg.onclose = () => finish(null); // Esc
+    // Esc. The last dialog's close event can arrive after this one opened (Android): not ours.
+    dlg.onclose = () => { if (!dlg.open) finish(null); };
     // Code that closes the dialog itself (dlg.close() in a row's button) finishes it too.
     dlg.close = () => finish(null);
     dlg.showModal();
@@ -1234,7 +1235,7 @@ document.addEventListener("click", (e) => {
 document.addEventListener("toggle", (e) => { if (e.target.matches?.("details.held")) state.heldOpen = e.target.open; }, true);
 
 // ── Going back to an earlier version ────────────────────────────────────────────────
-const canPickVersion = (a) => state.snap.edition !== "store" && !isMobile() && !a.options.trackOnly && !!a.latest && !!a.candidates.length;
+const canPickVersion = (a) => state.snap.edition !== "store" && !a.options.trackOnly && !!a.latest && !!a.candidates.length;
 
 /// Put back the copy the last update replaced.
 async function goBack(a) {
@@ -1249,11 +1250,16 @@ async function goBack(a) {
   rerender();
 }
 
+/// "v1.2" and "1.2" are the same version: Android reports it without the v.
+const bare = (v) => String(v || "").replace(/^v(?=\d)/i, "");
+
 /// Any release that installs here, older ones included.
 async function pickVersion(a) {
   const asked = modal({
     title: `${a.name}: other versions`,
-    sub: "An older version may not read data a newer one has saved. Pakyard won't offer the newest again until there's one after it.",
+    sub: isMobile()
+      ? "Android only goes back to an older version once the newer one is uninstalled, which deletes its data. Pakyard won't offer the newest again until there's one after it."
+      : "An older version may not read data a newer one has saved. Pakyard won't offer the newest again until there's one after it.",
     body: `<div id="pv-list" class="loading">${spinner} Looking up its releases…</div>`,
     actions: [{ label: "Cancel", value: null, kind: "ghost" }, { label: "Install", kind: "primary", value: (d) => $('input[name="ver"]:checked', d)?.value || null }],
   });
@@ -1263,12 +1269,14 @@ async function pickVersion(a) {
       if (!el) return;
       el.className = "asset-pick";
       el.innerHTML = list.length
-        ? list.map((v) => `<label><input type="radio" name="ver" value="${esc(v.version)}" ${v.version === a.installedVersion ? "disabled" : ""}><span>${esc(v.version)}${v.prerelease ? ' <span class="tag">pre-release</span>' : ""}${v.version === a.installedVersion ? ' <span class="tag good">installed</span>' : ""}<br><small>${esc(v.file)}</small></span><small>${esc(v.date || "")}</small></label>`).join("")
+        ? list.map((v) => ({ ...v, mine: bare(v.version) === bare(a.installedVersion) })).map((v) => `<label><input type="radio" name="ver" value="${esc(v.version)}" ${v.mine ? "disabled" : ""}><span>${esc(v.version)}${v.prerelease ? ' <span class="tag">pre-release</span>' : ""}${v.mine ? ' <span class="tag good">installed</span>' : ""}<br><small>${esc(v.file)}</small></span><small>${esc(v.date || "")}</small></label>`).join("")
         : "<p>No release has a download for this device.</p>";
     })
     .catch((e) => { const el = $("#pv-list"); if (el) el.outerHTML = `<div class="notice bad selectable">${esc(String(e))}</div>`; });
   const v = await asked;
-  if (v && typeof v === "string") installApp(a.id, null, v);
+  if (!v || typeof v !== "string") return;
+  if (isMobile() && newer(a.installedVersion, v) && !(await confirmBox(`Go back to ${a.name} ${v}?`, `Android has to uninstall ${esc(a.name)} ${esc(a.installedVersion)} first, and that deletes its data on this device: settings, sign-ins and anything not saved elsewhere. Pakyard downloads the older version before it asks.`, "Uninstall and go back"))) return;
+  installApp(a.id, null, v);
 }
 
 // One set of handlers for every page's checkboxes and bars.
@@ -1720,7 +1728,7 @@ async function installAppOnce(a, id, asset, version) {
     }
     return;
   }
-  taskFor(`app:${id}`, `${a.installedVersion ? "Updating" : "Installing"} ${a.name}`);
+  taskFor(`app:${id}`, `${a.installedVersion && !version ? "Updating" : "Installing"} ${a.name}${version ? ` ${version}` : ""}`);
   state.progress.set(id, { stage: "download", received: 0, total: 0 });
   rerender();
   try {
@@ -1879,6 +1887,7 @@ async function appDetails(id) {
   const cands = a.candidates;
   const body = `
     ${aheadOf(a) ? `<div class="notice" style="margin-bottom:14px">${esc(aheadOf(a))} isn't out for this device yet, so Pakyard offers ${esc(r.version)}.</div>` : ""}
+    ${a.backTo || canPickVersion(a) ? `<div class="toolbar">${canPickVersion(a) ? '<button type="button" class="btn small" id="d-versions">Install another version…</button>' : ""}${a.backTo ? `<button type="button" class="btn small" id="d-back">Go back to ${esc(a.backTo)}…</button>` : ""}</div>` : ""}
     <div class="form-grid">
       <label>Name<input class="field" id="d-name" value="${esc(a.name)}"></label>
       <label>Installed version (blank if not installed)<input class="field" id="d-installed" value="${esc(a.installedVersion || "")}"></label>
@@ -1889,7 +1898,6 @@ async function appDetails(id) {
       <label class="check"><input type="checkbox" id="d-hold" ${a.held ? "checked" : ""}> ${a.held === "skip" ? `Skip ${esc(a.latest.version)}` : `Hold${a.installedVersion ? ` at ${esc(a.installedVersion)}` : ""}: don't offer updates`}</label>
       ${a.canAuto ? `<label class="check" title="After a background check, while the app is closed. It must be signed by the same developer as the copy you have."><input type="checkbox" id="d-auto" ${a.options.autoUpdate ? "checked" : ""}> Install updates by itself</label>` : ""}
     </div>
-    ${a.backTo || canPickVersion(a) ? `<div class="toolbar" style="margin:14px 0 0">${a.backTo ? `<button type="button" class="btn small" id="d-back">Go back to ${esc(a.backTo)}…</button>` : ""}${canPickVersion(a) ? '<button type="button" class="btn small ghost" id="d-versions">Other versions…</button>' : ""}</div>` : ""}
     ${
       cands.length > 1
         ? `<h4 style="margin:18px 0 8px">Downloads that fit this device</h4><div class="asset-pick">${cands
@@ -3718,11 +3726,14 @@ async function appDetailsDiscover(a) {
       return `<div class="route${mine ? " mine" : ""}"><div><b>${esc(r.label)}</b><small>${esc(r.kind === "web" || r.kind === "appstore" ? r.url.replace(/^https:\/\//, "") : r.id)}</small></div>${right}</div>`;
     })
     .join("");
+  // From its releases, so any of them can be installed.
+  const tracked = h?.via === "release" ? a.routes.filter((r) => r.kind === "release" || r.kind === "repo").map(trackedRoute).find(Boolean) : null;
   const elsewhere = a.all.filter((r) => !r.platforms.includes(here) && r.kind !== "web");
   const body = `<div class="ddetail">
       <div class="dtop">${appTile(a, null, 56)}<div class="dname"><b>${esc(a.name)}</b><div class="oses">${osChips(a)}</div></div></div>
       <p>${esc(a.description)}</p>
       ${h?.via ? `<p class="have">● Installed${h.via !== "release" ? ` with ${esc(a.routes.find((r) => r.kind === h.via)?.label || h.via)}` : " from its releases"}${h.version ? ` · ${esc(h.version)}` : ""}${h.path ? ` · <span class="selectable">${esc(h.path)}</span>` : ""}</p>` : ""}
+      ${tracked && canPickVersion(tracked) ? `<p><button class="btn small" data-versions>Install another version…</button></p>` : ""}
       ${!h?.via && h?.path && canUninstall(a) ? `<p class="meta">Found on this computer, not installed through Pakyard or a package manager. <button class="link" data-uninstall>Move it to the Trash</button> to install it from a source below.</p>` : ""}
       ${rows ? `<h4>${installed ? "Sources" : `Get it on ${esc(OS_NAMES[here])}`}</h4><div class="routes">${rows}</div>` : `<p class="meta">Not available for ${esc(OS_NAMES[here])}.</p>`}
       ${elsewhere.length ? `<h4>On other systems</h4><div class="routes">${elsewhere.map((r) => `<div class="route"><div><b>${esc(r.label)}</b><small>${esc(r.platforms.map((p) => OS_NAMES[p] || p).join(", "))}</small></div>${r.url ? `<button class="btn small ghost" data-url="${esc(r.url)}">Open</button>` : ""}</div>`).join("")}</div>` : ""}
@@ -3742,6 +3753,7 @@ async function appDetailsDiscover(a) {
   const dlg = $("#modal");
   for (const b of dlg.querySelectorAll("[data-route]")) b.onclick = () => { dlg.close(); installRoute(a, a.routes[Number(b.dataset.route)]); };
   for (const b of dlg.querySelectorAll("[data-uninstall]")) b.onclick = () => { dlg.close(); uninstallDiscover(a); };
+  for (const b of dlg.querySelectorAll("[data-versions]")) b.onclick = () => { dlg.close(); pickVersion(tracked); };
   for (const b of dlg.querySelectorAll("[data-get]")) b.onclick = () => invoke("open_url", { url: b.dataset.get });
   for (const b of dlg.querySelectorAll("[data-boot]")) b.onclick = () => { dlg.close(); installManager(b.dataset.boot); };
   for (const b of dlg.querySelectorAll("[data-url]")) b.onclick = () => invoke("open_url", { url: b.dataset.url });

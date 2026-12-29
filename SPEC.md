@@ -30,6 +30,9 @@ macOS, Windows, Linux and Android (Tauri 2), identifier `com.iokig.pakyard`.
 - Safety: a published SHA-256 (GitHub's digest, or a checksum file in the release) must match.
   macOS stages the new bundle next to the old, requires the same signing team as the installed
   copy, then swaps; the old one moves to `<app data>/previous/` for `app_go_back`.
+  Any release can be picked from the details (`app_versions`). Android refuses a lower
+  versionCode, so the older APK is downloaded, the newer app uninstalled (Android asks), then
+  the older one installed.
 - Per app: `hold`, `skipVersion`, `autoUpdate` (background loop, never while it's running).
 - Installed version: what Pakyard installed, what the user entered, or (Android) what the OS
   reports.

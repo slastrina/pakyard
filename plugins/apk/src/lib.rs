@@ -69,6 +69,11 @@ mod android {
             self.0.run_mobile_plugin::<serde_json::Value>("uninstall", serde_json::json!({ "packageName": package_name }))?;
             Ok(())
         }
+        /// Uninstalls, and waits for the answer to Android's question: whether it's gone.
+        pub async fn uninstall_wait(&self, package_name: &str) -> Result<bool> {
+            let p: PackageInfo = self.0.run_mobile_plugin_async("uninstallWait", PackageRequest { package_name: package_name.into() }).await?;
+            Ok(!p.installed)
+        }
         /// What Pakyard was opened for, once: a file opened with it or shared to it, or the
         /// page a widget or notification asked for.
         pub fn take_shared(&self) -> Result<Shared> {

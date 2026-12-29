@@ -203,8 +203,9 @@ pub struct Options {
     pub quiet: bool,
     /// Where the installed copy is, when Pakyard knows.
     pub at: Option<PathBuf>,
-    /// Going to an older version on purpose (deb and rpm refuse otherwise).
-    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+    /// Going to an older version on purpose (deb and rpm refuse otherwise, and
+    /// Android has to uninstall the newer one first).
+    #[cfg_attr(not(any(target_os = "linux", target_os = "android")), allow(dead_code))]
     pub downgrade: bool,
 }
 
@@ -294,6 +295,31 @@ pub async fn install(out: Out<'_>, task: &str, file: &Path, display_name: &str, 
     Ok(done)
 }
 
+/// Android never puts an older version over a newer one, so the newer one is uninstalled first
+/// (Android asks). Only once the older one is here and can be installed.
+#[cfg(target_os = "android")]
+async fn android_make_way(out: Out<'_>, task: &str, app: &tauri::AppHandle, file: &Path, display_name: &str) -> Result<()> {
+    use tauri_plugin_apk::ApkExt;
+    let old = app.apk().archive_info(&file.to_string_lossy()).map_err(|e| anyhow!("{e}"))?;
+    let pkg = old.package_name.ok_or_else(|| anyhow!("The downloaded APK can't be read, so {display_name} was left as it is"))?;
+    let now = app.apk().package_info(&pkg).map_err(|e| anyhow!("{e}"))?;
+    if !now.installed || old.version_code >= now.version_code {
+        return Ok(());
+    }
+    if pkg == app.config().identifier {
+        bail!("Pakyard can't uninstall itself to go back: download the older version from its releases page");
+    }
+    if !app.apk().can_install().unwrap_or(true) {
+        app.apk().allow_installs().map_err(|e| anyhow!("{e}"))?;
+        bail!("Allow Pakyard to install apps in the screen that just opened, then try again. {display_name} was left as it is.");
+    }
+    say(out, task, &format!("Uninstalling the newer {display_name} first"));
+    if !app.apk().uninstall_wait(&pkg).await.map_err(|e| anyhow!("{e}"))? {
+        bail!("The newer version wasn't uninstalled, so it was left as it is");
+    }
+    Ok(())
+}
+
 async fn install_file(out: Out<'_>, task: &str, file: &Path, display_name: &str, opts: &Options) -> Result<Installed> {
     if opts.quiet && !silent(&file.to_string_lossy()) {
         bail!("{display_name} needs you to finish its installer: update it from the Updates page");
@@ -308,6 +334,9 @@ async fn install_file(out: Out<'_>, task: &str, file: &Path, display_name: &str,
             bail!("Only APK files install on Android");
         }
         let Out::Window(app) = out else { bail!("Installing needs the Pakyard app on Android") };
+        if opts.downgrade {
+            android_make_way(out, task, app, file, display_name).await?;
+        }
         let r = app.apk().install(&file.to_string_lossy()).map_err(|e| anyhow!("{e}"))?;
         return Ok(Installed { path: None, android_package: r.package_name, handed_off: true, previous: None });
     }

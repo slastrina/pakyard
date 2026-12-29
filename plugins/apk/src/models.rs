@@ -25,6 +25,9 @@ pub struct InstallResponse {
 pub struct PackageInfo {
     pub package_name: Option<String>,
     pub version_name: Option<String>,
+    /// What Android compares: it refuses to put a lower one over a higher one.
+    #[serde(default)]
+    pub version_code: u64,
     pub installed: bool,
 }
 

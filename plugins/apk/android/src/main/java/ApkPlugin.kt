@@ -7,6 +7,8 @@ import android.net.Uri
 import android.os.Build
 import android.provider.Settings
 import androidx.core.content.FileProvider
+import androidx.activity.result.ActivityResult
+import app.tauri.annotation.ActivityCallback
 import app.tauri.annotation.Command
 import app.tauri.annotation.InvokeArg
 import app.tauri.annotation.TauriPlugin
@@ -277,6 +279,22 @@ class ApkPlugin(private val activity: Activity) : Plugin(activity) {
         invoke.resolve()
     }
 
+    /** Uninstalls and answers once Android's own question is answered, whichever way. */
+    @Command
+    fun uninstallWait(invoke: Invoke) {
+        val args = invoke.parseArgs(PackageArgs::class.java)
+        @Suppress("DEPRECATION")
+        val intent = Intent(Intent.ACTION_UNINSTALL_PACKAGE, Uri.parse("package:${args.packageName}"))
+            .putExtra(Intent.EXTRA_RETURN_RESULT, true)
+        startActivityForResult(invoke, intent, "uninstallDone")
+    }
+
+    @ActivityCallback
+    fun uninstallDone(invoke: Invoke, @Suppress("UNUSED_PARAMETER") result: ActivityResult) {
+        // The package list says what happened; the result code differs between makers.
+        packageInfo(invoke)
+    }
+
     @Command
     fun canInstall(invoke: Invoke) {
         val ok = Build.VERSION.SDK_INT < Build.VERSION_CODES.O || activity.packageManager.canRequestPackageInstalls()
@@ -306,6 +324,12 @@ class ApkPlugin(private val activity: Activity) : Plugin(activity) {
         }
         activity.startActivity(intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
         invoke.resolve()
+    }
+
+    private fun codeOf(info: android.content.pm.PackageInfo?): Long = when {
+        info == null -> 0
+        Build.VERSION.SDK_INT >= 28 -> info.longVersionCode
+        else -> @Suppress("DEPRECATION") info.versionCode.toLong()
     }
 
     /** Is the installed `name` signed with none of the keys that signed the APK at `path`? */
@@ -343,7 +367,7 @@ class ApkPlugin(private val activity: Activity) : Plugin(activity) {
                         s.installingPackageName ?: s.initiatingPackageName
                     } else @Suppress("DEPRECATION") pm.getInstallerPackageName(info.packageName)
                 } catch (e: Exception) { null }
-                val code = if (Build.VERSION.SDK_INT >= 28) info.longVersionCode else @Suppress("DEPRECATION") info.versionCode.toLong()
+                val code = codeOf(info)
                 list.put(JSONObject().put("packageName", info.packageName).put("label", app.loadLabel(pm).toString())
                     .put("versionName", info.versionName ?: "").put("versionCode", code).put("installer", installer ?: ""))
             }
@@ -383,6 +407,7 @@ class ApkPlugin(private val activity: Activity) : Plugin(activity) {
         val ret = JSObject()
         ret.put("packageName", archive?.packageName)
         ret.put("versionName", archive?.versionName)
+        ret.put("versionCode", codeOf(archive))
         ret.put("installed", false)
         invoke.resolve(ret)
     }
@@ -395,6 +420,7 @@ class ApkPlugin(private val activity: Activity) : Plugin(activity) {
         try {
             val info = activity.packageManager.getPackageInfo(args.packageName, 0)
             ret.put("versionName", info.versionName)
+            ret.put("versionCode", codeOf(info))
             ret.put("installed", true)
         } catch (e: PackageManager.NameNotFoundException) {
             ret.put("installed", false)
