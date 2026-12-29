@@ -10,6 +10,7 @@ crates.io package actually exists. Run it before sending a pull request:
 import json
 import os
 import re
+import socket
 import sys
 import urllib.error
 import urllib.request
@@ -22,6 +23,12 @@ MANAGERS = {"brew", "formula", "mas", "winget", "choco", "scoop", "msstore", "ap
             "flatpak", "snap", "npm", "pnpm", "yarn", "pip", "pipx", "uv", "cargo", "gem"}
 OTHER = {"release", "appstore", "play", "chrome", "web"}
 ID = re.compile(r"^[a-z0-9][a-z0-9.-]{0,63}$")
+
+
+# IPv4 first: urllib tries addresses in turn, so on a network where IPv6 goes nowhere every
+# lookup would wait out its timeout.
+_addresses = socket.getaddrinfo
+socket.getaddrinfo = lambda *a, **k: sorted(_addresses(*a, **k), key=lambda x: x[0] != socket.AF_INET)
 
 
 def fail(errors, where, msg):
@@ -72,6 +79,8 @@ def check_shape():
                 fail(errors, w, "keep the description under 160 characters")
             if "launcher" in a and not isinstance(a["launcher"], bool):
                 fail(errors, w, "launcher is true or false")
+            if "minMacos" in a and not (isinstance(a["minMacos"], str) and re.match(r"^\d+(\.\d+){0,2}$", a["minMacos"])):
+                fail(errors, w, 'minMacos is a version, like "27" or "14.4"')
             for k in ("homepage", "icon"):
                 if k in a and not str(a[k]).startswith("https://"):
                     fail(errors, w, f"{k} must be an https:// link")
@@ -155,7 +164,7 @@ def lookup(kind, val):
         return s == 200
     if kind in ("appstore", "web"):
         s, _ = get(val, "HEAD")
-        return s in (200, 301, 302, 403, 405)
+        return s in (200, 301, 302, 307, 308, 403, 405)
     return None
 
 

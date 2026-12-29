@@ -79,6 +79,9 @@ pub struct RawApp {
     pub sources: BTreeMap<String, SourceVal>,
     /// false: never offered for the launcher or the menu bar (Pakyard itself).
     pub launcher: Option<bool>,
+    /// The oldest macOS it runs on ("27", "14.4").
+    #[serde(rename = "minMacos", skip_serializing_if = "Option::is_none")]
+    pub min_macos: Option<String>,
     /// From an exported app list: the settings to track it with when it's installed.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub options: Option<AppOptions>,
@@ -157,6 +160,8 @@ pub struct App {
     pub platforms: Vec<String>,
     /// Runs (or has a page) on this system.
     pub supported: bool,
+    /// Why it doesn't run here although it's for this system: "macOS 27".
+    pub needs: Option<String>,
     pub launcher: bool,
     /// Ways to get it here, best first.
     pub routes: Vec<Route>,
@@ -261,6 +266,25 @@ fn installed(program: &str) -> bool {
     crate::platform::find_program(program).is_some()
 }
 
+/// This Mac's version, read once ("27.3.1"); None elsewhere.
+fn macos_version() -> Option<&'static str> {
+    static V: std::sync::OnceLock<Option<String>> = std::sync::OnceLock::new();
+    V.get_or_init(|| {
+        if !cfg!(target_os = "macos") {
+            return None;
+        }
+        let out = std::process::Command::new("/usr/bin/sw_vers").arg("-productVersion").output().ok()?;
+        Some(String::from_utf8_lossy(&out.stdout).trim().to_string()).filter(|v| !v.is_empty())
+    })
+    .as_deref()
+}
+
+/// "macOS 27" when this Mac is older than the app needs.
+fn needs_newer(min: Option<&str>, have: Option<&str>) -> Option<String> {
+    let (min, have) = (min?, have?);
+    crate::version::is_newer(min, have).then(|| format!("macOS {min}"))
+}
+
 fn resolve(catalog: &str, list: &str, a: &RawApp, os: Os, have: &dyn Fn(&str) -> bool) -> App {
     let here = os_name(os);
     let mut all = vec![];
@@ -302,7 +326,8 @@ fn resolve(catalog: &str, list: &str, a: &RawApp, os: Os, have: &dyn Fn(&str) ->
     let order = ["macos", "windows", "linux", "android", "ios"];
     platforms.sort_by_key(|p| order.iter().position(|o| o == p).unwrap_or(9));
     let only_pages = all.iter().all(|r| r.kind == "web" || r.kind == "appstore");
-    let supported = routes.iter().any(|r| r.kind != "web") || (only_pages && routes.iter().any(|r| r.kind == "web"));
+    let needs = if os == Os::Macos { needs_newer(a.min_macos.as_deref(), macos_version()) } else { None };
+    let runs = routes.iter().any(|r| r.kind != "web") || (only_pages && routes.iter().any(|r| r.kind == "web"));
     App {
         key: format!("{catalog}/{list}/{}", a.id),
         id: a.id.clone(),
@@ -311,7 +336,8 @@ fn resolve(catalog: &str, list: &str, a: &RawApp, os: Os, have: &dyn Fn(&str) ->
         homepage: a.homepage.clone(),
         icon: a.icon.clone(),
         platforms,
-        supported,
+        supported: runs && needs.is_none(),
+        needs,
         launcher: a.launcher.unwrap_or(true) && routes.iter().any(|r| r.action == "install"),
         routes,
         all,
@@ -352,6 +378,7 @@ fn clean(mut l: RawList) -> Option<RawList> {
             a.description = clip(&a.description, 200);
             a.homepage = https(&a.homepage);
             a.icon = https(&a.icon);
+            a.min_macos = a.min_macos.filter(|v| v.len() < 12 && v.starts_with(|c: char| c.is_ascii_digit()) && v.chars().all(|c| c.is_ascii_digit() || c == '.'));
             a.sources.retain(|k, v| {
                 let id = v.id();
                 kind_info(k, id).is_some()
@@ -865,6 +892,18 @@ mod tests {
         assert!(parse_text("404: Not Found", "x").is_err());
         assert!(parse_text("{\"apps\": [", "x").is_err());
         assert!(matches!(parse_text(BUNDLED[0].1, "x"), Ok(Parsed::Index(_))));
+    }
+
+    #[test]
+    fn needs_a_newer_macos() {
+        assert_eq!(needs_newer(Some("27"), Some("26.7.4")).as_deref(), Some("macOS 27"));
+        assert_eq!(needs_newer(Some("27"), Some("27.0")), None);
+        assert_eq!(needs_newer(Some("27"), Some("27.3.1")), None);
+        assert_eq!(needs_newer(None, Some("11.0")), None);
+        assert_eq!(needs_newer(Some("27"), None), None, "unknown: let it through");
+        let l: RawList = serde_json::from_str(include_str!("../../catalog/lists/iokig.json")).unwrap();
+        let l = clean(l).unwrap();
+        assert_eq!(l.apps.iter().find(|a| a.id == "undernotch").unwrap().min_macos.as_deref(), Some("27"));
     }
 
     #[test]

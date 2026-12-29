@@ -3320,6 +3320,7 @@ state.catalog = null; // { status, data, error }
 state.have = {}; // app key → { via, version, path, appId, package }
 state.discover = { list: null, q: "" };
 const iconCache = new Map();
+const OWN_ICONS = ["caffeinate-menubar", "pakyard", "rattleboard", "slotload", "third-eye", "tokenrunway", "undernotch"];
 
 async function loadCatalog(force = false) {
   if (state.catalog?.status === "loading") return;
@@ -3334,10 +3335,9 @@ async function loadCatalog(force = false) {
   refreshHave();
 }
 
-let haveBusy = false;
-async function refreshHave() {
-  if (haveBusy) return;
-  haveBusy = true;
+let haveNow = null; // the look that's under way
+const refreshHave = () => (haveNow ??= lookForApps().finally(() => (haveNow = null)));
+async function lookForApps() {
   try {
     state.have = await invoke("catalog_status");
     // Keep launcher paths fresh: an app that moved is found again here.
@@ -3351,7 +3351,6 @@ async function refreshHave() {
     }
     if (moved) saveSettings();
   } catch {}
-  haveBusy = false;
   rerender();
 }
 
@@ -3373,6 +3372,9 @@ function appTile(a, path, size = 44) {
       }
     });
   }
+  // iokig's own icons come with Pakyard, so showing them asks nobody for anything.
+  const own = a.catalog?.official && OWN_ICONS.includes(a.id) ? `apps/${a.id}.webp` : null;
+  if (own) return `<img class="tile" src="${own}" alt="" style="width:${size}px;height:${size}px">`;
   if (a.icon) return `<img class="tile" src="${esc(a.icon)}" alt="" style="width:${size}px;height:${size}px" onerror="this.replaceWith(document.createElement('span'))">`;
   let h = 0;
   for (const ch of a.name) h = (h * 31 + ch.charCodeAt(0)) >>> 0;
@@ -3401,6 +3403,7 @@ const trackedRoute = (r) => state.snap.apps.find((x) => x.repo && `https://${x.r
 
 function primaryFor(a) {
   const h = state.have[a.key];
+  if (a.needs) return { label: `Needs ${a.needs}`, disabled: true };
   if (!a.supported) return { label: "Not for " + OS_NAMES[state.snap.platform.os], disabled: true };
   if ((h?.path || h?.package) && a.launcher) return { label: "Open", act: "open" };
   if (h?.via) return { label: "Installed", disabled: true };
@@ -4229,7 +4232,8 @@ async function addAnyApp() {
 // ── Welcome ─────────────────────────────────────────────────────────────────────────
 // Shown on first launch, and once to existing users when it gains something new, so new
 // features (like the menu bar apps) are their choice rather than a surprise.
-const WELCOME = 1;
+// 2: iokig's other apps. Whoever has done the setup before gets only that screen.
+const WELCOME = 2;
 
 function welcomeDue() {
   return (state.snap.settings.welcome || 0) < WELCOME;
@@ -4240,6 +4244,7 @@ async function showWelcome(again = false) {
   const os = state.snap.platform.os;
   const mobile = isMobile();
   const store = state.snap.edition === "store";
+  const onlyNew = !again && s.welcome === 1;
   const existing = !again && (state.snap.apps.length > 0 || state.snap.workspaces.length > 0 || s.updateLastCheck > 0);
   const menuName = os === "macos" ? "menu bar" : "system tray";
   const draft = { ...s };
@@ -4311,6 +4316,41 @@ async function showWelcome(again = false) {
           },
         ]),
   ];
+  // Last, once Pakyard can install things: iokig's other apps for this system.
+  const wanted = new Set();
+  let offers = null; // null while the list loads
+  if (!store) {
+    steps.push({
+      id: "more",
+      when: () => draft.catalogsOfficial && offers?.length !== 0,
+      html: () => `<h2>Want any of these?</h2><p class="wl-p">Free apps from the maker of Pakyard. ${offers?.some((a) => primaryFor(a).act === "install") ? "Tick the ones you'd like: Pakyard installs them and keeps them up to date. " : ""}They're in Discover whenever you want them.</p>
+        ${!offers ? `<div class="loading">${spinner} Looking up what runs here…</div>` : `<div class="wl-apps">${offers.map(offerRow).join("")}</div>`}`,
+    });
+  }
+  const offerRow = (a) => {
+    const p = primaryFor(a);
+    const text = `${appTile(a, null, 40)}<span><b>${esc(a.name)}</b><small>${esc(a.description)}</small></span>`;
+    if (p.act === "install") return `<label class="wl-opt"><input type="checkbox" data-want="${esc(a.key)}" ${wanted.has(a.key) ? "checked" : ""}>${text}</label>`;
+    if (p.act === "link") return `<div class="wl-opt plain">${text}<button class="btn small" data-offer-link="${esc(p.route.url)}">${esc(p.label)}</button></div>`;
+    return `<div class="wl-opt plain">${text}<span class="tag good">installed</span></div>`;
+  };
+  const shown = () => steps.filter((x) => !x.when || x.when());
+  const findOffers = async () => {
+    while (state.catalog?.status === "loading") await new Promise((r) => setTimeout(r, 100));
+    if (!allApps().some((a) => a.catalog.official)) await loadCatalog();
+    await refreshHave();
+    offers = allApps().filter((a) => a.catalog.official && a.list.id === "iokig" && a.id !== "pakyard" && a.supported && (state.have[a.key]?.via || state.have[a.key]?.path || a.routes.some((r) => r.available && (r.action === "install" || (mobile && r.kind === "play")))));
+    // Nothing left to offer: no step.
+    if (offers.every((a) => state.have[a.key]?.via || state.have[a.key]?.path)) offers = [];
+  };
+  if (onlyNew) {
+    if (!store && draft.catalogsOfficial) await findOffers();
+    if (!offers?.length) {
+      state.snap.settings.welcome = WELCOME;
+      return saveSettings();
+    }
+    steps.splice(0, steps.length - 1);
+  }
   let i = 0;
   const box = document.createElement("div");
   box.className = "welcome";
@@ -4332,30 +4372,49 @@ async function showWelcome(again = false) {
   return new Promise((resolve) => {
     const finish = async () => {
       collect();
-      Object.assign(state.snap.settings, draft, { welcome: WELCOME });
+      const hadLists = state.snap.settings.catalogsOfficial;
+      const get = draft.catalogsOfficial ? (offers || []).filter((a) => wanted.has(a.key)) : [];
+      Object.assign(state.snap.settings, onlyNew ? {} : draft, { welcome: WELCOME });
       await saveSettings();
-      if (draft.notify && T.notification) T.notification.isPermissionGranted().then((ok) => ok || T.notification.requestPermission()).catch(() => {});
+      if (!onlyNew && draft.notify && T.notification) T.notification.isPermissionGranted().then((ok) => ok || T.notification.requestPermission()).catch(() => {});
       if (wantPls) invoke("cli_install", { name: "pls" }).then(() => toast("pls is ready: open a new terminal and try pls help")).catch((e) => toast(String(e), true));
-      if (!state.catalog || draft.catalogsOfficial !== s.catalogsOfficial) loadCatalog(true);
+      if (!state.catalog || draft.catalogsOfficial !== hadLists) loadCatalog(true);
       box.classList.add("out");
       setTimeout(() => box.remove(), 220);
       renderNav();
-      render();
+      if (get.length) {
+        // Where their progress shows.
+        state.discover = { list: `${get[0].catalog.key}/${get[0].list.id}`, q: "" };
+        go({ kind: "discover" });
+      } else render();
       resolve();
+      // One after another: Android's installer shows one question at a time.
+      for (const a of get) {
+        const p = primaryFor(a);
+        if (p.act === "install") await installRoute(a, p.route);
+      }
     };
+    const nextLabel = () => (i < shown().length - 1 ? (i === 0 ? "Let's go" : "Next") : wanted.size && draft.catalogsOfficial ? `Install ${wanted.size}` : "Done");
     const draw = () => {
+      const steps = shown();
+      i = Math.min(i, steps.length - 1);
       const st = steps[i];
       box.innerHTML = `<div class="wl-card">
         <div class="wl-body">${st.html()}</div>
-        <div class="wl-foot"><div class="wl-dots">${steps.map((_, j) => `<i class="${j === i ? "on" : j < i ? "done" : ""}"></i>`).join("")}</div>
-          ${i > 0 ? `<button class="btn ghost" id="w-back">Back</button>` : `<button class="btn ghost" id="w-skip">${existing ? "Keep my settings" : "Skip"}</button>`}
-          <button class="btn primary" id="w-next">${i === steps.length - 1 ? "Done" : i === 0 ? "Let's go" : "Next"}</button></div></div>`;
+        <div class="wl-foot"><div class="wl-dots">${steps.length < 2 ? "" : steps.map((_, j) => `<i class="${j === i ? "on" : j < i ? "done" : ""}"></i>`).join("")}</div>
+          ${i > 0 ? `<button class="btn ghost" id="w-back">Back</button>` : `<button class="btn ghost" id="w-skip">${existing && !onlyNew ? "Keep my settings" : "Skip"}</button>`}
+          <button class="btn primary" id="w-next">${nextLabel()}</button></div></div>`;
       for (const b of box.querySelectorAll("[data-theme-pick]")) b.onclick = () => {
         draft.theme = b.dataset.themePick;
         state.snap.settings.theme = draft.theme;
         applyTheme();
         draw();
       };
+      for (const c of box.querySelectorAll("[data-want]")) c.onchange = () => {
+        c.checked ? wanted.add(c.dataset.want) : wanted.delete(c.dataset.want);
+        box.querySelector("#w-next").textContent = nextLabel();
+      };
+      for (const b of box.querySelectorAll("[data-offer-link]")) b.onclick = () => invoke("open_url", { url: b.dataset.offerLink }).catch((e) => toast(String(e), true));
       box.querySelector("#w-allow")?.addEventListener("click", async () => {
         canInstall = await invoke("install_permission", { ask: true }).catch(() => false);
         // Android returns before the user decides: check again when Pakyard is back in front.
@@ -4370,7 +4429,7 @@ async function showWelcome(again = false) {
       box.querySelector("#w-back")?.addEventListener("click", () => { collect(); i--; draw(); });
       box.querySelector("#w-skip")?.addEventListener("click", async () => {
         state.snap.settings.welcome = WELCOME;
-        state.snap.settings.theme = origTheme;
+        if (!onlyNew) state.snap.settings.theme = origTheme;
         applyTheme();
         await saveSettings();
         box.remove();
@@ -4378,7 +4437,7 @@ async function showWelcome(again = false) {
       });
       box.querySelector("#w-next").onclick = () => {
         collect();
-        if (i === steps.length - 1) finish();
+        if (i >= shown().length - 1) finish();
         else {
           i++;
           draw();
@@ -4386,6 +4445,15 @@ async function showWelcome(again = false) {
       };
     };
     draw();
+    // Only the dots and this step depend on it: a step being filled in is left alone.
+    if (!store && !onlyNew) findOffers().catch(() => (offers = [])).then(() => {
+      if (!box.isConnected) return;
+      const now = shown();
+      if (!now[i] || now[i].id === "more" || box.querySelectorAll(".wl-dots i").length !== now.length) {
+        collect();
+        draw();
+      }
+    });
   });
 }
 

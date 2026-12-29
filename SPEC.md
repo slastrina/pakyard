@@ -156,6 +156,8 @@ shell for `$PATH` once (4 s timeout) and adds the usual install locations.
   tray icon (vibrancy on macOS), sized to its content; left click toggles it, right click
   shows the menu. Grid or list of launcher apps with `menu` on, when `tray_apps` is on.
 - Welcome (`showWelcome`): shown while settings.welcome < WELCOME, for new and upgrading users.
+  The last screen offers iokig's other apps that run on this system, with tick boxes; people who
+  did the setup before see only that screen, once.
 - Missing package managers can be installed with one that exists (`BOOTSTRAP` in app.js).
 
 ## Rattleboard notifications (`rattleboard.rs`)
