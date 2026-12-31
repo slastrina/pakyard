@@ -157,7 +157,10 @@ shell for `$PATH` once (4 s timeout) and adds the usual install locations.
   shows the menu. Grid or list of launcher apps with `menu` on, when `tray_apps` is on.
 - Welcome (`showWelcome`): shown while settings.welcome < WELCOME, for new and upgrading users.
   The last screen offers iokig's other apps that run on this system, with tick boxes; people who
-  did the setup before see only that screen, once.
+  did the setup before see only the screens they haven't had, once.
+- macOS permissions (`permissions.rs`; welcome and Settings → Permissions): Finder automation, which
+  can be looked up and asked for, and App Management, which can only be opened in System Settings.
+  App Store apps are removed through Finder: `mas uninstall` is refused even as root.
 - Missing package managers can be installed with one that exists (`BOOTSTRAP` in app.js).
 
 ## Rattleboard notifications (`rattleboard.rs`)

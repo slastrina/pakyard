@@ -26,6 +26,7 @@ mod launch;
 #[cfg(desktop)]
 mod popover;
 mod managers;
+mod permissions;
 mod platform;
 mod rattleboard;
 mod security;
@@ -1053,6 +1054,9 @@ async fn pm_sources(manager: String, dir: Option<String>) -> Res<Vec<managers::s
 fn permission_hint(m: &dyn managers::Manager, lines: &[String]) -> Option<String> {
     if lines.iter().any(|l| l.contains("(-128)")) {
         return Some("→ The password prompt was cancelled, so nothing changed.".into());
+    }
+    if let Some(why) = lines.iter().find_map(|l| permissions::refused(l)) {
+        return Some(format!("→ {why}"));
     }
     if m.meta().id == "mas" {
         let blocked = lines.iter().any(|l| l.contains("not permitted") || l.contains("permission"));
@@ -2398,6 +2402,26 @@ async fn launcher_open(app: AppHandle, key: String) -> Res<()> {
     open_launcher_item(&app, &key).await
 }
 
+/// macOS: whether Pakyard may have Finder move apps to the Trash; None on other systems and in
+/// the store edition, which removes nothing. `ask` shows macOS's question if it's still open.
+#[tauri::command]
+async fn mac_permission(ask: bool) -> Res<Option<&'static str>> {
+    #[cfg(target_os = "macos")]
+    if EDITION != "store" {
+        return tokio::task::spawn_blocking(move || Some(permissions::finder(ask))).await.map_err(err);
+    }
+    let _ = ask;
+    Ok(None)
+}
+
+/// Opens the System Settings page for one of Pakyard's permissions ("finder" or "apps").
+#[tauri::command]
+async fn mac_permission_open(handle: AppHandle, which: String) -> Res<()> {
+    use tauri_plugin_opener::OpenerExt;
+    let url = permissions::pane(&which).ok_or("Unknown permission")?;
+    handle.opener().open_url(url, None::<&str>).map_err(err)
+}
+
 /// Android: whether Pakyard may install apps, and the settings screen that allows it.
 #[tauri::command]
 async fn install_permission(handle: AppHandle, ask: bool) -> Res<bool> {
@@ -2562,6 +2586,8 @@ pub fn run() {
             catalog_status,
             app_open,
             app_trash,
+            mac_permission,
+            mac_permission_open,
             install_permission,
             workspace_add,
             workspace_remove,

@@ -2244,6 +2244,43 @@ function renderMissing() {
 }
 
 // ── Rattleboard ─────────────────────────────────────────────────────────────────────
+/// macOS: what Pakyard may do with other apps, for Settings and the welcome. Only the Finder
+/// one can be looked up.
+function macPermRows(finder) {
+  const f = {
+    granted: `<span class="tag good">allowed</span>`,
+    denied: `<button class="btn small" type="button" data-perm-open="finder">Open System Settings</button>`,
+  }[finder] || `<button class="btn small" type="button" data-perm-ask>Allow</button>`;
+  return [
+    ["Move apps to the Trash", finder === "denied" ? "It's turned off. Switch on Finder under Pakyard in System Settings." : "Pakyard asks Finder to do it, App Store apps included. macOS asks you once.", f],
+    ["Change other apps", "Needed to update or replace some apps. macOS doesn't show Pakyard whether it's on: look for Pakyard under App Management.", `<button class="btn small" type="button" data-perm-open="apps">Open System Settings</button>`],
+  ];
+}
+
+function wireMacPerms(root, again) {
+  const ask = root.querySelector("[data-perm-ask]");
+  if (ask) ask.onclick = async () => {
+    ask.disabled = true;
+    const st = await invoke("mac_permission", { ask: true }).catch((e) => (toast(String(e), true), "unknown"));
+    if (st === "unknown") toast("macOS didn't answer: make sure Finder is running, then try again", true);
+    again();
+  };
+  for (const b of root.querySelectorAll("[data-perm-open]")) b.onclick = () => {
+    invoke("mac_permission_open", { which: b.dataset.permOpen }).catch((e) => toast(String(e), true));
+    // Back from System Settings: show what changed.
+    window.addEventListener("focus", again, { once: true });
+  };
+}
+
+async function loadMacPerms() {
+  const st = await invoke("mac_permission", { ask: false }).catch(() => null);
+  const box = $("#perm-box");
+  if (!box || !st) return;
+  box.hidden = false;
+  $("#perm-rows").innerHTML = macPermRows(st).map(([name, about, act]) => `<div class="set"><div>${name}<p>${about}</p></div><div>${act}</div></div>`).join("");
+  wireMacPerms(box, loadMacPerms);
+}
+
 async function loadRattleboard() {
   const box = $("#rb-box");
   const sub = $("#rb-sub");
@@ -2477,6 +2514,7 @@ function renderSettings(soft) {
         <label class="check"><input type="checkbox" id="s-trayapps" ${s.trayApps ? "checked" : ""}> Show them</label></div>`
       }
     </fieldset>
+    <fieldset id="perm-box" hidden><legend>Permissions</legend><div id="perm-rows"></div></fieldset>
     <fieldset><legend>About</legend>
       <div class="set"><div><a href="#" id="self-version" title="Release notes">Pakyard ${esc(state.snap.version)}</a><p id="self-status">${selfStatus()}</p></div>
         <div class="toolbar" style="margin:0">${
@@ -2623,6 +2661,7 @@ function renderSettings(soft) {
   $("#s-import").onclick = importFile;
   $("#s-welcome").onclick = () => showWelcome(true);
   loadRattleboard();
+  loadMacPerms();
   $("#s-add-cat").onclick = async () => { await addCatalog(); renderSettings(false); };
   $("#s-refresh-cat").onclick = () => { loadCatalog(true); toast("Refreshing the app lists"); };
   for (const b of f.querySelectorAll("[data-del-cat]")) b.onclick = async () => { await removeCatalog(s.catalogs[Number(b.dataset.delCat)].trim()); renderSettings(false); };
@@ -4233,7 +4272,8 @@ async function addAnyApp() {
 // Shown on first launch, and once to existing users when it gains something new, so new
 // features (like the menu bar apps) are their choice rather than a surprise.
 // 2: iokig's other apps. Whoever has done the setup before gets only that screen.
-const WELCOME = 2;
+// 3: what macOS lets Pakyard do with other apps.
+const WELCOME = 3;
 
 function welcomeDue() {
   return (state.snap.settings.welcome || 0) < WELCOME;
@@ -4244,7 +4284,8 @@ async function showWelcome(again = false) {
   const os = state.snap.platform.os;
   const mobile = isMobile();
   const store = state.snap.edition === "store";
-  const onlyNew = !again && s.welcome === 1;
+  const onlyNew = !again && s.welcome >= 1;
+  let finder = await invoke("mac_permission", { ask: false }).catch(() => null);
   const existing = !again && (state.snap.apps.length > 0 || state.snap.workspaces.length > 0 || s.updateLastCheck > 0);
   const menuName = os === "macos" ? "menu bar" : "system tray";
   const draft = { ...s };
@@ -4306,6 +4347,15 @@ async function showWelcome(again = false) {
           },
         ]
       : []),
+    ...(!finder || (onlyNew && finder === "granted")
+      ? []
+      : [
+          {
+            id: "perms",
+            html: () => `<h2>What macOS lets Pakyard do</h2><p class="wl-p">macOS checks with you before one app changes another. Settle it here and removing or updating apps works from the start. It's in Settings → Permissions too.</p>
+              ${macPermRows(finder).map(([name, about, act]) => `<div class="wl-opt plain"><span><b>${name}</b><small>${about}</small></span>${act}</div>`).join("")}`,
+          },
+        ]),
     ...(!askPls
       ? []
       : [
@@ -4344,12 +4394,16 @@ async function showWelcome(again = false) {
     if (offers.every((a) => state.have[a.key]?.via || state.have[a.key]?.path)) offers = [];
   };
   if (onlyNew) {
-    if (!store && draft.catalogsOfficial) await findOffers();
-    if (!offers?.length) {
+    const fresh = steps.filter((x) => x.id === "perms" || (x.id === "more" && s.welcome < 2));
+    if (fresh.some((x) => x.id === "more")) {
+      if (draft.catalogsOfficial) await findOffers();
+      if (!offers?.length) fresh.pop();
+    }
+    if (!fresh.length) {
       state.snap.settings.welcome = WELCOME;
       return saveSettings();
     }
-    steps.splice(0, steps.length - 1);
+    steps.splice(0, steps.length, ...fresh);
   }
   let i = 0;
   const box = document.createElement("div");
@@ -4394,7 +4448,7 @@ async function showWelcome(again = false) {
         if (p.act === "install") await installRoute(a, p.route);
       }
     };
-    const nextLabel = () => (i < shown().length - 1 ? (i === 0 ? "Let's go" : "Next") : wanted.size && draft.catalogsOfficial ? `Install ${wanted.size}` : "Done");
+    const nextLabel = () => (i < shown().length - 1 ? (i === 0 && !onlyNew ? "Let's go" : "Next") : wanted.size && draft.catalogsOfficial ? `Install ${wanted.size}` : "Done");
     const draw = () => {
       const steps = shown();
       i = Math.min(i, steps.length - 1);
@@ -4415,6 +4469,10 @@ async function showWelcome(again = false) {
         box.querySelector("#w-next").textContent = nextLabel();
       };
       for (const b of box.querySelectorAll("[data-offer-link]")) b.onclick = () => invoke("open_url", { url: b.dataset.offerLink }).catch((e) => toast(String(e), true));
+      if (st.id === "perms") wireMacPerms(box, async () => {
+        finder = (await invoke("mac_permission", { ask: false }).catch(() => null)) || finder;
+        if (box.isConnected && shown()[i]?.id === "perms") draw();
+      });
       box.querySelector("#w-allow")?.addEventListener("click", async () => {
         canInstall = await invoke("install_permission", { ask: true }).catch(() => false);
         // Android returns before the user decides: check again when Pakyard is back in front.

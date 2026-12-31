@@ -211,6 +211,23 @@ pub fn parse_mas_json(text: &str, exists: impl Fn(&str) -> bool) -> Option<Vec<P
     Some(out)
 }
 
+/// Where an App Store app is, from `mas list --json`: only an app in an Applications folder.
+fn mas_path(text: &str, id: &str) -> Option<String> {
+    serde_json::Deserializer::from_str(text)
+        .into_iter::<Value>()
+        .map_while(|v| v.ok())
+        .flat_map(|v| match v {
+            Value::Array(a) => a,
+            o => vec![o],
+        })
+        .filter(|o| o["adamID"].as_u64().map(|n| n.to_string()).as_deref().or(o["adamID"].as_str()) == Some(id))
+        .filter_map(|o| o["path"].as_str().map(String::from))
+        .find(|p| {
+            let p = std::path::Path::new(p);
+            p.extension().is_some_and(|e| e == "app") && p.parent().is_some_and(|d| d.ends_with("Applications"))
+        })
+}
+
 async fn mas_installed() -> Result<Vec<Package>> {
     let json = capture(&Cmd::new("mas", &["list", "--json"])).await;
     if let Ok(o) = &json {
@@ -258,6 +275,15 @@ impl Manager for Mas {
         if p.id.is_empty() {
             bail!("Unknown app");
         }
+        // macOS keeps other programs, root included, from moving these apps to the Trash, so
+        // `mas uninstall` fails. Finder may.
+        #[cfg(target_os = "macos")]
+        if let Some(mas) = crate::platform::find_program("mas") {
+            let list = std::process::Command::new(mas).args(["list", "--json"]).output();
+            if let Some(path) = list.ok().and_then(|o| mas_path(&String::from_utf8_lossy(&o.stdout), &p.id)).filter(|p| std::path::Path::new(p).exists()) {
+                return Ok(Cmd::new("/usr/bin/osascript", &crate::launch::finder_trash(&path)).labelled(format!("Finder: move \"{path}\" to the Trash")));
+            }
+        }
         Ok(Cmd::new("mas", &["uninstall", &p.id]).elevated())
     }
     fn upgrade(&self, _s: &Scope, p: Option<&Package>) -> Result<Cmd> {
@@ -297,6 +323,16 @@ mod tests {
         assert_eq!(p[0].name, "Xcode");
         assert_eq!(p[0].latest.as_deref(), Some("15.2"));
         assert_eq!(p[1].version.as_deref(), Some("13.2"));
+    }
+
+    #[test]
+    fn mas_path_is_the_right_app() {
+        let t = r#"{"adamID":1,"path":"/Applications/One.app"}
+{"adamID":361285480,"name":"Keynote.app","path":"/Users/x/.Trash/Keynote.app"}
+{"adamID":361285480,"name":"Keynote.app","path":"/Applications/Keynote Creator Studio.app"}"#;
+        assert_eq!(mas_path(t, "361285480").as_deref(), Some("/Applications/Keynote Creator Studio.app"));
+        assert_eq!(mas_path(t, "36128548"), None);
+        assert_eq!(mas_path(r#"[{"adamID":"2","path":"/Library/Two.app"}]"#, "2"), None);
     }
 
     #[test]

@@ -290,15 +290,29 @@ pub fn run_command(line: &str, dir: Option<&str>, terminal: bool, title: &str) -
     Err("No terminal app found: turn off \"Open in a terminal\" to run it in the background".into())
 }
 
+/// osascript's arguments for having Finder move something to the Trash. Finder may, where
+/// even root may not, and asks for the password itself when the app isn't the person's own.
+#[cfg(target_os = "macos")]
+pub fn finder_trash(p: &str) -> [&str; 11] {
+    [
+        "-e", "on run argv",
+        "-e", "with timeout of 600 seconds",
+        "-e", "tell application \"Finder\" to delete (POSIX file (item 1 of argv) as alias)",
+        "-e", "end timeout",
+        "-e", "end run",
+        p,
+    ]
+}
+
 /// Moves something Pakyard installed to the Trash (macOS, Linux; deleted when there's no
 /// trash). Windows apps are removed through their own uninstaller instead.
 pub fn trash(p: &str) -> Result<(), String> {
     #[cfg(target_os = "macos")]
     {
-        let script = format!("tell application \"Finder\" to delete POSIX file \"{}\"", p.replace('\\', "\\\\").replace('"', "\\\""));
-        let ok = std::process::Command::new("/usr/bin/osascript").args(["-e", &script]).output().map_err(|e| e.to_string())?;
+        let ok = std::process::Command::new("/usr/bin/osascript").args(finder_trash(p)).output().map_err(|e| e.to_string())?;
         if !ok.status.success() {
-            return Err(String::from_utf8_lossy(&ok.stderr).trim().to_string());
+            let e = String::from_utf8_lossy(&ok.stderr).trim().to_string();
+            return Err(crate::permissions::refused(&e).map(String::from).unwrap_or(e));
         }
         return Ok(());
     }

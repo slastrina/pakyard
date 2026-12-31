@@ -15,6 +15,8 @@ pub struct Cmd {
     pub cwd: Option<PathBuf>,
     /// Needs administrator rights (apt, dnf, choco, …).
     pub elevate: bool,
+    /// What the log shows instead of the command, when that would only confuse.
+    pub label: Option<String>,
 }
 
 impl Cmd {
@@ -35,12 +37,19 @@ impl Cmd {
         self.cwd = dir.cloned();
         self
     }
+    pub fn labelled(mut self, l: impl Into<String>) -> Cmd {
+        self.label = Some(l.into());
+        self
+    }
     pub fn elevated(mut self) -> Cmd {
         self.elevate = true;
         self
     }
     /// What the user would type, for the log.
     pub fn display(&self) -> String {
+        if let Some(l) = &self.label {
+            return l.clone();
+        }
         let mut s = self.program.clone();
         for a in &self.args {
             if a.contains(' ') {
